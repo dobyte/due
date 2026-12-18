@@ -1,9 +1,11 @@
 package nacos
 
 import (
+	"context"
 	"maps"
-	"sync"
-	"sync/atomic"
+	"reflect"
+	"slices"
+	"time"
 
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
@@ -12,317 +14,227 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 )
 
-// Watcher running state constants.
-const (
-	stateInitial int32 = iota
-	stateRunning
-	stateStopped
-)
-
-// watcher watches service instances.
+// Only a wake-up is shared. Each reader takes its own copy of the latest snapshot.
 type watcher struct {
-	idx     int64
 	wm      *watcherMgr
-	state   atomic.Int32
-	mu      sync.Mutex
-	chWatch chan []*registry.ServiceInstance
+	changed chan struct{}
+	stopped chan struct{}
 }
 
-// newWatcher returns a new service instance watcher owned by wm with the given index.
-func newWatcher(wm *watcherMgr, idx int64) *watcher {
-	w := &watcher{}
-	w.wm = wm
-	w.idx = idx
-	w.chWatch = make(chan []*registry.ServiceInstance, 16)
-
-	return w
-}
-
-// notify tells the watcher that the service instances have been updated.
-func (w *watcher) notify(services []*registry.ServiceInstance) {
-	if w.state.Load() != stateRunning {
-		return
-	}
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.state.Load() != stateRunning {
-		return
-	}
-
-	w.flush()
-
-	w.chWatch <- services
-}
-
-// flush drains every item from the notification channel.
-func (w *watcher) flush() {
-	for {
-		select {
-		case <-w.chWatch:
-		default:
-			return
-		}
+func (w *watcher) signal() {
+	select {
+	case w.changed <- struct{}{}:
+	default:
 	}
 }
 
-// latest returns the latest service instances.
-func (w *watcher) latest() ([]*registry.ServiceInstance, error) {
-	var (
-		exist     bool
-		instances []*registry.ServiceInstance
-	)
-
-	for {
-		select {
-		case services, ok := <-w.chWatch:
-			if !ok {
-				if exist {
-					return instances, nil
-				}
-
-				return nil, errors.ErrWatcherStopped
-			}
-
-			exist, instances = true, services
-		default:
-			if exist {
-				return instances, nil
-			} else {
-				return w.wm.services()
-			}
-		}
-	}
-}
-
-// Next returns the service instance list.
 func (w *watcher) Next() ([]*registry.ServiceInstance, error) {
-	if w.state.CompareAndSwap(stateInitial, stateRunning) {
-		return w.latest()
-	}
-
-	services, ok := <-w.chWatch
-	if !ok {
+	select {
+	case <-w.stopped:
 		return nil, errors.ErrWatcherStopped
+	case <-w.changed:
 	}
-
-	return services, nil
+	select {
+	case <-w.stopped:
+		return nil, errors.ErrWatcherStopped
+	default:
+		return w.wm.services()
+	}
 }
 
-// Stop stops watching service instance updates.
+func (w *watcher) detach() bool {
+	m := w.wm
+	m.registry.mu.Lock()
+	defer m.registry.mu.Unlock()
+	if _, ok := m.watchers[w]; !ok {
+		return false
+	}
+	delete(m.watchers, w)
+	close(w.stopped)
+	if len(m.watchers) > 0 {
+		return false
+	}
+	m.shutdown()
+	return true
+}
+
 func (w *watcher) Stop() error {
-	if w.state.Swap(stateStopped) == stateStopped {
+	if !w.detach() {
 		return nil
 	}
-
-	w.mu.Lock()
-	close(w.chWatch)
-	w.mu.Unlock()
-
-	w.wm.recycle(w.idx)
-
-	return nil
+	// Unsubscribe may block for the full SDK timeout. The worker remains owned
+	// by the registry and Close waits for it even if Stop times out.
+	select {
+	case <-w.wm.done:
+		return w.wm.cleanupErr
+	case <-time.After(100 * time.Millisecond):
+		return context.DeadlineExceeded
+	}
 }
 
-// watcherMgr manages the watchers of one service.
+// Registry.mu protects membership, lifecycle and snapshot publication. Never
+// call the SDK under this lock: Subscribe can synchronously invoke callback.
 type watcherMgr struct {
 	registry         *Registry
 	serviceName      string
-	idx              atomic.Int64
-	rw               sync.RWMutex
-	watchers         map[int64]*watcher
-	stopped          atomic.Bool
+	watchers         map[*watcher]struct{}
+	stopping         bool
+	ready            chan struct{}
+	stop             chan struct{}
+	done             chan struct{}
+	initErr          error
+	cleanupErr       error
+	callbackID       uint64
+	revision         uint64
 	serviceInstances []*registry.ServiceInstance
-	param            *vo.SubscribeParam
 }
 
-// newWatcherMgr returns a new watch manager for serviceName.
-func newWatcherMgr(registry *Registry, serviceName string, services []*registry.ServiceInstance) *watcherMgr {
-	wm := &watcherMgr{}
-	wm.registry = registry
-	wm.serviceName = serviceName
-	wm.watchers = make(map[int64]*watcher)
-	wm.serviceInstances = services
-
-	return wm
-}
-
-// init initializes service instance watching.
-func (wm *watcherMgr) init() error {
-	wm.param = &vo.SubscribeParam{
-		ServiceName:       wm.serviceName,
-		Clusters:          []string{wm.registry.opts.clusterName},
-		GroupName:         wm.registry.opts.groupName,
-		SubscribeCallback: wm.callback,
+func newWatcherMgr(r *Registry, name string, services []*registry.ServiceInstance) *watcherMgr {
+	return &watcherMgr{
+		registry:         r,
+		serviceName:      name,
+		serviceInstances: services,
+		watchers:         make(map[*watcher]struct{}),
+		ready:            make(chan struct{}),
+		stop:             make(chan struct{}),
+		done:             make(chan struct{}),
 	}
-
-	if err := wm.subscribe(); err != nil {
-		wm.unsubscribe()
-		return err
-	}
-
-	return nil
 }
 
-func (wm *watcherMgr) subscribe() error {
-	if err := wm.registry.opts.client.Subscribe(wm.param); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// callback handles the service instance update callback.
-func (wm *watcherMgr) callback(instances []model.Instance, err error) {
-	if err != nil {
-		log.Warnf("%s subscribe callback failed: %v", wm.serviceName, err)
+// shutdown requires Registry.mu.
+func (m *watcherMgr) shutdown() {
+	if m.stopping {
 		return
 	}
+	m.stopping = true
+	close(m.stop)
+	for w := range m.watchers {
+		close(w.stopped)
+		delete(m.watchers, w)
+	}
+}
 
+func (m *watcherMgr) run() {
+	r := m.registry
+	defer func() {
+		r.mu.Lock()
+		if m.cleanupErr != nil && r.cleanupErr == nil {
+			r.cleanupErr = m.cleanupErr
+		}
+		delete(r.watchers, m.serviceName)
+		close(m.done)
+		r.mu.Unlock()
+	}()
+	if m.initErr = r.ensureClient(); m.initErr != nil {
+		close(m.ready)
+		return
+	}
+	p := &vo.SubscribeParam{
+		ServiceName:       m.serviceName,
+		Clusters:          []string{r.opts.clusterName},
+		GroupName:         r.opts.groupName,
+		SubscribeCallback: m.callback,
+	}
+	defer func() {
+		if m.cleanupErr = r.opts.client.Unsubscribe(p); m.cleanupErr != nil {
+			log.Warnf("%s unsubscribe failed: %v", m.serviceName, m.cleanupErr)
+		}
+	}()
+	// Subscribe first: the SDK need not replay the current snapshot on registration.
+	m.initErr = r.opts.client.Subscribe(p)
+	if m.initErr == nil {
+		m.initErr = m.syncSnapshot()
+	}
+	close(m.ready)
+	if m.initErr != nil {
+		return
+	}
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-ticker.C:
+			if err := m.syncSnapshot(); err != nil {
+				log.Warnf("%s refresh failed: %v", m.serviceName, err)
+			}
+		}
+	}
+}
+
+func (m *watcherMgr) syncSnapshot() error {
+	m.registry.mu.Lock()
+	revision := m.revision
+	m.registry.mu.Unlock()
+	services, err := m.registry.selectServices(m.serviceName)
+	m.registry.mu.Lock()
+	defer m.registry.mu.Unlock()
+	if m.stopping || revision != m.revision {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	m.publish(services)
+	return nil
+}
+
+func (m *watcherMgr) callback(instances []model.Instance, err error) {
+	if err != nil {
+		log.Warnf("%s subscribe callback failed: %v", m.serviceName, err)
+		return
+	}
+	// Parsing can overlap when SDK pushes and its background updater race.
+	m.registry.mu.Lock()
+	m.callbackID++
+	id := m.callbackID
+	m.registry.mu.Unlock()
 	services, err := parseInstances(instances)
 	if err != nil {
-		log.Warnf("%s instances parse failed: %v", wm.serviceName, err)
+		log.Warnf("%s instances parse failed: %v", m.serviceName, err)
 		return
 	}
-
-	wm.rw.Lock()
-	wm.serviceInstances = services
-	wm.rw.Unlock()
-
-	wm.broadcast()
+	m.registry.mu.Lock()
+	if !m.stopping && id == m.callbackID {
+		m.publish(services)
+	}
+	m.registry.mu.Unlock()
 }
 
-// fork creates a new service instance watcher.
-func (wm *watcherMgr) fork() (registry.Watcher, error) {
-	wm.rw.Lock()
-	defer wm.rw.Unlock()
+// publish requires Registry.mu. Even an identical callback supersedes a read
+// started before it, but periodic checks should not wake idle watchers.
+func (m *watcherMgr) publish(services []*registry.ServiceInstance) {
+	m.revision++
+	if reflect.DeepEqual(m.serviceInstances, services) {
+		return
+	}
+	m.serviceInstances = services
+	for w := range m.watchers {
+		w.signal()
+	}
+}
 
-	if wm.stopped.Load() {
+func (m *watcherMgr) services() ([]*registry.ServiceInstance, error) {
+	m.registry.mu.Lock()
+	if m.stopping {
+		m.registry.mu.Unlock()
 		return nil, errors.ErrWatcherStopped
 	}
-
-	w := newWatcher(wm, wm.idx.Add(1))
-	wm.watchers[w.idx] = w
-
-	return w, nil
+	snapshot := m.serviceInstances
+	m.registry.mu.Unlock()
+	return cloneServices(snapshot), nil
 }
 
-// recycle recycles the watcher with the given index.
-func (wm *watcherMgr) recycle(idx int64) {
-	wm.rw.Lock()
-	delete(wm.watchers, idx)
-	if len(wm.watchers) != 0 {
-		wm.rw.Unlock()
-		return
+func cloneServices(instances []*registry.ServiceInstance) []*registry.ServiceInstance {
+	services := make([]*registry.ServiceInstance, 0, len(instances))
+	for _, ins := range instances {
+		service := *ins
+		service.Events = slices.Clone(ins.Events)
+		service.Routes = slices.Clone(ins.Routes)
+		service.Services = slices.Clone(ins.Services)
+		service.Metadata = maps.Clone(ins.Metadata)
+		services = append(services, &service)
 	}
-
-	if !wm.stopped.CompareAndSwap(false, true) {
-		wm.rw.Unlock()
-		return
-	}
-
-	wm.removeFromRegistry()
-	wm.rw.Unlock()
-
-	wm.unsubscribe()
-}
-
-// removeFromRegistry removes this manager from the registry.
-//
-// It uses CompareAndDelete to validate and remove atomically, so that a concurrently rebuilt
-// manager is not deleted by the cleanup of an old one.
-func (wm *watcherMgr) removeFromRegistry() {
-	wm.registry.watchers.CompareAndDelete(wm.serviceName, wm)
-}
-
-// stop stops watching service instance updates.
-func (wm *watcherMgr) stop() {
-	wm.rw.Lock()
-	if !wm.stopped.CompareAndSwap(false, true) {
-		wm.rw.Unlock()
-		return
-	}
-
-	wm.removeFromRegistry()
-	watchers := wm.loadWatchers()
-	wm.rw.Unlock()
-
-	for _, w := range watchers {
-		w.Stop()
-	}
-
-	wm.unsubscribe()
-}
-
-// unsubscribe unsubscribes from service instance updates.
-func (wm *watcherMgr) unsubscribe() {
-	if err := wm.registry.opts.client.Unsubscribe(wm.param); err != nil {
-		log.Warnf("%s unsubscribe failed: %v", wm.serviceName, err)
-	}
-}
-
-// broadcast notifies the watchers of the service instance update.
-func (wm *watcherMgr) broadcast() {
-	wm.rw.RLock()
-	services := wm.loadServices()
-	watchers := wm.loadWatchers()
-	wm.rw.RUnlock()
-
-	for _, w := range watchers {
-		w.notify(services)
-	}
-}
-
-// loadWatchers loads every service instance watcher.
-func (wm *watcherMgr) loadWatchers() []*watcher {
-	watchers := make([]*watcher, 0, len(wm.watchers))
-
-	for _, w := range wm.watchers {
-		watchers = append(watchers, w)
-	}
-
-	return watchers
-}
-
-// loadServices loads every service instance.
-func (wm *watcherMgr) loadServices() []*registry.ServiceInstance {
-	services := make([]*registry.ServiceInstance, 0, len(wm.serviceInstances))
-
-	for _, ins := range wm.serviceInstances {
-		service := &registry.ServiceInstance{
-			ID:       ins.ID,
-			Name:     ins.Name,
-			Kind:     ins.Kind,
-			Alias:    ins.Alias,
-			State:    ins.State,
-			Events:   make([]int, len(ins.Events)),
-			Routes:   make([]registry.Route, len(ins.Routes)),
-			Services: make([]string, len(ins.Services)),
-			Endpoint: ins.Endpoint,
-			Weight:   ins.Weight,
-			Metadata: make(map[string]string, len(ins.Metadata)),
-		}
-
-		copy(service.Events, ins.Events)
-		copy(service.Routes, ins.Routes)
-		copy(service.Services, ins.Services)
-		maps.Copy(service.Metadata, ins.Metadata)
-
-		services = append(services, service)
-	}
-
 	return services
-}
-
-// services returns every service instance.
-func (wm *watcherMgr) services() ([]*registry.ServiceInstance, error) {
-	wm.rw.RLock()
-	defer wm.rw.RUnlock()
-
-	if wm.stopped.Load() {
-		return nil, errors.ErrWatcherStopped
-	}
-
-	return wm.loadServices(), nil
 }

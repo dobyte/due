@@ -32,17 +32,14 @@ const (
 
 // Configurator manages a set of config sources and exposes the config loaded from them.
 //
-// The value store is merge-only: a config that a source no longer provides stays available until the
-// configurator is recreated. A changed config replaces its previous value as a whole, so a key
+// Absent configs stay available unless the source reports an explicit deletion
+// for the path that supplied the current value. A changed config replaces its previous value as a whole, so a key
 // removed from a config file is removed from the store as well. A config whose content is empty or
 // cannot be decoded is ignored, so its previous value stays available.
 //
-// At construction every source is loaded once and its watcher is started immediately after that load.
-// The first successful watcher open does not load the source again, so a change made between a
-// source's startup load and its watch registration is only applied when the source reports a later
-// event or when the watcher is reopened; a failed open, a stopped watcher and a read error all
-// reload the source. The window is kept as short as possible by starting each watcher right after
-// its load.
+// At construction each readable source is loaded once and its watcher is started after that
+// load. A source that reconciles on Watch handles missed events and retries itself. Otherwise,
+// a change during startup is applied on a later event or when the watcher is reopened.
 type Configurator interface {
 	// Has reports whether a config matching pattern exists.
 	Has(pattern string) bool
@@ -83,7 +80,13 @@ type watcher struct {
 	callback WatchCallbackFunc
 }
 
+type configOrigin struct {
+	source string
+	path   string
+}
+
 type defaultConfigurator struct {
+	owners   map[string]configOrigin // Guarded by mu.
 	opts     *options
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -126,7 +129,7 @@ func NewConfigurator(opts ...Option) Configurator {
 	o.normalize()
 	o.sources = normalizeSources(o.sources, o)
 
-	r := &defaultConfigurator{}
+	r := &defaultConfigurator{owners: make(map[string]configOrigin)}
 	r.opts = o
 	r.ctx, r.cancel = context.WithCancel(o.ctx)
 	r.watchers = make([]*watcher, 0)
@@ -213,6 +216,9 @@ func (c *defaultConfigurator) init() {
 	}
 
 	for _, s := range c.opts.sources {
+		if source, ok := s.(interface{ WriteOnly() bool }); ok && source.WriteOnly() {
+			continue
+		}
 		cs, err := s.Load(c.ctx)
 		if err != nil {
 			if errors.Is(err, errors.ErrClosedConfigSource) {
@@ -223,9 +229,12 @@ func (c *defaultConfigurator) init() {
 
 			c.opts.errorf("load configure of source %q failed: %v", s.Name(), err)
 
-			c.scheduleReload(s)
+			// A source that reconciles on Watch handles recovery itself. A
+			// parallel Load could otherwise overwrite a newer watcher update.
+			if !reconcilesOnWatch(s) {
+				c.scheduleReload(s)
+			}
 
-			// The startup load failed, so the watcher reloads the source when it opens.
 			c.wg.Go(func() {
 				c.watchSource(s, true)
 			})
@@ -233,15 +242,20 @@ func (c *defaultConfigurator) init() {
 			continue
 		}
 
-		c.apply(cs)
+		c.apply(s.Name(), cs)
 
-		// Start the watcher right after the load so that the window in which a change can be missed
-		// between the load and the watch registration stays short. The first open does not load the
-		// source again; every later open reloads it.
+		// Minimize the interval between the initial load and watch registration.
 		c.wg.Go(func() {
 			c.watchSource(s, false)
 		})
 	}
+}
+
+// reconcilesOnWatch reports whether the source refreshes its own snapshot
+// on every successful watch open, including after an unsuccessful initial load.
+func reconcilesOnWatch(s Source) bool {
+	source, ok := s.(interface{ ReconcilesOnWatch() bool })
+	return ok && source.ReconcilesOnWatch()
 }
 
 // reload retries loading the configurations of a source and merges them into the store once the
@@ -284,7 +298,7 @@ func (c *defaultConfigurator) reload(s Source) {
 			c.opts.infof("config source %q reload recovered", s.Name())
 		}
 
-		if names := c.apply(cs); len(names) > 0 {
+		if names := c.apply(s.Name(), cs); len(names) > 0 {
 			c.scheduleNotify(names)
 		}
 
@@ -342,8 +356,12 @@ func (c *defaultConfigurator) scheduleReload(s Source) {
 // decoded, is skipped so that its previous value stays available. It returns the names of the
 // configurations whose value changed, so that reloading unchanged configs does not notify the
 // watchers.
-func (c *defaultConfigurator) apply(cs []*Configuration) []string {
-	values := make(map[string]any, len(cs))
+func (c *defaultConfigurator) apply(source string, cs []*Configuration) []string {
+	var (
+		values  = make(map[string]any, len(cs))
+		origins = make(map[string]configOrigin, len(cs))
+		removed = make([]*Configuration, 0)
+	)
 
 	for _, cc := range cs {
 		if cc.Name == "" {
@@ -352,6 +370,10 @@ func (c *defaultConfigurator) apply(cs []*Configuration) []string {
 			continue
 		}
 
+		if cc.Deleted {
+			removed = append(removed, cc)
+			continue
+		}
 		if len(cc.Content) == 0 {
 			continue
 		}
@@ -365,9 +387,10 @@ func (c *defaultConfigurator) apply(cs []*Configuration) []string {
 		}
 
 		values[cc.Name] = v
+		origins[cc.Name] = configOrigin{source, cc.FullPath}
 	}
 
-	if len(values) == 0 {
+	if len(values) == 0 && len(removed) == 0 {
 		return nil
 	}
 
@@ -375,9 +398,20 @@ func (c *defaultConfigurator) apply(cs []*Configuration) []string {
 	defer c.mu.Unlock()
 
 	dst := c.shallowCopy()
-	changed := make([]string, 0, len(values))
-
+	changed := make([]string, 0, len(values)+len(removed))
+	for _, cc := range removed {
+		var (
+			name   = cc.Name
+			origin = configOrigin{source, cc.FullPath}
+		)
+		if _, replaced := values[name]; !replaced && c.owners[name] == origin {
+			delete(c.owners, name)
+			delete(dst, name)
+			changed = append(changed, name)
+		}
+	}
 	for name, v := range values {
+		c.owners[name] = origins[name]
 		if current, ok := dst[name]; !ok || !reflect.DeepEqual(current, v) {
 			changed = append(changed, name)
 		}
@@ -555,7 +589,7 @@ func (c *defaultConfigurator) watchSource(s Source, reloadOnOpen bool) {
 
 		// A background reload already covers the source, so the watcher does not issue a second load
 		// for the same failure.
-		if reloadOnOpen && !c.reloadRunning(s) {
+		if reloadOnOpen && !reconcilesOnWatch(s) && !c.reloadRunning(s) {
 			// Reload the source after the watcher is registered, so that a change that happened
 			// between the previous load and the watch registration is not lost. Unchanged configs
 			// are not reported, so reopening a watcher does not notify the watchers again.
@@ -593,7 +627,7 @@ func (c *defaultConfigurator) watchSource(s Source, reloadOnOpen bool) {
 
 		warned = false
 
-		if !c.consume(w) {
+		if !c.consume(s, w) {
 			delay = watchMinBackoff
 		}
 
@@ -619,14 +653,14 @@ func (c *defaultConfigurator) reloadSource(s Source) ([]string, error) {
 		return nil, err
 	}
 
-	return c.apply(cs), nil
+	return c.apply(s.Name(), cs), nil
 }
 
 // consume reads the changes of a watcher until it stops or the configurator is closed. Any read
 // error ends the watcher as well: the caller reopens it and reloads the source, which restores the
 // events that were lost during the failure (for example, an fsnotify overflow). It reports whether
 // the watcher ended with a failure, so the caller can keep the backoff growing.
-func (c *defaultConfigurator) consume(w Watcher) (errored bool) {
+func (c *defaultConfigurator) consume(s Source, w Watcher) (errored bool) {
 	defer w.Stop()
 
 	for {
@@ -654,7 +688,7 @@ func (c *defaultConfigurator) consume(w Watcher) (errored bool) {
 			return false
 		}
 
-		if names := c.apply(cs); len(names) > 0 {
+		if names := c.apply(s.Name(), cs); len(names) > 0 {
 			c.scheduleNotify(names)
 		}
 	}

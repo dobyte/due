@@ -224,6 +224,7 @@ func TestParseInstancesSkipsInvalidRoutes(t *testing.T) {
 	instances := []model.Instance{
 		{
 			Healthy: true,
+			Weight:  1,
 			Enable:  true,
 			Metadata: map[string]string{
 				metaFieldID:     "bad",
@@ -232,6 +233,7 @@ func TestParseInstancesSkipsInvalidRoutes(t *testing.T) {
 		},
 		{
 			Healthy: true,
+			Weight:  1,
 			Enable:  true,
 			Metadata: map[string]string{
 				metaFieldID:     "good",
@@ -263,6 +265,7 @@ func TestParseInstancesAllInvalid(t *testing.T) {
 	instances := []model.Instance{
 		{
 			Healthy: true,
+			Weight:  1,
 			Enable:  true,
 			Metadata: map[string]string{
 				metaFieldID:     "bad-1",
@@ -271,6 +274,7 @@ func TestParseInstancesAllInvalid(t *testing.T) {
 		},
 		{
 			Healthy: true,
+			Weight:  1,
 			Enable:  true,
 			Metadata: map[string]string{
 				metaFieldID:     "bad-2",
@@ -280,8 +284,8 @@ func TestParseInstancesAllInvalid(t *testing.T) {
 	}
 
 	services, err := parseInstances(instances)
-	if !errors.Is(err, errAllInstancesParseFailed) {
-		t.Fatalf("parseInstances() error = %v, want %v", err, errAllInstancesParseFailed)
+	if !errors.Is(err, errors.ErrAllInstancesParseFailed) {
+		t.Fatalf("parseInstances() error = %v, want %v", err, errors.ErrAllInstancesParseFailed)
 	}
 
 	if services != nil {
@@ -316,6 +320,7 @@ func TestWatcherCallbackKeepsSnapshotWhenAllInstancesFail(t *testing.T) {
 	wm.callback([]model.Instance{
 		{
 			Healthy: true,
+			Weight:  1,
 			Enable:  true,
 			Metadata: map[string]string{
 				metaFieldID:     "bad",

@@ -8,6 +8,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dobyte/due/v2/core/net"
 	"github.com/dobyte/due/v2/encoding/json"
@@ -16,6 +17,7 @@ import (
 	"github.com/dobyte/due/v2/registry"
 	"github.com/dobyte/due/v2/utils/xconv"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients"
+	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	"golang.org/x/sync/singleflight"
@@ -42,66 +44,95 @@ var _ registry.Registry = &Registry{}
 
 // Registry is a service registry and discovery component backed by Nacos.
 type Registry struct {
-	err      error
-	opts     *options
-	builtin  bool
-	watchers sync.Map
-	group    singleflight.Group
-	closed   atomic.Bool
+	opts       *options
+	builtin    bool
+	closed     atomic.Bool
+	ops        sync.RWMutex
+	initMu     sync.Mutex
+	create     func() (naming_client.INamingClient, error)
+	initErr    error
+	retryAt    time.Time
+	group      singleflight.Group
+	mu         sync.Mutex
+	watchers   map[string]*watcherMgr
+	wg         sync.WaitGroup
+	cleanupErr error
 }
 
 // NewRegistry returns a new service registry and discovery component.
 func NewRegistry(opts ...Option) *Registry {
-	o := defaultOptions()
+	var (
+		o = defaultOptions()
+		r = &Registry{opts: o, watchers: make(map[string]*watcherMgr)}
+	)
 	for _, opt := range opts {
 		opt(o)
 	}
 
-	r := &Registry{}
-	r.opts = o
-
-	if o.client == nil {
-		serverConfigs := make([]constant.ServerConfig, 0, len(o.urls))
-
-		for _, v := range o.urls {
-			serverConfig, err := parseServerConfig(v)
-			if err != nil {
-				log.Warnf("%s parse failed: %v", v, err)
-				continue
-			}
-
-			serverConfigs = append(serverConfigs, serverConfig)
-		}
-
-		if len(serverConfigs) == 0 {
-			r.err = errors.ErrInvalidArgument
-		} else {
-			r.builtin = true
-			o.client, r.err = clients.NewNamingClient(vo.NacosClientParam{
-				ServerConfigs: serverConfigs,
-				ClientConfig: &constant.ClientConfig{
-					TimeoutMs:            uint64(r.opts.timeout.Milliseconds()),
-					BeatInterval:         int64(r.opts.heartbeat.Milliseconds()),
-					NamespaceId:          r.opts.namespaceId,
-					Endpoint:             r.opts.endpoint,
-					RegionId:             r.opts.regionId,
-					AccessKey:            r.opts.accessKey,
-					SecretKey:            r.opts.secretKey,
-					OpenKMS:              r.opts.openKMS,
-					CacheDir:             r.opts.cacheDir,
-					Username:             r.opts.username,
-					Password:             r.opts.password,
-					LogDir:               r.opts.logDir,
-					LogLevel:             r.opts.logLevel,
-					NotLoadCacheAtStart:  true,
-					UpdateCacheWhenEmpty: true,
-					UpdateThreadNum:      20,
-				},
-			})
-		}
+	if o.client != nil {
+		return r
 	}
-
+	serverConfigs := make([]constant.ServerConfig, 0, len(o.urls))
+	for _, v := range o.urls {
+		sc, err := parseServerConfig(v)
+		if err != nil {
+			log.Warnf("%s parse failed: %v", v, err)
+			continue
+		}
+		serverConfigs = append(serverConfigs, sc)
+	}
+	if len(serverConfigs) == 0 {
+		r.initErr = errors.ErrInvalidArgument
+		return r
+	}
+	r.builtin = true
+	r.create = func() (naming_client.INamingClient, error) {
+		return clients.NewNamingClient(vo.NacosClientParam{
+			ServerConfigs: serverConfigs,
+			ClientConfig: &constant.ClientConfig{
+				TimeoutMs:            uint64(o.timeout.Milliseconds()),
+				BeatInterval:         int64(o.heartbeat.Milliseconds()),
+				NamespaceId:          o.namespaceId,
+				Endpoint:             o.endpoint,
+				RegionId:             o.regionId,
+				AccessKey:            o.accessKey,
+				SecretKey:            o.secretKey,
+				OpenKMS:              o.openKMS,
+				CacheDir:             o.cacheDir,
+				Username:             o.username,
+				Password:             o.password,
+				LogDir:               o.logDir,
+				LogLevel:             o.logLevel,
+				NotLoadCacheAtStart:  true,
+				UpdateCacheWhenEmpty: true,
+				AsyncUpdateService:   true,
+				UpdateThreadNum:      20,
+			},
+		})
+	}
+	_ = r.ensureClient()
 	return r
+}
+
+// ensureClient retries SDK construction at most once a second. Invalid options
+// have no factory and cannot be corrected by another attempt.
+func (r *Registry) ensureClient() error {
+	r.initMu.Lock()
+	defer r.initMu.Unlock()
+	if r.closed.Load() {
+		return errors.ErrRegistryClosed
+	}
+	if r.opts.client != nil || r.create == nil || time.Now().Before(r.retryAt) {
+		return r.initErr
+	}
+	client, err := r.create()
+	r.initErr = err
+	if err != nil {
+		r.retryAt = time.Now().Add(time.Second)
+		return err
+	}
+	r.opts.client = client
+	return nil
 }
 
 // Name returns the name of the service registry and discovery component.
@@ -111,14 +142,14 @@ func (r *Registry) Name() string {
 
 // Register registers a service instance.
 func (r *Registry) Register(ctx context.Context, ins *registry.ServiceInstance) error {
-	if r.err != nil {
-		return r.err
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	if r.closed.Load() {
-		return errors.ErrRegistryClosed
+	r.ops.RLock()
+	defer r.ops.RUnlock()
+	if err := r.ensureClient(); err != nil {
+		return err
 	}
-
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -198,14 +229,14 @@ func (r *Registry) Register(ctx context.Context, ins *registry.ServiceInstance) 
 
 // Deregister deregisters a service instance.
 func (r *Registry) Deregister(ctx context.Context, ins *registry.ServiceInstance) error {
-	if r.err != nil {
-		return r.err
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	if r.closed.Load() {
-		return errors.ErrRegistryClosed
+	r.ops.RLock()
+	defer r.ops.RUnlock()
+	if err := r.ensureClient(); err != nil {
+		return err
 	}
-
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -234,135 +265,136 @@ func (r *Registry) Deregister(ctx context.Context, ins *registry.ServiceInstance
 	return nil
 }
 
-// Watch watches the instance changes of the service with the given name.
+// Watch shares one worker per service. A canceled waiter releases its own
+// reference without interrupting the other callers waiting for initialization.
 func (r *Registry) Watch(ctx context.Context, serviceName string) (registry.Watcher, error) {
-	if r.err != nil {
-		return nil, r.err
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		r.mu.Lock()
+		if r.closed.Load() {
+			r.mu.Unlock()
+			return nil, errors.ErrRegistryClosed
+		}
+		m := r.watchers[serviceName]
+		if m == nil {
+			m = newWatcherMgr(r, serviceName, nil)
+			r.watchers[serviceName] = m
+			r.wg.Go(m.run)
+		}
+		if m.stopping {
+			r.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-m.done:
+				continue
+			}
+		}
+		w := &watcher{wm: m, changed: make(chan struct{}, 1), stopped: make(chan struct{})}
+		m.watchers[w] = struct{}{}
+		r.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			w.detach()
+			return nil, ctx.Err()
+		case <-m.stop:
+			return nil, errors.ErrRegistryClosed
+		case <-m.ready:
+			if m.initErr != nil {
+				w.detach()
+				return nil, m.initErr
+			}
+			if err := ctx.Err(); err != nil {
+				w.detach()
+				return nil, err
+			}
+			if r.closed.Load() {
+				w.detach()
+				return nil, errors.ErrRegistryClosed
+			}
+			w.signal()
+			return w, nil
+		}
 	}
+}
 
-	if r.closed.Load() {
-		return nil, errors.ErrRegistryClosed
-	}
-
+// Services returns the current snapshot. SDK calls have no context parameter,
+// so share an in-flight query and let each caller bound its own wait.
+func (r *Registry) Services(ctx context.Context, serviceName string) ([]*registry.ServiceInstance, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	mgr, err := r.doBuildWatcherMgr(ctx, serviceName)
-	if err != nil {
-		return nil, err
-	}
-
-	return mgr.fork()
-}
-
-// doBuildWatcherMgr returns the watch manager for serviceName.
-func (r *Registry) doBuildWatcherMgr(_ context.Context, serviceName string) (*watcherMgr, error) {
-	if mgr := r.loadWatcherMgr(serviceName); mgr != nil {
-		return mgr, nil
-	}
-
-	v, err, _ := r.group.Do(serviceName, func() (any, error) {
-		if mgr := r.loadWatcherMgr(serviceName); mgr != nil {
-			return mgr, nil
-		}
-
-		services, err := r.services(context.Background(), serviceName)
-		if err != nil {
-			return nil, err
-		}
-
-		mgr := newWatcherMgr(r, serviceName, services)
-		if err = mgr.init(); err != nil {
-			return nil, err
-		}
-
-		r.watchers.Store(serviceName, mgr)
-
-		// Store must not register an already closed watch manager when Close and Watch run
-		// concurrently.
-		if r.closed.Load() {
-			mgr.stop()
-			return nil, errors.ErrRegistryClosed
-		}
-
-		return mgr, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return v.(*watcherMgr), nil
-}
-
-// loadWatcherMgr loads the watch manager for serviceName.
-//
-// It only returns a manager that has not stopped, so that a stopped manager that has not yet been
-// removed from the registry is not returned.
-func (r *Registry) loadWatcherMgr(serviceName string) *watcherMgr {
-	if v, ok := r.watchers.Load(serviceName); ok {
-		if mgr, ok := v.(*watcherMgr); ok && !mgr.stopped.Load() {
-			return mgr
-		}
-	}
-
-	return nil
-}
-
-// Services returns the instances of the service with the given name.
-func (r *Registry) Services(ctx context.Context, serviceName string) ([]*registry.ServiceInstance, error) {
-	if r.err != nil {
-		return nil, r.err
-	}
-
+	r.mu.Lock()
 	if r.closed.Load() {
+		r.mu.Unlock()
 		return nil, errors.ErrRegistryClosed
 	}
-
-	if mgr := r.loadWatcherMgr(serviceName); mgr != nil {
-		if services, err := mgr.services(); err != nil {
-			log.Warnf("load %s services failed: %v", serviceName, err)
-		} else {
-			return services, nil
+	m := r.watchers[serviceName]
+	if m != nil && !m.stopping {
+		select {
+		case <-m.ready:
+			if m.initErr == nil {
+				snapshot := m.serviceInstances
+				r.mu.Unlock()
+				return cloneServices(snapshot), nil
+			}
+		default:
 		}
 	}
-
-	return r.services(ctx, serviceName)
-}
-
-// Close closes service registry and discovery.
-func (r *Registry) Close() error {
-	if r.err != nil {
-		return r.err
-	}
-
-	if !r.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-
-	r.watchers.Range(func(key, value any) bool {
-		value.(*watcherMgr).stop()
-		return true
+	r.mu.Unlock()
+	ch := r.group.DoChan(serviceName, func() (any, error) {
+		r.ops.RLock()
+		defer r.ops.RUnlock()
+		if err := r.ensureClient(); err != nil {
+			return nil, err
+		}
+		return r.selectServices(serviceName)
 	})
-
-	if r.builtin {
-		r.opts.client.CloseClient()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return cloneServices(res.Val.([]*registry.ServiceInstance)), nil
 	}
-
-	return nil
 }
 
-// services returns the instances of the service with the given name.
-func (r *Registry) services(_ context.Context, serviceName string) ([]*registry.ServiceInstance, error) {
+// Close drains the subscription workers and SDK calls before closing the client.
+func (r *Registry) Close() error {
+	r.mu.Lock()
+	if !r.closed.Swap(true) {
+		for _, m := range r.watchers {
+			m.shutdown()
+		}
+	}
+	r.mu.Unlock()
+	r.wg.Wait()
+	r.ops.Lock()
+	defer r.ops.Unlock()
+	if r.builtin && r.opts.client != nil {
+		r.opts.client.CloseClient()
+		r.opts.client = nil
+	}
+	return r.cleanupErr
+}
+
+func (r *Registry) selectServices(serviceName string) ([]*registry.ServiceInstance, error) {
 	instances, err := r.opts.client.SelectInstances(vo.SelectInstancesParam{
 		ServiceName: serviceName,
 		Clusters:    []string{r.opts.clusterName},
 		GroupName:   r.opts.groupName,
 		HealthyOnly: true,
 	})
-	if err != nil && instances == nil {
+	// v2.3.6 reports an empty service as a non-nil empty slice plus this error.
+	if err != nil && !(instances != nil && len(instances) == 0 && err.Error() == "instance list is empty!") {
 		return nil, err
 	}
-
 	return parseInstances(instances)
 }

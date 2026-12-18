@@ -69,9 +69,9 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 // TestBuilderClose verifies whether the Builder.Close path releases all resources thoroughly.
 func TestBuilderClose(t *testing.T) {
 	discovery := &mockDiscovery{watcher: newMockWatcher()}
-	b := NewBuilder(&Options{Discovery: discovery})
-	if b.err != nil {
-		t.Fatalf("NewBuilder error: %v", b.err)
+	b, err := NewBuilder(t.Context(), &Options{Discovery: discovery})
+	if err != nil {
+		t.Fatalf("NewBuilder error: %v", err)
 	}
 	t.Cleanup(func() { _ = b.Close() })
 

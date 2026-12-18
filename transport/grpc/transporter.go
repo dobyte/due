@@ -3,22 +3,38 @@
 package grpc
 
 import (
+	"context"
 	"sync"
+	"time"
 
 	"github.com/dobyte/due/transport/grpc/v2/internal/client"
 	"github.com/dobyte/due/transport/grpc/v2/internal/server"
+	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/registry"
 	"github.com/dobyte/due/v2/transport"
+	"go.uber.org/atomic"
 )
 
-const name = "grpc"
+const (
+	name              = "grpc"
+	initialRetryDelay = time.Second
+	maxRetryDelay     = 30 * time.Second
+)
 
 // Transporter is a microservice transporter that creates servers and clients and manages the
 // lifecycle of client connections.
 type Transporter struct {
 	opts    *options
-	once    sync.Once
-	builder *client.Builder
+	ctx     context.Context
+	cancel  context.CancelFunc
+	builder atomic.Pointer[client.Builder]
+
+	// Serialize initialization across targets. Successful calls only load builder.
+	initMu     sync.Mutex
+	retired    *client.Builder // A builder completed during cancellation. Close owns its cleanup.
+	initErr    error
+	retryAt    time.Time
+	retryDelay time.Duration
 }
 
 // NewTransporter returns a new transporter configured with the given options.
@@ -28,7 +44,8 @@ func NewTransporter(opts ...Option) *Transporter {
 		opt(o)
 	}
 
-	return &Transporter{opts: o}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Transporter{opts: o, ctx: ctx, cancel: cancel}
 }
 
 // Name returns the transporter component name.
@@ -49,6 +66,8 @@ func (t *Transporter) NewServer() (transport.Server, error) {
 }
 
 // NewClient creates a microservice client.
+// After an initialization failure, calls return the last error until the next retry is due.
+// The first call after the delay retries initialization, with exponential backoff from 1s to 30s.
 //
 // The target may take one of the following forms:
 //
@@ -56,11 +75,15 @@ func (t *Transporter) NewServer() (transport.Server, error) {
 //	direct://711baf8d-8a06-11ef-b7df-f4f19e1f0070   direct connection by instance ID
 //	discovery://service_name                        service discovery by service name
 func (t *Transporter) NewClient(target string) (transport.Client, error) {
-	t.once.Do(func() {
-		t.builder = client.NewBuilder(&t.opts.client)
-	})
+	b := t.builder.Load()
+	if b == nil {
+		var err error
+		if b, err = t.initBuilder(); err != nil {
+			return nil, err
+		}
+	}
 
-	cc, err := t.builder.Build(target)
+	cc, err := b.Build(target)
 	if err != nil {
 		return nil, err
 	}
@@ -68,11 +91,59 @@ func (t *Transporter) NewClient(target string) (transport.Client, error) {
 	return client.NewClient(cc), nil
 }
 
-// Close closes the transporter and releases all client connections and resources.
+// Close cancels pending initialization and permanently closes the client side of the transporter.
 func (t *Transporter) Close() error {
-	if t.builder == nil {
+	if t.cancel == nil || t.ctx.Err() != nil {
 		return nil
 	}
+	t.cancel()
+	t.initMu.Lock()
+	b := t.builder.Swap(nil)
+	if b == nil {
+		b = t.retired
+	}
+	t.retired = nil
+	t.initMu.Unlock()
 
-	return t.builder.Close()
+	// Stop and connection callbacks may call NewClient on this transporter.
+	if b != nil {
+		return b.Close()
+	}
+	return nil
+}
+
+func (t *Transporter) initBuilder() (*client.Builder, error) {
+	// A cancelled discovery call may still be unwinding under initMu.
+	if t.ctx.Err() != nil {
+		return nil, errors.ErrClientClosed
+	}
+	t.initMu.Lock()
+	defer t.initMu.Unlock()
+
+	if t.ctx.Err() != nil {
+		return nil, errors.ErrClientClosed
+	}
+	if b := t.builder.Load(); b != nil {
+		return b, nil
+	}
+	if t.initErr != nil && time.Now().Before(t.retryAt) {
+		return nil, t.initErr
+	}
+
+	b, err := client.NewBuilder(t.ctx, &t.opts.client)
+	if t.ctx.Err() != nil {
+		t.retired = b
+		return nil, errors.ErrClientClosed
+	}
+	if err != nil {
+		t.initErr = err
+		// Measure from completion so a slow failed attempt still gets a full cooldown.
+		t.retryDelay = min(maxRetryDelay, max(initialRetryDelay, 2*t.retryDelay))
+		t.retryAt = time.Now().Add(t.retryDelay)
+		return nil, err
+	}
+
+	t.initErr = nil
+	t.builder.Store(b)
+	return b, nil
 }

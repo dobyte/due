@@ -2,6 +2,7 @@ package nacos
 
 import (
 	"context"
+	"maps"
 	"sync"
 
 	"github.com/dobyte/due/v2/config"
@@ -14,6 +15,7 @@ type watcher struct {
 	source  *Source                          // Config source
 	chWatch chan struct{}                    // Config change notification signal
 	mu      sync.Mutex                       // Mutex guarding the pending configurations
+	known   map[string]string                // Digests, owned by the source refresh worker
 	pending map[string]*config.Configuration // Pending configurations, keyed by full path to merge the latest one
 }
 
@@ -24,7 +26,12 @@ func newWatcher(ctx context.Context, s *Source) *watcher {
 	w.source = s
 	w.chWatch = make(chan struct{}, 1)
 	w.pending = make(map[string]*config.Configuration)
-
+	s.cacheMu.Lock()
+	w.known = maps.Clone(s.baseline)
+	s.cacheMu.Unlock()
+	if w.known == nil {
+		w.known = make(map[string]string)
+	}
 	return w
 }
 
@@ -86,7 +93,7 @@ func (w *watcher) takePending() []*config.Configuration {
 // Stop stops watching.
 //
 // Watching is managed by [Source], so stopping a single watcher does not need to
-// cancel config listening; the [Source]'s internal search and listen loops are
+// cancel config listening; the [Source]'s refresh worker is
 // responsible for registering and cancelling listening.
 func (w *watcher) Stop() error {
 	w.cancel()

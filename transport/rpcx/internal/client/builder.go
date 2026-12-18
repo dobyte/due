@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/url"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/dobyte/due/transport/rpcx/v2/internal/resolver"
@@ -28,16 +27,17 @@ const defaultTimeout = 10 * time.Second
 // Builder is the client connection pool builder that creates rpcx connection pools and manages
 // their lifecycle.
 type Builder struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	err      error
-	opts     *Options
-	dialOpts cli.Option
-	builders map[string]resolver.Builder
-	sfg      singleflight.Group
-	pools    sync.Map
-	watcher  registry.Watcher
-	closed   atomic.Bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	opts      *Options
+	dialOpts  cli.Option
+	builders  map[string]resolver.Builder
+	sfg       singleflight.Group
+	pools     sync.Map
+	watcher   registry.Watcher
+	watchDone chan struct{}
+	poolMu    sync.RWMutex // OneClientPool.Close clears the slice read by Get.
+	closed    bool
 }
 
 // Options holds the client options.
@@ -50,36 +50,31 @@ type Options struct {
 	FailMode   cli.FailMode
 }
 
-// NewBuilder returns a new client connection pool builder.
-//
-// It registers the direct and service discovery resolvers, and initializes the TLS transport
-// configuration as needed.
-func NewBuilder(opts *Options) *Builder {
+// NewBuilder prepares the resolvers and TLS configuration. The caller must run InitDiscovery
+// before publishing the builder and close it even if InitDiscovery fails.
+func NewBuilder(ctx context.Context, opts *Options) (*Builder, error) {
 	b := &Builder{}
 	b.opts = opts
 	b.builders = make(map[string]resolver.Builder)
 	b.dialOpts = cli.DefaultOption
 	b.dialOpts.CompressType = proto.Gzip
-	b.ctx, b.cancel = context.WithCancel(context.Background())
 	b.RegisterBuilder(direct.NewBuilder())
 	if opts.Discovery != nil {
 		b.RegisterBuilder(discovery.NewBuilder())
 	}
 
 	if opts.CAFile != "" && opts.ServerName != "" {
-		b.dialOpts.TLSConfig, b.err = tls.MakeTCPClientTLSConfig(opts.CAFile, opts.ServerName)
+		cfg, err := tls.MakeTCPClientTLSConfig(opts.CAFile, opts.ServerName)
+		if err != nil {
+			return nil, err
+		}
+		b.dialOpts.TLSConfig = cfg
 	} else if opts.CAFile != "" || opts.ServerName != "" {
 		log.Warn("rpcx client use insecure credentials")
 	}
 
-	if b.err == nil {
-		if err := b.init(); err != nil {
-			b.cancel()
-			b.err = err
-		}
-	}
-
-	return b
+	b.ctx, b.cancel = context.WithCancel(ctx)
+	return b, nil
 }
 
 // RegisterBuilder registers a resolver builder.
@@ -87,9 +82,9 @@ func (b *Builder) RegisterBuilder(builder resolver.Builder) {
 	b.builders[builder.Scheme()] = builder
 }
 
-// init initializes service discovery by loading the initial instances and starting the instance
-// change watcher.
-func (b *Builder) init() error {
+// InitDiscovery subscribes before loading instances. Close owns the subscription from the
+// moment Watch succeeds, including on cancellation or a failed initial query.
+func (b *Builder) InitDiscovery() error {
 	if b.opts.Discovery == nil {
 		return nil
 	}
@@ -100,19 +95,21 @@ func (b *Builder) init() error {
 	if err != nil {
 		return err
 	}
+	b.watcher = watcher
+	if err := b.ctx.Err(); err != nil {
+		return err
+	}
 
 	ctx, cancel = context.WithTimeout(b.ctx, defaultTimeout)
 	instances, err := b.opts.Discovery.Services(ctx, cluster.Mesh.String())
 	cancel()
 	if err != nil {
-		_ = watcher.Stop()
-
 		return err
 	}
 
-	b.watcher = watcher
 	b.updateInstances(instances)
 
+	b.watchDone = make(chan struct{})
 	go b.watch()
 
 	return nil
@@ -120,6 +117,7 @@ func (b *Builder) init() error {
 
 // watch watches service instance changes and synchronizes them to the resolver builders.
 func (b *Builder) watch() {
+	defer close(b.watchDone)
 	for {
 		select {
 		case <-b.ctx.Done():
@@ -128,13 +126,20 @@ func (b *Builder) watch() {
 		}
 
 		instances, err := b.watcher.Next()
+		if b.ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			if errors.Is(err, errors.ErrWatcherStopped) {
 				// The watcher has stopped; exit the loop to avoid spinning.
 				return
 			}
 			// For other errors, back off briefly and retry to avoid a busy loop.
-			time.Sleep(time.Second)
+			select {
+			case <-b.ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
 			continue
 		}
 
@@ -154,27 +159,26 @@ func (b *Builder) updateInstances(instances []*registry.ServiceInstance) {
 // A connection pool for the same target is cached and reused, and singleflight prevents concurrent
 // duplicate pool creation.
 func (b *Builder) Build(target string) (*cli.OneClient, error) {
-	if b.err != nil {
-		return nil, b.err
-	}
-
-	if b.closed.Load() {
+	b.poolMu.RLock()
+	if b.closed {
+		b.poolMu.RUnlock()
 		return nil, errors.ErrClientClosed
 	}
 
-	u, err := url.Parse(target)
-	if err != nil {
-		return nil, err
+	if val, ok := b.pools.Load(target); ok {
+		c := val.(*cli.OneClientPool).Get()
+		b.poolMu.RUnlock()
+		return c, nil
 	}
 
-	val, ok := b.pools.Load(target)
-	if ok {
-		return val.(*cli.OneClientPool).Get(), nil
-	}
-
-	val, err, _ = b.sfg.Do(target, func() (any, error) {
-		if b.closed.Load() {
-			return nil, errors.ErrClientClosed
+	defer b.poolMu.RUnlock()
+	val, err, _ := b.sfg.Do(target, func() (any, error) {
+		if pool, ok := b.pools.Load(target); ok {
+			return pool, nil
+		}
+		u, err := url.Parse(target)
+		if err != nil {
+			return nil, err
 		}
 
 		builder, ok := b.builders[u.Scheme]
@@ -187,12 +191,15 @@ func (b *Builder) Build(target string) (*cli.OneClient, error) {
 			return nil, err
 		}
 
-		size := b.opts.PoolSize
+		var (
+			pool       *cli.OneClientPool
+			selectMode cli.SelectMode
+			size       = b.opts.PoolSize
+		)
 		if size <= 0 {
 			size = defaultPoolSize
 		}
 
-		var selectMode cli.SelectMode
 		switch b.opts.Dispatch {
 		case def.Random:
 			selectMode = cli.RandomSelect
@@ -204,17 +211,8 @@ func (b *Builder) Build(target string) (*cli.OneClient, error) {
 			selectMode = cli.RoundRobin
 		}
 
-		pool := cli.NewOneClientPool(size, b.opts.FailMode, selectMode, dis, b.dialOpts)
-
+		pool = cli.NewOneClientPool(size, b.opts.FailMode, selectMode, dis, b.dialOpts)
 		b.pools.Store(target, pool)
-
-		// Prevent storing an already-closed connection pool when Close and Build run concurrently.
-		if b.closed.Load() {
-			pool.Close()
-			b.pools.Delete(target)
-			return nil, errors.ErrClientClosed
-		}
-
 		return pool, nil
 	})
 	if err != nil {
@@ -226,11 +224,28 @@ func (b *Builder) Build(target string) (*cli.OneClient, error) {
 
 // Close closes the builder and releases all connection pools and watch resources. It is idempotent.
 func (b *Builder) Close() error {
-	if !b.closed.CompareAndSwap(false, true) {
+	// Wait for all pool creation and Get calls before releasing any pool.
+	b.poolMu.Lock()
+	if b.closed {
+		b.poolMu.Unlock()
 		return nil
 	}
+	b.closed = true
+	b.poolMu.Unlock()
 
 	var firstErr error
+
+	b.cancel()
+	// A failed Stop may leave Next blocked. Never hold up connection cleanup on it.
+	if b.watcher != nil {
+		if firstErr = b.watcher.Stop(); firstErr == nil && b.watchDone != nil {
+			select {
+			case <-b.watchDone:
+			case <-time.After(time.Second):
+				firstErr = context.DeadlineExceeded
+			}
+		}
+	}
 
 	// Close all connection pools.
 	b.pools.Range(func(_, value any) bool {
@@ -238,18 +253,6 @@ func (b *Builder) Close() error {
 		return true
 	})
 	b.pools.Clear()
-
-	// Notify the watch goroutine to exit.
-	if b.cancel != nil {
-		b.cancel()
-	}
-
-	// Stop the service discovery watcher and unblock Next.
-	if b.watcher != nil {
-		if err := b.watcher.Stop(); err != nil {
-			firstErr = err
-		}
-	}
 
 	// Close the resolver builders and release the watch resources.
 	for _, builder := range b.builders {

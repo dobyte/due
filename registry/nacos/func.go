@@ -1,6 +1,7 @@
 package nacos
 
 import (
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -18,20 +19,20 @@ import (
 // enforced by Nacos 2.3.0+. Older versions do not enforce it.
 const nacosMetadataLimit = 1024
 
-var errAllInstancesParseFailed = errors.New("all instances parse failed")
-
 // parseInstances parses a service instance list.
 //
 // Instances with invalid metadata are logged and skipped. An error is returned only when every
 // healthy instance fails to parse, so that callers keep the previous snapshot instead of clearing
 // the routing table.
 func parseInstances(instances []model.Instance) ([]*registry.ServiceInstance, error) {
-	services := make([]*registry.ServiceInstance, 0, len(instances))
-
-	var total, failed int
+	var (
+		total    int
+		failed   int
+		services = make([]*registry.ServiceInstance, 0, len(instances))
+	)
 
 	for _, instance := range instances {
-		if !instance.Healthy || !instance.Enable {
+		if !instance.Healthy || !instance.Enable || !(instance.Weight > 0) {
 			continue
 		}
 
@@ -51,7 +52,7 @@ func parseInstances(instances []model.Instance) ([]*registry.ServiceInstance, er
 	}
 
 	if total > 0 && failed == total {
-		return nil, errAllInstancesParseFailed
+		return nil, errors.ErrAllInstancesParseFailed
 	}
 
 	return services, nil
@@ -69,7 +70,7 @@ func parseInstance(instance model.Instance) (*registry.ServiceInstance, error) {
 	ins.Routes = make([]registry.Route, 0)
 	ins.Events = make([]int, 0)
 	ins.Services = make([]string, 0)
-	ins.Weight = xconv.Int(instance.Metadata[metaFieldWeight])
+	ins.Weight = int(math.Ceil(instance.Weight))
 	ins.Metadata = make(map[string]string)
 
 	if v := instance.Metadata[metaFieldRoutes]; v != "" {

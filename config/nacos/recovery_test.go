@@ -1,0 +1,267 @@
+package nacos
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/dobyte/due/v2/config"
+	"github.com/dobyte/due/v2/errors"
+	"github.com/nacos-group/nacos-sdk-go/v2/clients/cache"
+	"github.com/nacos-group/nacos-sdk-go/v2/model"
+	"github.com/nacos-group/nacos-sdk-go/v2/util"
+	"github.com/nacos-group/nacos-sdk-go/v2/vo"
+)
+
+type snapshotStub struct {
+	*stubConfigClient
+	exports int
+}
+
+func (c *snapshotStub) Export(string) (map[string]string, error) {
+	c.exports++
+	return map[string]string{"app.json": "old"}, nil
+}
+
+func TestExportDigestAndKMS(t *testing.T) {
+	var (
+		c = &snapshotStub{stubConfigClient: &stubConfigClient{page: &model.ConfigPage{
+			TotalCount: 1, PagesAvailable: 1, PageNumber: 1, PageItems: []model.ConfigItem{{DataId: "app.json", Md5: util.Md5("fetched")}},
+		}}}
+		s = &Source{opts: &options{client: c}}
+	)
+	for range 2 {
+		configs, err := s.Load(t.Context())
+		if err != nil || string(configs[0].Content) != "fetched" {
+			t.Fatal(configs, err)
+		}
+	}
+	if c.getCalls.Load() != 1 {
+		t.Fatal("mismatching export was not refetched and cached")
+	}
+	c.page.PageItems[0].Md5 = util.Md5("other")
+	if _, e := s.Load(t.Context()); e == nil {
+		t.Fatal("accepted mismatching GetConfig")
+	}
+	if s.cache["app.json"].content != "fetched" {
+		t.Fatal("replaced last good cache")
+	}
+	s.cache = nil
+	s.opts.openKMS = true
+	c.page.PageItems[0].Content = "ciphertext"
+	configs, err := s.Load(t.Context())
+	if err != nil || string(configs[0].Content) != "fetched" || c.exports != 1 || !s.cacheIsEmpty() {
+		t.Fatal(configs, err, c.exports)
+	}
+}
+
+func TestSnapshotPolicy(t *testing.T) {
+	var (
+		o   = defaultOptions()
+		dir = filepath.Join(t.TempDir(), "config")
+		key = util.GetConfigCacheKey("a.json", o.groupName, o.namespaceId)
+	)
+	o.cacheDir = filepath.Dir(dir)
+	o.client = &stubConfigClient{}
+	if !newClientConfig(o).DisableUseSnapShot {
+		t.Fatal("snapshot fallback enabled by default")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cache.GetConfigFailOverContentFileName(key, dir), []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Source{opts: o, builtin: true}
+	if _, err := s.Load(t.Context(), "a.json"); err == nil {
+		t.Fatal("strict read accepted failover")
+	}
+	WithAllowSnapshot(true)(o)
+	if newClientConfig(o).DisableUseSnapShot {
+		t.Fatal("snapshot option ignored")
+	}
+	if _, err := s.Load(t.Context(), "a.json"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type changeClient struct {
+	*stubConfigClient
+	current  string
+	listener vo.Listener
+	canceled int
+	closed   bool
+}
+
+func (c *changeClient) ListenConfig(p vo.ConfigParam) error {
+	c.listener = p.OnChange
+	return nil
+}
+func (c *changeClient) CancelListenConfig(vo.ConfigParam) error  { c.canceled++; return nil }
+func (c *changeClient) CloseClient()                             { c.closed = true }
+func (c *changeClient) GetConfig(vo.ConfigParam) (string, error) { return c.current, nil }
+func (c *changeClient) PublishConfig(p vo.ConfigParam) (bool, error) {
+	c.current = p.Content
+	return true, nil
+}
+
+func TestReconcileStartupDelayedCallbackAndDelete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			c = &changeClient{stubConfigClient: &stubConfigClient{}, current: "old"}
+			s = NewSource(WithClient(c), WithFiles("app.json"), WithMode(config.ReadWrite)).(*Source)
+		)
+		if _, err := s.Load(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		c.current = "between"
+		c.listener("", "", "app.json", "between")
+		synctest.Wait()
+		w, err := s.Watch(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(want string, deleted bool) {
+			t.Helper()
+			vals, err := w.Next()
+			if err != nil || len(vals) != 1 || string(vals[0].Content) != want || vals[0].Deleted != deleted {
+				t.Fatal(vals, err)
+			}
+		}
+		check("between", false)
+		synctest.Wait()
+		if err := s.Store(t.Context(), "app.json", []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		c.listener("", "", "app.json", "old")
+		synctest.Wait()
+		check("new", false)
+		c.current = ""
+		c.listener("", "", "app.json", "")
+		check("", true)
+		if err := s.Close(); err != nil || c.closed || c.canceled != 1 {
+			t.Fatal(err, c.closed, c.canceled)
+		}
+	})
+}
+
+func TestWriteOnlyNoReadOrListen(t *testing.T) {
+	var (
+		c = &stubConfigClient{}
+		s = NewSource(WithClient(c), WithMode(config.WriteOnly))
+	)
+	defer s.Close()
+	if _, err := s.Load(t.Context()); !errors.Is(err, errors.ErrNoOperationPermission) {
+		t.Fatal(err)
+	}
+	if _, err := s.Watch(t.Context()); !errors.Is(err, errors.ErrNoOperationPermission) {
+		t.Fatal(err)
+	}
+	if err := s.Store(t.Context(), "a.json", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if c.getCalls.Load()+c.calls.Load()+c.listenCalls.Load() != 0 {
+		t.Fatal("write-only source performed reads")
+	}
+}
+
+func TestIncompleteCatalogKeepsLastState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			c    = &changeClient{stubConfigClient: &stubConfigClient{}, current: `{"value":"old"}`}
+			item = model.ConfigItem{DataId: "app.json", Md5: util.Md5(c.current)}
+		)
+		c.page = &model.ConfigPage{PageNumber: 1, PagesAvailable: 1, TotalCount: 1, PageItems: []model.ConfigItem{item}}
+		s := NewSource(WithClient(c)).(*Source)
+		cfg := config.NewConfigurator(config.WithSources(s))
+		defer cfg.Close()
+		synctest.Wait()
+		if !cfg.Has("app") {
+			t.Fatal("initial config missing")
+		}
+		c.page = &model.ConfigPage{PageNumber: 1, PagesAvailable: 2, TotalCount: 2, PageItems: []model.ConfigItem{{DataId: "other.json"}}}
+		if _, err := s.Load(t.Context()); err == nil {
+			t.Fatal("repeated page accepted")
+		}
+		s.rescan <- struct{}{}
+		synctest.Wait()
+		if c.canceled != 0 || !cfg.Has("app") || s.cache["app.json"].content != c.current {
+			t.Fatal("partial scan changed last good state")
+		}
+		c.page = &model.ConfigPage{PageNumber: 1, PageItems: []model.ConfigItem{}}
+		s.rescan <- struct{}{}
+		synctest.Wait()
+		if c.canceled != 1 || cfg.Has("app") {
+			t.Fatal("confirmed deletion was not applied")
+		}
+	})
+}
+
+func TestIndependentExportCooldown(t *testing.T) {
+	var (
+		exports atomic.Int32
+		lists   atomic.Int32
+		server  = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, configExportPath) {
+				exports.Add(1)
+				http.NotFound(w, r)
+				return
+			}
+			lists.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"data":{"pageNumber":1,"pageItems":[]}}`))
+		}))
+	)
+	defer server.Close()
+	c := NewListConfigClient(&stubConfigClient{}, WithUrls(server.URL)).(*listClient)
+	_, _ = c.Export("group")
+	_, _ = c.Export("group")
+	_, _ = c.SearchConfig(vo.SearchConfigParam{Search: "blur"})
+	if lists.Load() != 1 || exports.Load() != 1 {
+		t.Fatal(lists.Load(), exports.Load())
+	}
+	c.exportRetryAt.Store(time.Now().Add(-time.Second).UnixNano())
+	_, _ = c.Export("group")
+	if exports.Load() != 2 {
+		t.Fatal("export did not retry")
+	}
+}
+
+func TestExportSizeLimit(t *testing.T) {
+	if _, err := readLimited(strings.NewReader("abcd"), 3); err == nil {
+		t.Fatal("oversized body accepted")
+	}
+	data := makeExportZip("group", map[string]string{"big": strings.Repeat("x", maxEntryBytes+1)})
+	if _, err := parseExport(data, "group"); err == nil {
+		t.Fatal("oversized entry accepted")
+	}
+}
+
+func TestInitialLoadFailureRecoversThroughWatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			c   = &changeClient{stubConfigClient: &stubConfigClient{searchErr: errors.New("unavailable")}, current: `{"value":"recovered"}`}
+			s   = NewSource(WithClient(c)).(*Source)
+			cfg = config.NewConfigurator(config.WithSources(s))
+		)
+		defer cfg.Close()
+		synctest.Wait()
+		if cfg.Has("app") {
+			t.Fatal("failed startup should not publish data")
+		}
+		c.searchErr = nil
+		c.page = &model.ConfigPage{PageNumber: 1, PagesAvailable: 1, TotalCount: 1, PageItems: []model.ConfigItem{{DataId: "app.json", Md5: util.Md5(c.current)}}}
+		s.rescan <- struct{}{}
+		synctest.Wait()
+		if cfg.Get("app.value").String() != "recovered" {
+			t.Fatal("missing recovery")
+		}
+	})
+}

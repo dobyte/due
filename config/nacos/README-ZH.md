@@ -48,6 +48,8 @@ go get -u github.com/dobyte/due/config/nacos/v2@latest
         secretKey = ""
         # 是否开启KMS，DataId需以cipher-开头。默认为false
         openKMS = false
+        # 远程读取失败时是否允许内置 SDK 使用磁盘快照，默认关闭
+        allowSnapshot = false
         # 服务信息缓存目录。默认为./run/nacos/config/cache
         cacheDir = "./run/nacos/config/cache"
         # Nacos服务端API认证用户名。默认为空
@@ -75,7 +77,7 @@ import (
 
 func main() {
     // 设置全局配置器
-    config.SetConfigurator(config.NewConfigurator(config.WithSources(nacos.NewSource())))
+    config.SetConfigurator(config.NewConfigurator(config.WithSources(nacos.NewSource(nacos.WithMode(config.ReadWrite)))))
 
     ctx := context.Background()
     filepath := "config.toml"
@@ -139,6 +141,15 @@ source := nacos.NewSource(
 * 精确条目始终按 dataId 直接读取，不触发搜索；含模式时结果按 dataId 升序返回，保证确定性；
 * 服务端过滤语义（v1 blur 与 v3 admin list 的 dataId 参数）在不同 Nacos 版本可能存在差异，上线前需在目标版本实测。
 
-### 4.详细示例
+### 4.故障恢复与删除
+
+* 内置客户端默认禁用读取失败后的磁盘快照回退。发现本地非空 failover 覆盖文件时，严格读取会返回错误。确需离线回退时设置 `allowSnapshot = true` 或传入 `WithAllowSnapshot(true)`。启用后单文件读取可能返回历史内容。注入的客户端需自行设置 SDK 读取策略。
+* 全量加载会校验列表提供的 MD5。导出与列表版本不一致时，组件重新读取对应 dataId。再次校验失败会返回错误并保留上一次成功的缓存。开启 KMS 后只通过 SDK 读取和解密。
+* v3 列表与导出独立降级，接口不支持或权限不足时冷却 1 分钟。导出下载上限为 32 MiB，单文件解压上限为 8 MiB，解压总量上限为 64 MiB，最多 10,000 个 ZIP 条目。超限时放弃导出，改用列表和单项读取。
+* 可读配置源在建立 Watch 后和每 10 秒校准一次。精确条目按 dataId 读取，分组和通配条目按完整列表校准。回调触发重新读取，写入成功不代表本地 Watch 已应用。列表分页异常会保留现有监听。
+* 完整列表确认移除后发送 `Configuration.Deleted`。精确 dataId 不依赖列表，SDK 将不存在的文件返回为空内容，组件据此处理删除。不要用空文件表示保留旧值。配置器只删除仍由该来源和路径提供的值，不恢复此前被覆盖的同名值。
+* `write-only` 跳过启动读取和监听，直接调用 Load 或 Watch 会返回权限错误。通过 `WithClient` 注入客户端时，组件关闭会取消自身注册的监听，客户端仍由调用方关闭。SDK 按 namespace、group 和 dataId 共用监听槽，避免多处用同一客户端监听相同条目。
+
+### 5.详细示例
 
 更多详细示例请点击[due-examples](https://github.com/dobyte/due-examples)

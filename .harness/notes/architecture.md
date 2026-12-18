@@ -287,6 +287,8 @@ sequenceDiagram
 | Gate 推送 `Ack=true` | Gate provider 已执行对应会话操作；正常推送是外网写队列接纳 |
 | 跨 Gate 多播/广播 `Ack=true` 返回的数量 | 成功接纳推送的会话数量；`Ack=false` 正常返回 0，不提供成功数量，0 不代表未推送 |
 
+按 UID 间接推送时，若 Gate 返回会话不存在，调用方会重新定位一次。只有目标 Gate 改变才重发，定位到原 Gate 时保留本次推送的会话错误。间接多播独立处理各目标，单个目标失败不会取消其他推送。开启 ACK 后，部分成功时只计成功数，全部失败时返回 0 和错误。解绑仍允许同一 Gate 上的会话已不存在。
+
 以上均不表示玩家已收到、解码或执行业务。对于需要确认的状态变更，业务协议应另设 request ID、应用层 ACK、补拉和去重。公网 Seq、内部 RPC seq、事件 ID 是不同概念，不应共同充当事务提交凭据。
 
 源码：[cluster/client/conn.go](../../cluster/client/conn.go)、[cluster/node/request.go](../../cluster/node/request.go) 的 `Parse/Reply/Response`、[internal/transporter/node/client.go](../../internal/transporter/node/client.go)、[internal/transporter/gate/client.go](../../internal/transporter/gate/client.go)。
@@ -490,6 +492,12 @@ Mesh Proxy 同时持有 GateLinker/NodeLinker，可向玩家 Push 或向 Node De
 | `direct://instance_id` | 依赖发现缓存按 Mesh 实例解析 |
 | `discovery://business_service_name` | 订阅 Mesh 实例并按 Services 过滤 |
 
+gRPC 和 RPCX 都在首次 `NewClient` 时初始化同一 `Transporter` 共享的构建器。配置了 Discovery 时，所有目标（包括直连地址）都要先完成 Mesh 实例查询和订阅。gRPC 先查询再订阅，RPCX 先订阅再查询，查询失败时会停止本次订阅。
+
+初始化失败后，重试间隔从 1 秒起逐次翻倍，最长 30 秒，从每次失败返回时计时。间隔内直接返回最近一次初始化错误，到期后的下一次调用触发重试，并发调用共享结果。初始化成功后复用构建器，`Close` 后禁止再次初始化。该机制不重放业务 RPC，也不改变 RPCX 的 FailMode。
+
+关闭时，传输器先取消初始化，在锁内移除构建器，再在锁外停止订阅并释放连接。自定义 Watcher 的 `Stop` 应及时返回并唤醒阻塞的 `Next`。若 `Stop` 返回错误，传输器保留该错误并继续清理。若 `Stop` 返回成功，传输器最多再等待 1 秒让监听协程退出，超时返回 `context.DeadlineExceeded` 并继续清理。该期限不覆盖 `Stop` 本身或注册中心的同步调用。自定义实现迟到返回的 `Next` 结果会被丢弃。
+
 gRPC/RPCX discovery 按每个业务服务独立采用 `Work > Busy > Hang`：没有 Work/Busy 时仍回退 Hang。它与 Node 无状态路由排除 Hang 的规则不同，Hang 不能单独充当 Mesh 的强制流量隔离措施；direct 实例调用也不遵循上述统一选择。
 
 gRPC 支持随机、轮询、加权轮询、一致性哈希；RPCX 映射到底层选择模式。gRPC 一致性哈希默认按 RPC FullMethodName，不是自动按 UID 的会话亲和性。RPCX 默认 Failtry 也不完成业务幂等。
@@ -518,7 +526,7 @@ gRPC 提供原生 ServerOption/DialOption 扩展点，可安装认证、deadline
 | --- | --- | --- |
 | etcd | 实例 key + Lease，默认 TTL 15 秒；KeepAlive；revision 连续 watch | 初始/恢复全量拉取、定期校正；通知合并为最新快照，调用端不瞬时同步 |
 | Consul | metadata 映射、TCP 检查 + TTL 心跳、passingOnly 健康查询 | blocking query 与退避；有限恢复失败可终止监听，需关注健康状态 |
-| Nacos | naming SDK、ephemeral/healthy 实例及订阅 | SDK 心跳与超时；部分 API 不完整透传 Go context |
+| Nacos | naming SDK、ephemeral/healthy 实例及订阅 | 先订阅再同步快照，每 10 秒校准。Services 和 Watch 可取消等待，底层调用仍受 SDK 超时约束 |
 | Polaris | Provider/Consumer API、实例订阅与权重 | 重复注册兼容；一致性与超时依赖 SDK 和配置 |
 
 etcd watcher 默认约每 5 分钟全量校正；etcd/Consul 的 Services 在 manager 健康时可读本地缓存，而非每次直读远端。注册成功、已开始监听、业务 readiness 是不同条件。
@@ -556,11 +564,12 @@ NodeLinker 观察绑定到本 NID 的用户时登记 Node 关闭等待计数，�
 
 `config` 是独立的业务配置中心，支持 File、etcd、Consul、Nacos、Polaris Source，以及 Get/Set/Match/Watch/Load/Store：
 
-- 初始加载按 source 参数顺序，同名配置后加载者覆盖前者；同名 Source 也可能覆盖查询映射。
+- 初始加载按 source 参数顺序，同名配置后加载者覆盖前者；同名 Source 保留首个实例。
 - Watch 以新事件合并当前视图，不是持续按静态 source 优先级重算；同名内容可能由后到事件覆盖。
 - Set 修改内存；Store 才尝试写源，仍受读写模式限制。
 - 配置内容支持 JSON/XML/YAML/TOML；它与消息 codec 的支持列表不同。
-- 文件 Remove/Rename 与上层配置删除不会清除已加载的值（存储是 merge-only）；空内容或解码失败的配置会被忽略并保留旧值，因此不应把“动态合并”当作严格快照替换。
+- 未显式标记删除时，文件缺失、空内容或解码失败会保留旧值。Nacos 对完整列表确认的移除及精确 dataId 读取返回的空内容发送 `Configuration.Deleted`，仅当来源和路径仍匹配时删除当前值。
+- Nacos 可读源的 Watch 自行校准初始快照和后续变更。内置 SDK 默认禁止远程失败时回退磁盘快照，兼容开关见 [Nacos 配置说明](../../config/nacos/README-ZH.md)。
 - 日志默认值：`core/config` 不内置 logger，未通过 `core/config.WithLogger` 注入时丢弃日志；`config` 门面默认注入 Due logger（`log` 包未初始化时回退标准库）；`etc` 在 `etc/logger.go` 自行实现标准库 logger 并显式注入。
 
 运行模式支持 debug、test、pre-release、release，优先级为配置文件 < `DUE_MODE` < `--mode` < `mode.SetMode`。mode 是进程级运行标志，不能代替环境 namespace、权限或部署隔离。

@@ -2,9 +2,12 @@ package nacos
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,9 +20,11 @@ import (
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients"
+	"github.com/nacos-group/nacos-sdk-go/v2/clients/cache"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
 	"github.com/nacos-group/nacos-sdk-go/v2/model"
+	"github.com/nacos-group/nacos-sdk-go/v2/util"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 	"golang.org/x/sync/errgroup"
 )
@@ -38,13 +43,6 @@ const (
 	refreshInterval = 10 * time.Second
 )
 
-// listenRequest is a listen request. It carries a dataId and the channel used to
-// report the listen result.
-type listenRequest struct {
-	dataId string     // Config dataId
-	done   chan error // Channel reporting the listen result
-}
-
 // cachedItem is the cached content of one config item.
 type cachedItem struct {
 	md5     string // Md5 reported by the config list
@@ -53,19 +51,21 @@ type cachedItem struct {
 
 // Source is a config source backed by Nacos.
 type Source struct {
-	err          error                 // Error encountered while building the client
-	opts         *options              // Config options
-	ctx          context.Context       // Context
-	cancel       context.CancelFunc    // Cancel function
-	builtin      bool                  // Whether the client is built in
-	opsMu        sync.RWMutex          // Guards the client against the in-flight Load and Store calls
-	version      uint64                // Current search version
-	versions     map[string]uint64     // Search version of each dataId
+	err          error              // Error encountered while building the client
+	opts         *options           // Config options
+	ctx          context.Context    // Context
+	cancel       context.CancelFunc // Cancel function
+	builtin      bool               // Whether the client is built in
+	opsMu        sync.RWMutex       // Guards the client against the in-flight Load and Store calls
+	closeErr     error
+	wake         chan struct{}
+	rescan       chan struct{}
+	dirtyMu      sync.Mutex
+	dirty        map[string]struct{}
+	baseline     map[string]string     // Last full load before Watch, guarded by cacheMu.
 	listening    map[string]struct{}   // dataIds whose listener is registered; refresh goroutine only
 	searchFailed bool                  // Whether a search failure was logged; refresh goroutine only
 	patternMode  bool                  // Whether the file list contains "*" patterns
-	chListen     chan listenRequest    // Listen request channel
-	chCancel     chan string           // Cancel-listen request channel
 	watchers     sync.Map              // Watcher set
 	once         sync.Once             // Ensures the shutdown runs only once
 	closed       atomic.Bool           // Whether the source has been closed
@@ -75,7 +75,7 @@ type Source struct {
 }
 
 // NewSource creates a config source. It builds a Nacos config center client from
-// the options and starts the config listen and refresh goroutines. When an
+// the options and starts the refresh worker for readable sources. When an
 // external client is supplied it takes precedence, and the caller is responsible
 // for closing it.
 func NewSource(opts ...Option) config.Source {
@@ -99,10 +99,10 @@ func NewSource(opts ...Option) config.Source {
 	}
 
 	s.ctx, s.cancel = context.WithCancel(o.ctx)
-	s.versions = make(map[string]uint64)
 	s.listening = make(map[string]struct{})
-	s.chListen = make(chan listenRequest)
-	s.chCancel = make(chan string)
+	s.wake = make(chan struct{}, 1)
+	s.rescan = make(chan struct{}, 1)
+	s.dirty = make(map[string]struct{})
 	s.cache = make(map[string]cachedItem)
 
 	if o.client == nil {
@@ -110,8 +110,9 @@ func NewSource(opts ...Option) config.Source {
 		s.builtin = true
 	}
 
-	s.wg.Go(s.listen)
-	s.wg.Go(s.refresh)
+	if s.err == nil && o.mode != config.WriteOnly {
+		s.wg.Go(s.refresh)
+	}
 
 	return s
 }
@@ -120,6 +121,13 @@ func NewSource(opts ...Option) config.Source {
 func (s *Source) Name() string {
 	return Name
 }
+
+// WriteOnly lets the configurator skip startup reads and watch retries.
+func (s *Source) WriteOnly() bool { return s.opts.mode == config.WriteOnly }
+
+// ReconcilesOnWatch tells the configurator to leave recovery to the refresh
+// worker. The worker reconciles each new watcher against its startup snapshot.
+func (s *Source) ReconcilesOnWatch() bool { return true }
 
 // Load loads configuration items.
 //
@@ -146,6 +154,12 @@ func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configurat
 		return nil, errors.ErrClosedConfigSource
 	}
 
+	if s.opts.mode == config.WriteOnly {
+		return nil, errors.ErrNoOperationPermission
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(file) > 0 && file[0] != "" {
 		if err := coreconfig.ValidateFileEntry(file[0]); err != nil {
 			return nil, err
@@ -165,107 +179,54 @@ func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configurat
 		return []*config.Configuration{configuration}, nil
 	}
 
-	if len(s.opts.files) > 0 {
-		// Pattern mode searches the group and keeps only the matching items, so the export shortcut
-		// and the fixed-list fast path do not apply.
-		if s.patternMode {
-			return s.loadPatterns(ctx)
-		}
-
-		// Fixed file list: load only the configured dataIds, without searching the group. These items
-		// carry no md5, so the content cache cannot detect a change: it is neither read nor replaced,
-		// and every explicit load or watcher reopen fetches the content of all listed dataIds.
-		configurations, _, err := s.loadItems(ctx, s.fixedItems())
-		if err != nil {
-			return nil, err
-		}
-
-		return configurations, nil
-	}
-
 	var (
-		index          = 1
-		configurations = make([]*config.Configuration, 0)
-		loaded         = make(map[string]cachedItem) // Content cache of this load
+		items    []model.ConfigItem
+		exported map[string]string
+		err      error
+		fixed    = len(s.opts.files) > 0 && !s.patternMode
 	)
-
-	// Optional: one-shot export to skip N GetConfig calls on the first load.
-	var exportContent map[string]string
-	if s.cacheIsEmpty() {
-		if ec, ok := s.opts.client.(exportClient); ok {
-			if contentMap, err := ec.Export(s.opts.groupName); err == nil && len(contentMap) > 0 {
-				exportContent = contentMap
+	if fixed {
+		items = s.fixedItems()
+	} else {
+		if len(s.opts.files) == 0 && !s.opts.openKMS && s.cacheIsEmpty() {
+			if ec, ok := s.opts.client.(exportClient); ok {
+				exported, _ = ec.Export(s.opts.groupName)
 			}
 		}
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-			// continue
-		}
-
-		result, err := s.searchPage(index, "")
+		items, err = s.discover(ctx)
 		if err != nil {
 			return nil, err
 		}
-
-		if len(result.PageItems) > 0 {
-			if exportContent != nil {
-				// Export shortcut: content already fetched, skip GetConfig per item.
-				for _, item := range result.PageItems {
-					content := exportContent[item.DataId]
-					if content == "" {
-						// The export missed this item; fetch it individually.
-						c, err := s.fetchContent(ctx, item.DataId)
-						if err != nil {
-							return nil, err
-						}
-						content = c
-					}
-
-					configurations = append(configurations, s.conv(item.DataId, content))
-					loaded[item.DataId] = cachedItem{md5: item.Md5, content: content}
-				}
-			} else {
-				configs, entries, err := s.loadItems(ctx, result.PageItems)
-				if err != nil {
-					return nil, err
-				}
-
-				configurations = append(configurations, configs...)
-
-				for dataId, entry := range entries {
-					loaded[dataId] = entry
-				}
+		for i, item := range items {
+			if content, ok := exported[item.DataId]; ok && matchesDigest(content, item.Md5) {
+				items[i].Content = content
 			}
 		}
-
-		if result.PageNumber >= result.PagesAvailable {
-			break
-		}
-
-		// Advance locally and stop when the response does not move forward, so that a page that
-		// does not echo the requested number cannot keep the loop on the same page forever.
-		next := result.PageNumber + 1
-		if next <= index {
-			break
-		}
-
-		index = next
 	}
-
-	// Replace the cache with the items of this load, so that removed items do not stay cached.
-	s.replaceCache(loaded)
-
-	// Keep the result deterministic regardless of the page and fetch completion order.
-	sort.Slice(configurations, func(i, j int) bool {
-		return configurations[i].FullPath < configurations[j].FullPath
-	})
-
-	return configurations, nil
+	configs, entries, err := s.loadItems(ctx, items)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(configs, func(i, j int) bool { return configs[i].FullPath < configs[j].FullPath })
+	baseline := make(map[string]string, len(configs))
+	for _, cfg := range configs {
+		if entry, ok := entries[cfg.FullPath]; ok {
+			baseline[cfg.FullPath] = entry.md5
+		} else {
+			baseline[cfg.FullPath] = util.Md5(string(cfg.Content))
+		}
+	}
+	s.cacheMu.Lock()
+	if !fixed {
+		s.cache = entries
+	}
+	// Keep the startup snapshot until a watcher can reconcile the intervening changes.
+	s.baseline = baseline
+	s.cacheMu.Unlock()
+	return configs, nil
 }
 
 // load loads a single configuration item. It fetches the content from the Nacos
@@ -295,33 +256,6 @@ func (s *Source) fixedItems() []model.ConfigItem {
 	}
 
 	return items
-}
-
-// loadPatterns loads the configurations selected by the configured patterns. It searches the group
-// instead of using the export shortcut, so that only the content of matching items is fetched.
-func (s *Source) loadPatterns(ctx context.Context) ([]*config.Configuration, error) {
-	items, err := s.discover(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	if len(items) == 0 {
-		return nil, nil
-	}
-
-	configurations, entries, err := s.loadItems(ctx, items)
-	if err != nil {
-		return nil, err
-	}
-
-	s.replaceCache(entries)
-
-	// Keep the result deterministic regardless of the fetch completion order.
-	sort.Slice(configurations, func(i, j int) bool {
-		return configurations[i].FullPath < configurations[j].FullPath
-	})
-
-	return configurations, nil
 }
 
 // discover returns the config list items selected by the configured files. A group with no file
@@ -419,43 +353,58 @@ func (s *Source) searchTerms() []string {
 // eachSearchPage pages through the config list of the group and calls fn for every page. dataId is
 // used as the server-side blur pattern; an empty value lists the whole group.
 func (s *Source) eachSearchPage(ctx context.Context, dataId string, fn func([]model.ConfigItem)) error {
-	index := 1
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			// continue
+	var (
+		total int
+		pages int
+		seen  = make(map[string]struct{})
+	)
+	for index := 1; ; index++ {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-
-		result, err := s.searchPage(index, dataId)
+		page, err := s.searchPage(index, dataId)
 		if err != nil {
 			return err
 		}
-
-		if len(result.PageItems) > 0 {
-			fn(result.PageItems)
+		if page == nil {
+			return errors.New("missing config page")
 		}
-
-		if result.PageNumber >= result.PagesAvailable {
+		if index == 1 {
+			total, pages = page.TotalCount, page.PagesAvailable
+			if total == 0 && len(page.PageItems) == 0 && (pages == 0 || pages == 1) && page.PageNumber == 1 {
+				return nil
+			}
+		}
+		if page.PageNumber != index || page.TotalCount != total || page.PagesAvailable != pages ||
+			pages < index || len(page.PageItems) == 0 || total < pages {
+			return fmt.Errorf("inconsistent Nacos config page %d", index)
+		}
+		for _, item := range page.PageItems {
+			if _, exists := seen[item.DataId]; exists || item.DataId == "" {
+				return fmt.Errorf("invalid or duplicate dataId on config page %d", index)
+			}
+			seen[item.DataId] = struct{}{}
+		}
+		if len(seen) > total || (len(seen) == total && index < pages) {
+			return errors.New("inconsistent Nacos config count")
+		}
+		fn(page.PageItems)
+		if index == pages {
+			if len(seen) != total {
+				return fmt.Errorf("incomplete config list: got %d of %d", len(seen), total)
+			}
 			return nil
 		}
-
-		// Advance locally and stop when the response does not move forward, so that a page that
-		// does not echo the requested number cannot keep the loop on the same page forever.
-		next := result.PageNumber + 1
-		if next <= index {
-			return nil
-		}
-
-		index = next
 	}
 }
 
-// loadItems loads one config list page. It reuses the cached content of an unchanged item and
+func matchesDigest(content, digest string) bool {
+	return digest != "" && strings.EqualFold(util.Md5(content), digest)
+}
+
+// loadItems loads the selected items. It reuses the cached content of an unchanged item and
 // fetches the content of a new or changed one, with a bounded number of concurrent requests. The
-// first failure cancels the remaining fetches of the page.
+// first failure cancels the remaining fetches.
 func (s *Source) loadItems(ctx context.Context, items []model.ConfigItem) ([]*config.Configuration, map[string]cachedItem, error) {
 	var (
 		mu      sync.Mutex
@@ -475,12 +424,15 @@ func (s *Source) loadItems(ctx context.Context, items []model.ConfigItem) ([]*co
 					return err
 				}
 
+				if !s.opts.openKMS && item.Md5 != "" && !matchesDigest(fetched, item.Md5) {
+					return fmt.Errorf("Nacos content changed while loading %q", item.DataId)
+				}
 				content = fetched
 			}
 
 			mu.Lock()
 			configs = append(configs, s.conv(item.DataId, content))
-			if item.Md5 != "" {
+			if !s.opts.openKMS && item.Md5 != "" {
 				// An entry without md5 can never be reused, so it is not recorded.
 				entries[item.DataId] = cachedItem{md5: item.Md5, content: content}
 			}
@@ -506,7 +458,7 @@ func (s *Source) cachedContent(item model.ConfigItem) (string, bool) {
 		return "", false
 	}
 
-	if item.Content != "" {
+	if item.Content != "" && (item.Md5 == "" || matchesDigest(item.Content, item.Md5)) {
 		return item.Content, true
 	}
 
@@ -531,17 +483,23 @@ func (s *Source) fetchContent(ctx context.Context, file string) (string, error) 
 		return "", err
 	}
 
+	// DisableUseSnapShot does not cover SDK failover overrides, which are
+	// consulted before the network. Reject those explicitly in strict mode.
+	if s.builtin && !s.opts.allowSnapshot {
+		key := util.GetConfigCacheKey(file, s.opts.groupName, s.opts.namespaceId)
+		name := cache.GetConfigFailOverContentFileName(key, filepath.Join(s.opts.cacheDir, "config"))
+		if info, err := os.Stat(name); err == nil {
+			if info.Size() > 0 {
+				return "", fmt.Errorf("local Nacos failover override for %q in strict mode", file)
+			}
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
 	return s.opts.client.GetConfig(vo.ConfigParam{
 		DataId: file,
 		Group:  s.opts.groupName,
 	})
-}
-
-// replaceCache swaps the content cache with the items of the last full load.
-func (s *Source) replaceCache(items map[string]cachedItem) {
-	s.cacheMu.Lock()
-	s.cache = items
-	s.cacheMu.Unlock()
 }
 
 // invalidateCache drops the cached content of an item whose content changed.
@@ -629,26 +587,36 @@ func (s *Source) Watch(ctx context.Context) (config.Watcher, error) {
 		return nil, s.err
 	}
 
+	if s.opts.mode == config.WriteOnly {
+		return nil, errors.ErrNoOperationPermission
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	w := newWatcher(ctx, s)
 	s.watchers.Store(w, struct{}{})
 
 	// The source may have been closed between the context check above and the registration, in
 	// which case the shutdown no longer visits the watcher. Stop it so that Next does not block
 	// forever on a closed source.
-	if s.closed.Load() {
+	if s.closed.Load() || (s.ctx != nil && s.ctx.Err() != nil) {
 		_ = w.Stop()
 
 		return nil, errors.ErrClosedConfigSource
 	}
 
+	select {
+	case s.rescan <- struct{}{}:
+	default:
+	}
 	return w, nil
 }
 
-// Close closes the config source. It cancels the context, terminates the listen and
-// refresh goroutines, stops the registered watchers and closes the built-in client;
+// Close closes the config source. It cancels the context, terminates the refresh worker, stops the registered watchers and closes the built-in client;
 // Close performs the shutdown only once.
 func (s *Source) Close() error {
 	if s.err != nil {
+		s.cancel()
 		return s.err
 	}
 
@@ -657,16 +625,9 @@ func (s *Source) Close() error {
 		s.closed.Store(true)
 		s.cancel()
 
-		// Wait for the listen and refresh goroutines to exit so that the client is not closed concurrently.
+		// Stop consumers before waiting for SDK operations that cannot be canceled.
+		s.stopWatchers()
 		s.wg.Wait()
-
-		// Stop the registered watchers so that their Next returns instead of blocking forever on
-		// a watcher context that is not derived from the source context.
-		s.watchers.Range(func(key, _ any) bool {
-			_ = key.(*watcher).Stop()
-
-			return true
-		})
 
 		// Wait for the in-flight Load and Store calls before the client is closed, so that the client
 		// is never destroyed under a running request.
@@ -677,109 +638,14 @@ func (s *Source) Close() error {
 		s.opsMu.Unlock()
 	})
 
-	return nil
+	return s.closeErr
 }
 
-// listen handles listen and cancel-listen requests. It consumes the dataIds
-// produced by the search loop and registers or cancels config listening for each.
-func (s *Source) listen() {
-	if s.err != nil {
-		return
-	}
-
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case req, ok := <-s.chListen:
-			if !ok {
-				return
-			}
-
-			err := s.opts.client.ListenConfig(vo.ConfigParam{
-				DataId:   req.dataId,
-				Group:    s.opts.groupName,
-				OnChange: s.onChange,
-			})
-			if err != nil {
-				log.Warnf("%s %s listen failed: %v", s.opts.groupName, req.dataId, err)
-			}
-
-			// Report the listen result without blocking so that a requester that has already exited does not stall the loop.
-			select {
-			case req.done <- err:
-			default:
-			}
-		case dataId, ok := <-s.chCancel:
-			if !ok {
-				return
-			}
-
-			if err := s.opts.client.CancelListenConfig(vo.ConfigParam{
-				DataId: dataId,
-				Group:  s.opts.groupName,
-			}); err != nil {
-				log.Warnf("%s %s cancel listen failed: %v", s.opts.groupName, dataId, err)
-			}
-		}
-	}
-}
-
-// refresh registers the configuration listening. When an exact file list is configured, it
-// registers those dataIds and retries the ones that failed at every refresh interval, because the
-// list never changes but the server may be temporarily unavailable. Otherwise, including pattern
-// mode, it runs a config search at a fixed interval to detect added or removed configuration items.
-func (s *Source) refresh() {
-	if s.err != nil {
-		return
-	}
-
-	ticker := time.NewTicker(refreshInterval)
-	defer ticker.Stop()
-
-	if len(s.opts.files) > 0 && !s.patternMode {
-		for {
-			s.listenFiles()
-
-			select {
-			case <-s.ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}
-
-	s.search()
-
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-ticker.C:
-			s.search()
-		}
-	}
-}
-
-// listenFiles registers config listening for the fixed file list. A dataId whose registration
-// succeeded is not registered again; a failed one is retried on the next refresh round.
-func (s *Source) listenFiles() {
-	for _, dataId := range s.opts.files {
-		select {
-		case <-s.ctx.Done():
-			return
-		default:
-			// continue
-		}
-
-		if _, ok := s.listening[dataId]; ok {
-			continue
-		}
-
-		if err := s.requestListen(dataId); err == nil {
-			s.listening[dataId] = struct{}{}
-		}
-	}
+func (s *Source) stopWatchers() {
+	s.watchers.Range(func(key, _ any) bool {
+		_ = key.(*watcher).Stop()
+		return true
+	})
 }
 
 // searchPage requests one page of the config list of the group. Loading and the periodic search
@@ -792,114 +658,6 @@ func (s *Source) searchPage(pageNo int, dataId string) (*model.ConfigPage, error
 		Group:    s.opts.groupName,
 		PageNo:   pageNo,
 		PageSize: searchPageSize,
-	})
-}
-
-// search searches for configuration items under the group. A group without a file list is paged
-// and handled page by page, so the whole group is never accumulated in memory; pattern mode
-// discovers the matched items first, since they have to be merged across keywords and
-// de-duplicated. It sends a listen request for each added dataId and a cancel request for each
-// removed dataId. A failed search leaves the version table untouched, so a broken server does not
-// cancel and then re-register every listener.
-func (s *Source) search() {
-	s.version++
-	version := s.version
-
-	// mark registers listening for the items and stamps them with the current version.
-	mark := func(items []model.ConfigItem) {
-		for _, item := range items {
-			if _, ok := s.versions[item.DataId]; !ok {
-				// Skip the version mark when listening fails so that the next search retries it.
-				if err := s.requestListen(item.DataId); err != nil {
-					continue
-				}
-			}
-
-			s.versions[item.DataId] = version
-		}
-	}
-
-	var (
-		err   error
-		items []model.ConfigItem
-	)
-
-	if len(s.opts.files) == 0 {
-		err = s.eachSearchPage(s.ctx, "", mark)
-	} else {
-		if items, err = s.discover(s.ctx); err == nil {
-			mark(items)
-		}
-	}
-
-	if err != nil {
-		if s.ctx.Err() != nil {
-			return
-		}
-
-		// Warn once per failure streak: an unreachable server would otherwise log a warning at
-		// every refresh interval.
-		if !s.searchFailed {
-			s.searchFailed = true
-			log.Warnf("search config list failed: %v", err)
-		}
-
-		return
-	}
-
-	if s.searchFailed {
-		s.searchFailed = false
-		log.Infof("search config list recovered")
-	}
-
-	for dataId, v := range s.versions {
-		if v != version {
-			select {
-			case s.chCancel <- dataId:
-			case <-s.ctx.Done():
-				return
-			}
-
-			// Remove it from the version table right after cancelling so that no duplicate
-			// cancel request is sent and the item can be listened to again if it is recreated.
-			delete(s.versions, dataId)
-		}
-	}
-}
-
-// requestListen requests config listening. It sends a listen request to the listen
-// goroutine and waits for the result.
-func (s *Source) requestListen(dataId string) error {
-	done := make(chan error, 1)
-	req := listenRequest{dataId: dataId, done: done}
-
-	select {
-	case s.chListen <- req:
-	case <-s.ctx.Done():
-		return s.ctx.Err()
-	}
-
-	select {
-	case err := <-done:
-		return err
-	case <-s.ctx.Done():
-		return s.ctx.Err()
-	}
-}
-
-// onChange is the config change callback. It is triggered when the Nacos server
-// pushes a configuration change and notifies every registered watcher of the new
-// configuration.
-func (s *Source) onChange(_, _, file, content string) {
-	// The cached content is stale now; the next full load fetches it again.
-	s.invalidateCache(file)
-
-	configuration := s.conv(file, content)
-
-	s.watchers.Range(func(key, value any) bool {
-		w := key.(*watcher)
-		w.notice(configuration)
-		return true
 	})
 }
 
@@ -922,6 +680,9 @@ func (s *Source) buildClient() (config_client.IConfigClient, error) {
 		return nil, errors.New("invalid server urls")
 	}
 
+	if s.opts.cacheDir == "" {
+		s.opts.cacheDir = defaultCacheDir
+	}
 	clientConfig := newClientConfig(s.opts)
 	client, err := clients.NewConfigClient(vo.NacosClientParam{
 		ServerConfigs: serverConfigs,
@@ -1007,6 +768,7 @@ func newClientConfig(o *options) constant.ClientConfig {
 		LogDir:               o.logDir,
 		LogLevel:             o.logLevel,
 		NotLoadCacheAtStart:  true,
+		DisableUseSnapShot:   !o.allowSnapshot,
 		UpdateCacheWhenEmpty: true,
 	}
 }

@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	_ "github.com/dobyte/due/transport/grpc/v2/internal/balancer/ch"
@@ -17,6 +16,7 @@ import (
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/registry"
+	"go.uber.org/atomic"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -40,13 +40,13 @@ type Options struct {
 type Builder struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
-	err         error
 	opts        *Options
 	dialOpts    []grpc.DialOption
 	resolvers   []resolver.Builder
 	sfg         singleflight.Group
 	connections sync.Map
 	watcher     registry.Watcher
+	watchDone   chan struct{}
 	closed      atomic.Bool
 }
 
@@ -54,15 +54,17 @@ type Builder struct {
 //
 // It initializes the transport credentials, resolvers and load balancing strategy according to the
 // options.
-func NewBuilder(opts *Options) *Builder {
+func NewBuilder(ctx context.Context, opts *Options) (*Builder, error) {
 	var (
-		err  error
-		cred credentials.TransportCredentials
+		err       error
+		cred      credentials.TransportCredentials
+		resolvers = make([]resolver.Builder, 0, 2)
+		b         = &Builder{opts: opts}
 	)
 
 	if opts.CAFile != "" && opts.ServerName != "" {
 		if cred, err = credentials.NewClientTLSFromFile(opts.CAFile, opts.ServerName); err != nil {
-			return &Builder{err: err}
+			return nil, err
 		}
 	} else {
 		if opts.CAFile != "" || opts.ServerName != "" {
@@ -72,16 +74,13 @@ func NewBuilder(opts *Options) *Builder {
 		cred = insecure.NewCredentials()
 	}
 
-	resolvers := make([]resolver.Builder, 0, 2)
 	resolvers = append(resolvers, direct.NewBuilder())
 
 	if opts.Discovery != nil {
 		resolvers = append(resolvers, discovery.NewBuilder())
 	}
 
-	b := &Builder{}
-	b.opts = opts
-	b.ctx, b.cancel = context.WithCancel(context.Background())
+	b.ctx, b.cancel = context.WithCancel(ctx)
 	b.resolvers = resolvers
 	b.dialOpts = make([]grpc.DialOption, 0, len(opts.DialOpts)+2)
 	b.dialOpts = append(b.dialOpts, grpc.WithTransportCredentials(cred))
@@ -102,10 +101,10 @@ func NewBuilder(opts *Options) *Builder {
 
 	if err := b.init(); err != nil {
 		b.cancel()
-		return &Builder{err: err}
+		return nil, err
 	}
 
-	return b
+	return b, nil
 }
 
 // init initializes service discovery by loading the initial instances and starting the instance
@@ -121,6 +120,9 @@ func (b *Builder) init() error {
 	if err != nil {
 		return err
 	}
+	if err := b.ctx.Err(); err != nil {
+		return err
+	}
 
 	ctx, cancel = context.WithTimeout(b.ctx, defaultTimeout)
 	watcher, err := b.opts.Discovery.Watch(ctx, cluster.Mesh.String())
@@ -132,12 +134,14 @@ func (b *Builder) init() error {
 	b.watcher = watcher
 	b.updateInstances(instances)
 
+	b.watchDone = make(chan struct{})
 	go b.watch()
 
 	return nil
 }
 
 func (b *Builder) watch() {
+	defer close(b.watchDone)
 	for {
 		select {
 		case <-b.ctx.Done():
@@ -146,11 +150,18 @@ func (b *Builder) watch() {
 		}
 
 		instances, err := b.watcher.Next()
+		if b.ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			if errors.Is(err, errors.ErrWatcherStopped) {
 				return
 			}
-			time.Sleep(time.Second)
+			select {
+			case <-b.ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
 			continue
 		}
 
@@ -170,10 +181,6 @@ func (b *Builder) updateInstances(instances []*registry.ServiceInstance) {
 // A connection for the same target is cached and reused, and singleflight prevents concurrent
 // duplicate connection attempts.
 func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
-	if b.err != nil {
-		return nil, b.err
-	}
-
 	if b.closed.Load() {
 		return nil, errors.ErrClientClosed
 	}
@@ -185,6 +192,10 @@ func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
 	c, err, _ := b.sfg.Do(target, func() (any, error) {
 		if b.closed.Load() {
 			return nil, errors.ErrClientClosed
+		}
+		// A previous flight may have finished since the first cache lookup.
+		if c, ok := b.connections.Load(target); ok {
+			return c, nil
 		}
 
 		cc, err := grpc.NewClient(target, b.dialOpts...)
@@ -221,13 +232,19 @@ func (b *Builder) Close() error {
 		b.cancel()
 	}
 
-	// Stop the service discovery watcher, making Next return ErrWatcherStopped.
+	var firstErr error
+	// A failed Stop may leave Next blocked. Never hold up connection cleanup on it.
 	if b.watcher != nil {
-		_ = b.watcher.Stop()
+		if firstErr = b.watcher.Stop(); firstErr == nil {
+			select {
+			case <-b.watchDone:
+			case <-time.After(time.Second):
+				firstErr = context.DeadlineExceeded
+			}
+		}
 	}
 
 	// Close all connections and clear the cache.
-	var firstErr error
 	b.connections.Range(func(key, value any) bool {
 		if err := value.(*grpc.ClientConn).Close(); err != nil && firstErr == nil {
 			firstErr = err

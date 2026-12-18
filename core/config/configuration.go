@@ -11,6 +11,7 @@ type Configuration struct {
 	Name     string  // File name without its extension
 	Format   string  // File format
 	Content  []byte  // File content
+	Deleted  bool    // Explicit removal of this source path. Empty content alone is not a removal.
 	FullPath string  // Full path of the config file
 }
 

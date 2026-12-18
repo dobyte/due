@@ -113,11 +113,7 @@ func (l *GateLinker) BindGate(ctx context.Context, gid string, cid, uid int64) e
 // UnbindGate unbinds the user from its gate.
 func (l *GateLinker) UnbindGate(ctx context.Context, uid int64) error {
 	if _, err := l.doRPC(ctx, uid, func(client *gate.Client, index, total int) (bool, any, error) {
-		if err := client.Unbind(ctx, uid); err != nil {
-			return errors.Is(err, errors.ErrNotFoundSession), nil, err
-		} else {
-			return false, nil, nil
-		}
+		return sessionResult(index, total, nil, client.Unbind(ctx, uid))
 	}); err != nil {
 		return err
 	}
@@ -202,11 +198,8 @@ func (l *GateLinker) doDirectGetIP(ctx context.Context, gid string, kind cluster
 // doIndirectGetIP locates the user's gate and gets the IP from it.
 func (l *GateLinker) doIndirectGetIP(ctx context.Context, uid int64) (string, error) {
 	v, err := l.doRPC(ctx, uid, func(client *gate.Client, index, total int) (bool, any, error) {
-		if ip, err := client.GetIP(ctx, cluster.User, uid); err != nil {
-			return errors.Is(err, errors.ErrNotFoundSession), ip, err
-		} else {
-			return false, ip, nil
-		}
+		ip, err := client.GetIP(ctx, cluster.User, uid)
+		return sessionResult(index, total, ip, err)
 	})
 	if err != nil {
 		return "", err
@@ -276,11 +269,8 @@ func (l *GateLinker) doDirectIsOnline(ctx context.Context, args *IsOnlineArgs) (
 // doIndirectIsOnline locates the user's gate and checks whether the user is online there.
 func (l *GateLinker) doIndirectIsOnline(ctx context.Context, args *IsOnlineArgs) (bool, error) {
 	v, err := l.doRPC(ctx, args.Target, func(client *gate.Client, index, total int) (bool, any, error) {
-		if isOnline, err := client.IsOnline(ctx, args.Kind, args.Target); err != nil {
-			return errors.Is(err, errors.ErrNotFoundSession), isOnline, err
-		} else {
-			return false, isOnline, nil
-		}
+		isOnline, err := client.IsOnline(ctx, args.Kind, args.Target)
+		return sessionResult(index, total, isOnline, err)
 	})
 	if err != nil {
 		return false, err
@@ -318,11 +308,7 @@ func (l *GateLinker) doDirectDisconnect(ctx context.Context, args *DisconnectArg
 // doIndirectDisconnect locates the user's gate and disconnects the user there.
 func (l *GateLinker) doIndirectDisconnect(ctx context.Context, uid int64, force bool) error {
 	_, err := l.doRPC(ctx, uid, func(client *gate.Client, index, total int) (bool, any, error) {
-		if err := client.Disconnect(ctx, cluster.User, uid, force); err != nil {
-			return errors.Is(err, errors.ErrNotFoundSession), nil, err
-		} else {
-			return false, nil, nil
-		}
+		return sessionResult(index, total, nil, client.Disconnect(ctx, cluster.User, uid, force))
 	})
 
 	return err
@@ -366,6 +352,11 @@ func (l *GateLinker) doIndirectPush(ctx context.Context, kind cluster.Session, t
 		return err
 	}
 
+	if ack {
+		// Reserve one release for each possible transport attempt.
+		buf.Delay(2)
+	}
+
 	return l.doPush(ctx, kind, target, disconnect, buf, ack)
 }
 
@@ -386,7 +377,12 @@ func (l *GateLinker) doPush(ctx context.Context, kind cluster.Session, target in
 			return false, nil, err
 		}
 	}, func(index, total int) {
-		for range total - index {
+		// This attempt never reached the transport, so release its share too.
+		releases := 1
+		if ack {
+			releases = total - index + 1
+		}
+		for range releases {
 			message.Release()
 		}
 	})
@@ -487,7 +483,8 @@ func (l *GateLinker) doIndirectMulticast(ctx context.Context, args *MulticastArg
 
 // doMulticast pushes a message to each target concurrently and reports how many succeeded.
 func (l *GateLinker) doMulticast(ctx context.Context, kind cluster.Session, targets []int64, disconnect bool, message buffer.Buffer, ack bool) (total int64, err error) {
-	eg, ctx := errgroup.WithContext(ctx)
+	// A missing session must not cancel delivery to the other recipients.
+	var eg errgroup.Group
 
 	for i := range targets {
 		target := targets[i]
@@ -740,13 +737,21 @@ func (l *GateLinker) doIndirectUnsubscribe(ctx context.Context, args *Unsubscrib
 	return eg.Wait()
 }
 
-// doRPC locates the user's gate and invokes successHandler on it. It retries once when the
-// located gate changes. failedHandler, when provided, is called before the call returns on every
-// attempt that fails.
+// sessionResult preserves the missing-session behavior of queries, unbind and disconnect:
+// retry on relocation, otherwise accept the empty result. Push requires an actual ACK.
+func sessionResult(index, total int, reply any, err error) (bool, any, error) {
+	retry := errors.Is(err, errors.ErrNotFoundSession)
+	if retry && index < total {
+		return true, reply, nil
+	}
+	return retry, reply, err
+}
+
+// doRPC retries once on relocation. If the gate is unchanged, return the previous RPC
+// result. failedHandler releases resources for attempts that never reached the transport.
 func (l *GateLinker) doRPC(ctx context.Context, uid int64, successHandler func(client *gate.Client, index int, total int) (bool, any, error), failedHandler ...func(index int, total int)) (any, error) {
 	var (
 		err       error
-		gid       string
 		prev      string
 		client    *gate.Client
 		continued bool
@@ -755,11 +760,12 @@ func (l *GateLinker) doRPC(ctx context.Context, uid int64, successHandler func(c
 	)
 
 	for i := range total {
-		if gid, err = l.LocateGate(ctx, uid); err != nil {
+		gid, locateErr := l.LocateGate(ctx, uid)
+		if locateErr != nil {
 			if len(failedHandler) > 0 {
 				failedHandler[0](i+1, total)
 			}
-			return nil, err
+			return nil, locateErr
 		}
 
 		if gid == prev {

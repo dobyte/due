@@ -296,9 +296,7 @@ func TestGateLinkerUnbindGate(t *testing.T) {
 		linker := NewGateLinker(context.Background(), opts)
 		linker.dispatcher.ReplaceServices(gateService("gate-1", addr))
 
-		// When the second locate resolves to the same gate, doRPC stops without issuing another
-		// call. LocateGate succeeds and resets the returned error to nil, so UnbindGate reports
-		// success even though the gate reported the session missing.
+		// Unbind is idempotent when the same gate reports that the session is already gone.
 		if err := linker.UnbindGate(context.Background(), 200); err != nil {
 			t.Errorf("expect nil, got %v", err)
 		}

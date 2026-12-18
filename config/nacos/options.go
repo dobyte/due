@@ -21,23 +21,24 @@ const (
 )
 
 const (
-	defaultModeKey        = "etc.config.nacos.mode"
-	defaultUrlsKey        = "etc.config.nacos.urls"
-	defaultClusterNameKey = "etc.config.nacos.clusterName"
-	defaultGroupNameKey   = "etc.config.nacos.groupName"
-	defaultFilesKey       = "etc.config.nacos.files"
-	defaultTimeoutKey     = "etc.config.nacos.timeout"
-	defaultNamespaceIdKey = "etc.config.nacos.namespaceId"
-	defaultEndpointKey    = "etc.config.nacos.endpoint"
-	defaultRegionIdKey    = "etc.config.nacos.regionId"
-	defaultAccessKeyKey   = "etc.config.nacos.accessKey"
-	defaultSecretKeyKey   = "etc.config.nacos.secretKey"
-	defaultOpenKMSKey     = "etc.config.nacos.openKMS"
-	defaultCacheDirKey    = "etc.config.nacos.cacheDir"
-	defaultUsernameKey    = "etc.config.nacos.username"
-	defaultPasswordKey    = "etc.config.nacos.password"
-	defaultLogDirKey      = "etc.config.nacos.logDir"
-	defaultLogLevelKey    = "etc.config.nacos.logLevel"
+	defaultModeKey          = "etc.config.nacos.mode"
+	defaultUrlsKey          = "etc.config.nacos.urls"
+	defaultClusterNameKey   = "etc.config.nacos.clusterName"
+	defaultGroupNameKey     = "etc.config.nacos.groupName"
+	defaultFilesKey         = "etc.config.nacos.files"
+	defaultTimeoutKey       = "etc.config.nacos.timeout"
+	defaultNamespaceIdKey   = "etc.config.nacos.namespaceId"
+	defaultEndpointKey      = "etc.config.nacos.endpoint"
+	defaultRegionIdKey      = "etc.config.nacos.regionId"
+	defaultAccessKeyKey     = "etc.config.nacos.accessKey"
+	defaultSecretKeyKey     = "etc.config.nacos.secretKey"
+	defaultOpenKMSKey       = "etc.config.nacos.openKMS"
+	defaultAllowSnapshotKey = "etc.config.nacos.allowSnapshot"
+	defaultCacheDirKey      = "etc.config.nacos.cacheDir"
+	defaultUsernameKey      = "etc.config.nacos.username"
+	defaultPasswordKey      = "etc.config.nacos.password"
+	defaultLogDirKey        = "etc.config.nacos.logDir"
+	defaultLogLevelKey      = "etc.config.nacos.logLevel"
 )
 
 // Option is a config option.
@@ -96,7 +97,8 @@ type options struct {
 	openKMS bool
 
 	// Directory caching service information, defaulting to ./run/nacos/config/cache.
-	cacheDir string
+	cacheDir      string
+	allowSnapshot bool
 
 	// Username for Nacos server API authentication, defaulting to empty.
 	username string
@@ -114,24 +116,25 @@ type options struct {
 // defaultOptions returns the default config options.
 func defaultOptions() *options {
 	return &options{
-		ctx:         context.Background(),
-		mode:        config.Mode(etc.Get(defaultModeKey, defaultMode).String()),
-		urls:        etc.Get(defaultUrlsKey, []string{defaultUrl}).Strings(),
-		clusterName: etc.Get(defaultClusterNameKey, defaultClusterName).String(),
-		groupName:   etc.Get(defaultGroupNameKey, defaultGroupName).String(),
-		files:       etc.Get(defaultFilesKey, []string{}).Strings(),
-		timeout:     etc.Get(defaultTimeoutKey, defaultTimeout).Duration(),
-		namespaceId: etc.Get(defaultNamespaceIdKey).String(),
-		endpoint:    etc.Get(defaultEndpointKey).String(),
-		regionId:    etc.Get(defaultRegionIdKey).String(),
-		accessKey:   etc.Get(defaultAccessKeyKey).String(),
-		secretKey:   etc.Get(defaultSecretKeyKey).String(),
-		openKMS:     etc.Get(defaultOpenKMSKey).Bool(),
-		cacheDir:    etc.Get(defaultCacheDirKey, defaultCacheDir).String(),
-		username:    etc.Get(defaultUsernameKey).String(),
-		password:    etc.Get(defaultPasswordKey).String(),
-		logDir:      etc.Get(defaultLogDirKey, defaultLogDir).String(),
-		logLevel:    etc.Get(defaultLogLevelKey, defaultLogLevel).String(),
+		ctx:           context.Background(),
+		mode:          config.Mode(etc.Get(defaultModeKey, defaultMode).String()),
+		urls:          etc.Get(defaultUrlsKey, []string{defaultUrl}).Strings(),
+		clusterName:   etc.Get(defaultClusterNameKey, defaultClusterName).String(),
+		groupName:     etc.Get(defaultGroupNameKey, defaultGroupName).String(),
+		files:         etc.Get(defaultFilesKey, []string{}).Strings(),
+		timeout:       etc.Get(defaultTimeoutKey, defaultTimeout).Duration(),
+		namespaceId:   etc.Get(defaultNamespaceIdKey).String(),
+		endpoint:      etc.Get(defaultEndpointKey).String(),
+		regionId:      etc.Get(defaultRegionIdKey).String(),
+		accessKey:     etc.Get(defaultAccessKeyKey).String(),
+		secretKey:     etc.Get(defaultSecretKeyKey).String(),
+		openKMS:       etc.Get(defaultOpenKMSKey).Bool(),
+		allowSnapshot: etc.Get(defaultAllowSnapshotKey, false).Bool(),
+		cacheDir:      etc.Get(defaultCacheDirKey, defaultCacheDir).String(),
+		username:      etc.Get(defaultUsernameKey).String(),
+		password:      etc.Get(defaultPasswordKey).String(),
+		logDir:        etc.Get(defaultLogDirKey, defaultLogDir).String(),
+		logLevel:      etc.Get(defaultLogLevelKey, defaultLogLevel).String(),
 	}
 }
 
@@ -240,4 +243,10 @@ func WithLogDir(logDir string) Option {
 // WithLogLevel sets the log output level.
 func WithLogLevel(logLevel string) Option {
 	return func(o *options) { o.logLevel = logLevel }
+}
+
+// WithAllowSnapshot permits the built-in SDK to fall back to its local snapshot
+// on remote read failure. External clients own their own fallback policy.
+func WithAllowSnapshot(allow bool) Option {
+	return func(o *options) { o.allowSnapshot = allow }
 }
