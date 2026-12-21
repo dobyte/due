@@ -23,7 +23,7 @@ const gateRPCAttempts = 2
 type GateLinker struct {
 	ctx        context.Context        // Context
 	opts       *Options               // Options
-	sources    sync.Map               // User sources
+	sources    sync.Map               // UID -> GID or *gateLookup during a cache miss
 	builder    *gate.Builder          // Builder
 	dispatcher *dispatcher.Dispatcher // Dispatcher
 }
@@ -70,31 +70,84 @@ func (l *GateLinker) AskGate(ctx context.Context, gid string, uid int64) (string
 	return insID, insID == gid, nil
 }
 
+// A lookup can publish only while its own marker is still in the cache.
+// A bind replaces the marker and an unbind removes it.
+type gateLookup struct {
+	done chan struct{}
+}
+
 // LocateGate returns the gate where the user is located.
 func (l *GateLinker) LocateGate(ctx context.Context, uid int64) (string, error) {
 	if l.opts.Locator == nil {
 		return "", errors.ErrNotFoundLocator
 	}
-
-	if val, ok := l.sources.Load(uid); ok {
-		if gid := val.(string); gid != "" {
+	for {
+		if value, ok := l.sources.Load(uid); ok {
+			switch current := value.(type) {
+			case string:
+				if current != "" {
+					return current, nil
+				}
+				l.sources.CompareAndDelete(uid, "")
+			case *gateLookup:
+				select {
+				case <-current.done:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			}
+			continue
+		}
+		lookup := &gateLookup{done: make(chan struct{})}
+		if _, loaded := l.sources.LoadOrStore(uid, lookup); loaded {
+			continue
+		}
+		gid, err := l.opts.Locator.LocateGate(ctx, uid)
+		if err == nil && gid != "" && l.sources.CompareAndSwap(uid, lookup, gid) {
+			close(lookup.done)
 			return gid, nil
 		}
-		l.sources.CompareAndDelete(uid, "")
-	}
-
-	gid, err := l.opts.Locator.LocateGate(ctx, uid)
-	if err != nil {
-		return "", err
-	}
-
-	if gid == "" {
+		if l.sources.CompareAndDelete(uid, lookup) {
+			close(lookup.done)
+		}
+		if err != nil {
+			return "", err
+		}
+		if value, ok := l.sources.Load(uid); ok {
+			if current, ok := value.(string); ok && current != "" {
+				return current, nil
+			}
+		}
 		return "", errors.ErrNotFoundUserLocation
 	}
+}
 
-	// A bind notification may have superseded the in-flight lookup.
-	current, _ := l.sources.LoadOrStore(uid, gid)
-	return current.(string), nil
+// The goroutine that replaces or removes the marker wakes all waiters,
+// even if the locator has not yet returned.
+func (l *GateLinker) rememberGate(uid int64, gid string) {
+	previous, _ := l.sources.Swap(uid, gid)
+	if lookup, ok := previous.(*gateLookup); ok {
+		close(lookup.done)
+	}
+}
+
+func (l *GateLinker) forgetGate(uid int64, gid string) {
+	for {
+		value, ok := l.sources.Load(uid)
+		if !ok {
+			return
+		}
+		if current, known := value.(string); known && gid != "" && current != gid {
+			return
+		}
+		if l.sources.CompareAndDelete(uid, value) {
+			if lookup, ok := value.(*gateLookup); ok {
+				close(lookup.done)
+			}
+			return
+		}
+		// The lookup may have published its result since Load. Check the GID again.
+	}
 }
 
 // BindGate binds the connection cid and user uid to the gate identified by gid.
@@ -108,22 +161,21 @@ func (l *GateLinker) BindGate(ctx context.Context, gid string, cid, uid int64) e
 		return err
 	}
 
-	l.sources.Store(uid, gid)
+	l.rememberGate(uid, gid)
 
 	return nil
 }
 
 // UnbindGate unbinds the user from its gate.
 func (l *GateLinker) UnbindGate(ctx context.Context, uid int64) error {
-	if _, err := l.doRPC(ctx, uid, func(client *gate.Client, index, total int) (bool, any, error) {
-		return sessionResult(index, total, nil, client.Unbind(ctx, uid))
-	}); err != nil {
-		return err
-	}
-
-	l.sources.Delete(uid)
-
-	return nil
+	_, err := l.doRPC(ctx, uid, func(gid string, client *gate.Client, index, total int) (bool, any, error) {
+		err := client.Unbind(ctx, uid)
+		if err == nil {
+			l.forgetGate(uid, gid)
+		}
+		return sessionResult(index, total, nil, err)
+	})
+	return err
 }
 
 // FetchGateList returns the gate services, optionally filtered by states.
@@ -200,7 +252,7 @@ func (l *GateLinker) doDirectGetIP(ctx context.Context, gid string, kind cluster
 
 // doIndirectGetIP locates the user's gate and gets the IP from it.
 func (l *GateLinker) doIndirectGetIP(ctx context.Context, uid int64) (string, error) {
-	v, err := l.doRPC(ctx, uid, func(client *gate.Client, index, total int) (bool, any, error) {
+	v, err := l.doRPC(ctx, uid, func(_ string, client *gate.Client, index, total int) (bool, any, error) {
 		ip, err := client.GetIP(ctx, cluster.User, uid)
 		return sessionResult(index, total, ip, err)
 	})
@@ -271,7 +323,7 @@ func (l *GateLinker) doDirectIsOnline(ctx context.Context, args *IsOnlineArgs) (
 
 // doIndirectIsOnline locates the user's gate and checks whether the user is online there.
 func (l *GateLinker) doIndirectIsOnline(ctx context.Context, args *IsOnlineArgs) (bool, error) {
-	v, err := l.doRPC(ctx, args.Target, func(client *gate.Client, index, total int) (bool, any, error) {
+	v, err := l.doRPC(ctx, args.Target, func(_ string, client *gate.Client, index, total int) (bool, any, error) {
 		isOnline, err := client.IsOnline(ctx, args.Kind, args.Target)
 		return sessionResult(index, total, isOnline, err)
 	})
@@ -310,7 +362,7 @@ func (l *GateLinker) doDirectDisconnect(ctx context.Context, args *DisconnectArg
 
 // doIndirectDisconnect locates the user's gate and disconnects the user there.
 func (l *GateLinker) doIndirectDisconnect(ctx context.Context, uid int64, force bool) error {
-	_, err := l.doRPC(ctx, uid, func(client *gate.Client, index, total int) (bool, any, error) {
+	_, err := l.doRPC(ctx, uid, func(_ string, client *gate.Client, index, total int) (bool, any, error) {
 		return sessionResult(index, total, nil, client.Disconnect(ctx, cluster.User, uid, force))
 	})
 
@@ -371,7 +423,7 @@ func (l *GateLinker) doPush(ctx context.Context, kind cluster.Session, target in
 	if ack {
 		remaining = gateRPCAttempts
 	}
-	_, err := l.doRPC(ctx, target, func(client *gate.Client, _, _ int) (bool, any, error) {
+	_, err := l.doRPC(ctx, target, func(_ string, client *gate.Client, _, _ int) (bool, any, error) {
 		remaining--
 		err := client.Push(ctx, kind, target, disconnect, message, ack)
 		return ack && errors.Is(err, errors.ErrNotFoundSession), nil, err
@@ -667,7 +719,7 @@ func (l *GateLinker) doIndirectSubscribe(ctx context.Context, args *SubscribeArg
 	for _, target := range args.Targets {
 		func(target int64) {
 			eg.Go(func() error {
-				_, err := l.doRPC(ctx, target, func(client *gate.Client, index, total int) (bool, any, error) {
+				_, err := l.doRPC(ctx, target, func(_ string, client *gate.Client, index, total int) (bool, any, error) {
 					return false, nil, client.Subscribe(ctx, args.Kind, []int64{target}, args.Channel)
 				})
 				return err
@@ -719,7 +771,7 @@ func (l *GateLinker) doIndirectUnsubscribe(ctx context.Context, args *Unsubscrib
 	for _, target := range args.Targets {
 		func(target int64) {
 			eg.Go(func() error {
-				_, err := l.doRPC(ctx, target, func(client *gate.Client, index, total int) (bool, any, error) {
+				_, err := l.doRPC(ctx, target, func(_ string, client *gate.Client, index, total int) (bool, any, error) {
 					return false, nil, client.Unsubscribe(ctx, args.Kind, []int64{target}, args.Channel)
 				})
 				return err
@@ -742,7 +794,7 @@ func sessionResult(index, total int, reply any, err error) (bool, any, error) {
 
 // doRPC allows one relocation for a missing endpoint or a missing session.
 // Never send twice to the same gate or replay an ambiguous transport failure.
-func (l *GateLinker) doRPC(ctx context.Context, uid int64, invoke func(client *gate.Client, index, total int) (bool, any, error)) (any, error) {
+func (l *GateLinker) doRPC(ctx context.Context, uid int64, invoke func(gid string, client *gate.Client, index, total int) (bool, any, error)) (any, error) {
 	var (
 		err       error
 		prev      string
@@ -776,7 +828,7 @@ func (l *GateLinker) doRPC(ctx context.Context, uid int64, invoke func(client *g
 		}
 
 		prev = gid
-		if continued, reply, err = invoke(client, i+1, gateRPCAttempts); !continued {
+		if continued, reply, err = invoke(gid, client, i+1, gateRPCAttempts); !continued {
 			break
 		}
 
@@ -842,9 +894,9 @@ func (l *GateLinker) WatchUserLocate() {
 				for _, event := range events {
 					switch event.Type {
 					case locate.BindGate:
-						l.sources.Store(event.UID, event.InsID)
+						l.rememberGate(event.UID, event.InsID)
 					case locate.UnbindGate:
-						l.sources.Delete(event.UID)
+						l.forgetGate(event.UID, event.InsID)
 					default:
 						// ignore
 					}

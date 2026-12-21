@@ -58,9 +58,16 @@ func (b *Builder) Scheme() string {
 func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
 	states := make(map[string]*resolver.State, len(instances))
 	for _, instance := range instances {
+		if instance == nil {
+			continue
+		}
 		ep, err := endpoint.ParseEndpoint(instance.Endpoint)
 		if err != nil {
 			log.Errorf("parse discovery endpoint failed: %v", err)
+			continue
+		}
+		// Keep legacy custom schemes, but never route to the other Due transport.
+		if ep.Scheme() == "rpcx" {
 			continue
 		}
 

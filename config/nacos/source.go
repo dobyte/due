@@ -378,7 +378,7 @@ func (s *Source) eachSearchPage(ctx context.Context, dataId string, fn func([]mo
 		if err != nil {
 			return err
 		}
-		if page == nil {
+		if page == nil || page.PageItems == nil {
 			return errors.New("missing config page")
 		}
 		if index == 1 {

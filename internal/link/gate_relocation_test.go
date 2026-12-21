@@ -5,11 +5,13 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/locate"
 )
 
 func TestGatePushAfterEndpointRemoval(t *testing.T) {
@@ -173,4 +175,104 @@ func TestGatePushRelocationBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGateLookupInvalidatedWhileInFlight(t *testing.T) {
+	var (
+		opts    = baseLinkOptions()
+		watcher = &locateWatcherStub{steps: make(chan locateWatchStep)}
+		lookups int
+	)
+	defer watcher.Stop()
+	notify := func(events ...*locate.Event) {
+		watcher.steps <- locateWatchStep{events: events}
+		watcher.steps <- locateWatchStep{} // Wait until the previous batch was applied.
+	}
+	opts.Locator = &locatorStub{
+		watchFn: func(context.Context, ...string) (locate.Watcher, error) { return watcher, nil },
+		locateGateFn: func(_ context.Context, uid int64) (string, error) {
+			lookups++
+			if lookups > 1 {
+				return "", nil
+			}
+			notify(&locate.Event{UID: uid, InsID: "old", Type: locate.UnbindGate})
+			return "old", nil
+		},
+	}
+	linker := NewGateLinker(t.Context(), opts)
+	defer linker.Close()
+	linker.WatchUserLocate()
+	for range 2 {
+		if gid, err := linker.LocateGate(t.Context(), 7); gid != "" || !errors.Is(err, errors.ErrNotFoundUserLocation) {
+			t.Fatalf("stale lookup: %q, %v", gid, err)
+		}
+	}
+	notify(&locate.Event{UID: 7, InsID: "new", Type: locate.BindGate}, &locate.Event{UID: 7, InsID: "old", Type: locate.UnbindGate})
+	if gid, err := linker.LocateGate(t.Context(), 7); gid != "new" || err != nil || lookups != 2 {
+		t.Fatalf("lost rebind: %q, %v, lookups %d", gid, err, lookups)
+	}
+}
+
+func TestGateUnbindPreservesConcurrentRebind(t *testing.T) {
+	var (
+		linker *GateLinker
+		opts   = baseLinkOptions()
+	)
+	opts.Locator = &locatorStub{}
+	_, addr := startGateServer(t, &gateProviderStub{unbindFn: func(_ context.Context, uid int64) error {
+		linker.sources.Store(uid, "new")
+		return nil
+	}})
+	linker = NewGateLinker(t.Context(), opts)
+	defer linker.Close()
+	linker.dispatcher.ReplaceServices(gateService("old", addr))
+	linker.sources.Store(int64(1), "old")
+	if err := linker.UnbindGate(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := linker.sources.Load(int64(1)); got != "new" {
+		t.Fatalf("lost new binding: %v", got)
+	}
+}
+
+func TestRebindWakesGateLookupWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			opts   = baseLinkOptions()
+			resume = make(chan struct{})
+			first  = make(chan string, 1)
+			second = make(chan string, 1)
+		)
+		opts.Locator = &locatorStub{locateGateFn: func(context.Context, int64) (string, error) {
+			<-resume
+			return "old", nil
+		}}
+		linker := NewGateLinker(t.Context(), opts)
+		defer linker.Close()
+		lookup := func(out chan<- string) {
+			gid, err := linker.LocateGate(t.Context(), 7)
+			if err != nil {
+				t.Error(err)
+			}
+			out <- gid
+		}
+		go lookup(first)
+		synctest.Wait()
+		go lookup(second)
+		synctest.Wait()
+		linker.rememberGate(7, "new")
+		synctest.Wait()
+		select {
+		case gid := <-second:
+			if gid != "new" {
+				t.Errorf("waiter got %q", gid)
+			}
+		default:
+			t.Error("waiter blocked on obsolete lookup")
+		}
+		close(resume)
+		if gid := <-first; gid != "new" {
+			t.Fatalf("stale result: %q", gid)
+		}
+	})
 }

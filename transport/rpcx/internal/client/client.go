@@ -21,6 +21,10 @@ func (c *Client) Call(ctx context.Context, service, method string, args any, rep
 		b.poolMu.RUnlock()
 		return errors.ErrClientClosed
 	}
+	if err := ctx.Err(); err != nil {
+		b.poolMu.RUnlock()
+		return err
+	}
 	b.poolRefs.Add(1)
 	b.poolMu.RUnlock()
 	defer b.releasePools()
@@ -32,7 +36,9 @@ func (c *Client) Call(ctx context.Context, service, method string, args any, rep
 		stop()
 		cancel()
 	}()
-	return c.cli.Call(ctx, service, method, args, reply)
+	// Only Due calls use the registration barrier. Native OneClient calls
+	// may supply a shared rpcx context with a different lifetime.
+	return c.cli.Call(context.WithValue(ctx, guardedCall{}, true), service, method, args, reply)
 }
 
 // Client returns the underlying rpcx client.

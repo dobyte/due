@@ -80,10 +80,11 @@ type listClient struct {
 	accessToken   atomic.Value            // Cached access token (string), set by login
 	tokenTtl      int64                   // Token lifetime in seconds, 0 when unknown
 	lastRefresh   int64                   // Unix timestamp of the last successful login
-	lastAttempt   int64                   // Unix timestamp of the last login attempt, successful or not
-	reLoginFlag   atomic.Bool             // Whether the next login must bypass the ttl window
-	loginMu       sync.Mutex              // Serializes concurrent login attempts
-	listRetryAt   atomic.Int64            // Unix nanoseconds, independent of export support
+	lastFailure   time.Time               // Completion time of the last failed login
+	loginErr      error
+	reLoginFlag   atomic.Bool  // Whether the next login must bypass the ttl window
+	loginMu       sync.Mutex   // Serializes concurrent login attempts
+	listRetryAt   atomic.Int64 // Unix nanoseconds, independent of export support
 	exportRetryAt atomic.Int64
 	warnOnce      sync.Once // Ensures the unavailable warning is logged once
 	fallbackOnce  sync.Once // Ensures the transient failure warning is logged once
@@ -100,7 +101,7 @@ type listClient struct {
 //
 // The caller owns the returned client and must call CloseClient when it is no longer needed. The
 // wrapper starts no goroutine of its own: the access token is refreshed lazily when a list request
-// is rejected.
+// is rejected or the token approaches expiry.
 func NewListConfigClient(client config_client.IConfigClient, opts ...Option) config_client.IConfigClient {
 	if client == nil {
 		return nil
@@ -181,9 +182,6 @@ func (c *listClient) SearchConfig(param vo.SearchConfigParam) (*model.ConfigPage
 
 		// The cached access token may have expired; refresh it once and retry.
 		c.invalidateToken()
-		if loginErr := c.login(); loginErr != nil {
-			log.Warnf("nacos v3 login failed after auth rejection: %v", loginErr)
-		}
 		page, err = c.list(param)
 	}
 	if err == nil {
@@ -218,30 +216,23 @@ func (c *listClient) login() error {
 	c.loginMu.Lock()
 	defer c.loginMu.Unlock()
 
-	now := time.Now().Unix()
-
-	switch {
-	case c.reLoginFlag.Load():
-		// The token was rejected, so the ttl window does not apply. A successful login within the
-		// window still means the token is fresh, keeping the previous rate limit for retries.
-		if c.lastRefresh > 0 && now-c.lastRefresh < reLoginWindowSeconds {
-			return nil
-		}
-	case c.accessToken.Load() != nil && c.tokenTtl > 0:
-		// Refresh two windows before expiration to keep the token valid.
-		refreshAt := c.lastRefresh + c.tokenTtl - 2*(c.tokenTtl/10)
-		if now < refreshAt {
-			return nil
-		}
-	case c.lastAttempt > 0 && now-c.lastAttempt < reLoginWindowSeconds:
-		// The previous attempt failed; wait for the backoff window before probing the endpoint
-		// again so that every request does not pay for a full round of login timeouts.
-		return nil
+	if c.loginErr != nil && time.Since(c.lastFailure) < reLoginWindowSeconds*time.Second {
+		return c.loginErr
 	}
 
-	c.lastAttempt = now
-
-	var lastErr error
+	var (
+		lastErr error
+		now     = time.Now().Unix()
+	)
+	if c.accessToken.Load() != nil {
+		if c.reLoginFlag.Load() {
+			if now-c.lastRefresh < reLoginWindowSeconds {
+				return nil
+			}
+		} else if c.tokenTtl <= 0 || now < c.lastRefresh+c.tokenTtl-2*(c.tokenTtl/10) {
+			return nil
+		}
+	}
 
 	for _, server := range c.servers {
 		token, ttl, err := c.loginAt(server)
@@ -252,7 +243,8 @@ func (c *listClient) login() error {
 
 		c.accessToken.Store(token)
 		c.tokenTtl = ttl
-		c.lastRefresh = now
+		c.lastRefresh = time.Now().Unix()
+		c.loginErr = nil
 		c.reLoginFlag.Store(false)
 		return nil
 	}
@@ -261,6 +253,8 @@ func (c *listClient) login() error {
 		lastErr = errors.New("nacos v3 login failed: no server available")
 	}
 
+	c.lastFailure = time.Now()
+	c.loginErr = lastErr
 	return lastErr
 }
 
@@ -338,10 +332,6 @@ func truncateBody(body []byte) string {
 // getAccessToken returns the cached access token, logging in if it is missing or expired. It
 // returns an empty string when no credentials are configured.
 func (c *listClient) getAccessToken() (string, error) {
-	if v := c.accessToken.Load(); v != nil {
-		return v.(string), nil
-	}
-
 	if err := c.login(); err != nil {
 		return "", err
 	}
@@ -381,9 +371,6 @@ func (c *listClient) Export(group string) (map[string]string, error) {
 		}
 
 		c.invalidateToken()
-		if loginErr := c.login(); loginErr != nil {
-			log.Warnf("nacos v3 login failed after auth rejection: %v", loginErr)
-		}
 		raw, err = c.doGet(configExportPath, params)
 	}
 	if err != nil {
@@ -403,7 +390,11 @@ func (c *listClient) Export(group string) (map[string]string, error) {
 // the body of the first successful response. The cached access token is injected once, so that a
 // login attempt is not repeated for every server.
 func (c *listClient) doGet(path string, params map[string]string) ([]byte, error) {
-	if token, err := c.getAccessToken(); err == nil && token != "" {
+	token, err := c.getAccessToken()
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
 		params[constant.KEY_ACCESS_TOKEN] = token
 	}
 

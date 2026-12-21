@@ -74,3 +74,27 @@ func TestSubscribeDuringInitialUpdate(t *testing.T) {
 		})
 	}
 }
+
+func TestMixedProtocols(t *testing.T) {
+	for _, b := range []resolver.Builder{direct.NewBuilder(), discovery.NewBuilder()} {
+		t.Run(b.Scheme(), func(t *testing.T) {
+			b.UpdateStates([]*registry.ServiceInstance{
+				{ID: "reward", State: "work", Endpoint: "rpcx://127.0.0.1:9001", Services: []string{"reward"}},
+				{ID: "compatible", State: "busy", Endpoint: "grpc://127.0.0.1:9002", Services: []string{"reward"}},
+			})
+			cc := &recordingConn{}
+			r, err := b.Build(grpcresolver.Target{URL: url.URL{Scheme: b.Scheme(), Host: "reward"}}, cc, grpcresolver.BuildOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if b.Scheme() == "direct" {
+				if len(cc.addresses) != 0 {
+					t.Fatalf("wrong transport: %v", cc.addresses)
+				}
+			} else if len(cc.addresses) != 1 || cc.addresses[0].Addr != "127.0.0.1:9002" {
+				t.Fatalf("unexpected addresses: %v", cc.addresses)
+			}
+		})
+	}
+}

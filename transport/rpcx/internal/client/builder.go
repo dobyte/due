@@ -216,6 +216,9 @@ func (b *Builder) Build(target string) (*Client, error) {
 
 		dis = &poolDiscovery{ServiceDiscovery: dis, done: b.ctx.Done()}
 		pool = cli.NewOneClientPool(size, b.opts.FailMode, selectMode, dis, b.dialOpts)
+		plugins := cli.NewPluginContainer()
+		plugins.Add(newRegistrationGuard())
+		pool.SetPlugins(plugins)
 		b.pools.Store(target, pool)
 		return pool, nil
 	})

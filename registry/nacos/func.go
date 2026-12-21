@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/encoding/json"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
@@ -26,7 +27,7 @@ const nacosMetadataLimit = 1024
 // Instances with invalid metadata are logged and skipped. An error is returned only when every
 // healthy instance fails to parse, so that callers keep the previous snapshot instead of clearing
 // the routing table.
-func parseInstances(instances []model.Instance) ([]*registry.ServiceInstance, error) {
+func parseInstances(serviceName string, instances []model.Instance) ([]*registry.ServiceInstance, error) {
 	var (
 		total    int
 		failed   int
@@ -41,6 +42,9 @@ func parseInstances(instances []model.Instance) ([]*registry.ServiceInstance, er
 		total++
 
 		ins, err := parseInstance(instance)
+		if err == nil && ins.Name != serviceName {
+			err = fmt.Errorf("expected Nacos service %q, got %q", serviceName, ins.Name)
+		}
 		if err != nil {
 			failed++
 
@@ -66,6 +70,18 @@ func instanceAddress(ins *registry.ServiceInstance) (string, uint64, error) {
 	if ins == nil || strings.TrimSpace(ins.ID) == "" || strings.TrimSpace(ins.Name) == "" ||
 		strings.TrimSpace(ins.Kind) == "" || strings.TrimSpace(ins.State) == "" {
 		return "", 0, errors.New("missing Nacos instance id, name, kind or state")
+	}
+	// Only Due's built-in service names impose a kind and state vocabulary.
+	switch ins.Name {
+	case cluster.Gate.String(), cluster.Node.String(), cluster.Mesh.String(), cluster.Master.String():
+		if ins.Kind != ins.Name {
+			return "", 0, fmt.Errorf("unexpected kind %q for service %q", ins.Kind, ins.Name)
+		}
+		switch ins.State {
+		case cluster.Work.String(), cluster.Busy.String(), cluster.Hang.String(), cluster.Shut.String():
+		default:
+			return "", 0, fmt.Errorf("invalid state %q for service %q", ins.State, ins.Name)
+		}
 	}
 	raw, err := url.Parse(ins.Endpoint)
 	if err != nil || raw.Scheme == "" || raw.User != nil {

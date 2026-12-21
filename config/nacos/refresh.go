@@ -148,17 +148,40 @@ func (s *Source) search() {
 			}
 		}
 	}
+	// A deletion and insertion between pages can preserve both the count
+	// and uniqueness while skipping a live file. Confirm each missing name
+	// once, including startup values whose listener was never installed.
+	missing := make(map[string]struct{})
 	for file := range s.listening {
 		if _, ok := present[file]; !ok {
-			_ = s.cancelListen(file)
-			s.invalidateCache(file)
+			missing[file] = struct{}{}
 		}
 	}
 	for _, w := range watchers {
 		for file := range w.known {
 			if _, ok := present[file]; !ok {
-				s.remove(w, file)
+				missing[file] = struct{}{}
 			}
+		}
+	}
+	for file := range missing {
+		content, err := s.fetchContent(s.ctx, file)
+		if s.ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			log.Warnf("confirm deletion of config %s failed: %v", file, err)
+			continue
+		}
+		if content != "" {
+			continue
+		}
+		if _, ok := s.listening[file]; ok {
+			_ = s.cancelListen(file)
+			s.invalidateCache(file)
+		}
+		for _, w := range watchers {
+			s.remove(w, file)
 		}
 	}
 }

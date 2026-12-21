@@ -12,7 +12,10 @@ import (
 	"github.com/dobyte/due/v2/registry"
 	"go.uber.org/atomic"
 	grpcapi "google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 type mockWatcher struct {
@@ -349,4 +352,28 @@ func TestTransporterStopWithoutUnblockingNext(t *testing.T) {
 			t.Fatalf("waited %v for Next, want 1s", elapsed)
 		}
 	})
+}
+
+func TestEmptyDiscoveryFailFast(t *testing.T) {
+	for _, mode := range []grpc.Dispatch{grpc.Random, grpc.WeightedRoundRobin, grpc.ConsistentHash} {
+		t.Run(string(mode), func(t *testing.T) {
+			tr := grpc.NewTransporter(grpc.WithClientDiscovery(&mockDiscovery{watcher: newMockWatcher()}), grpc.WithClientDispatch(mode))
+			defer tr.Close()
+			c, err := tr.NewClient("discovery://missing")
+			if err != nil {
+				t.Fatal(err)
+			}
+			invoke := func(wait bool, timeout time.Duration) codes.Code {
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				return status.Code(c.Call(ctx, "Assets", "Read", &emptypb.Empty{}, &emptypb.Empty{}, grpcapi.WaitForReady(wait)))
+			}
+			if got := invoke(false, 2*time.Second); got != codes.Unavailable {
+				t.Fatalf("fail-fast: %v", got)
+			}
+			if got := invoke(true, 30*time.Millisecond); got != codes.DeadlineExceeded {
+				t.Fatalf("wait for ready: %v", got)
+			}
+		})
+	}
 }

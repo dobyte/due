@@ -396,5 +396,5 @@ func (r *Registry) selectServices(serviceName string) ([]*registry.ServiceInstan
 	if err != nil && !(instances != nil && len(instances) == 0 && err.Error() == "instance list is empty!") {
 		return nil, err
 	}
-	return parseInstances(instances)
+	return parseInstances(serviceName, instances)
 }

@@ -234,7 +234,7 @@ func TestParseInstancesSkipsInvalidRoutes(t *testing.T) {
 		routeHost("good", "s:1-2"),
 	}
 
-	services, err := parseInstances(instances)
+	services, err := parseInstances("node", instances)
 	if err != nil {
 		t.Fatalf("parseInstances() error = %v", err)
 	}
@@ -259,7 +259,7 @@ func TestParseInstancesAllInvalid(t *testing.T) {
 		routeHost("bad-2", "s:3-1"),
 	}
 
-	services, err := parseInstances(instances)
+	services, err := parseInstances("node", instances)
 	if !errors.Is(err, errors.ErrAllInstancesParseFailed) {
 		t.Fatalf("parseInstances() error = %v, want %v", err, errors.ErrAllInstancesParseFailed)
 	}
@@ -279,7 +279,7 @@ func TestParseInstancesNoHealthy(t *testing.T) {
 		},
 	}
 
-	services, err := parseInstances(instances)
+	services, err := parseInstances("node", instances)
 	if err != nil {
 		t.Fatalf("parseInstances() error = %v", err)
 	}

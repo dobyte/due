@@ -13,6 +13,8 @@ import (
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/registry"
 	cli "github.com/smallnest/rpcx/client"
+	"github.com/smallnest/rpcx/protocol"
+	"github.com/smallnest/rpcx/share"
 	"go.uber.org/atomic"
 )
 
@@ -475,5 +477,74 @@ func TestTransporterConcurrentPoolClose(t *testing.T) {
 	wg.Wait()
 	if _, err := tr.NewClient(target); !errors.Is(err, errors.ErrClientClosed) {
 		t.Fatalf("after Close: %v", err)
+	}
+}
+
+func TestCanceledCallDoesNotAffectOtherRequests(t *testing.T) {
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	tr := rpcx.NewTransporter(rpcx.WithClientPoolSize(1))
+	defer tr.Close()
+	client, err := tr.NewClient("direct://" + listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- client.Call(ctx, "Assets", "Read", 1, new(int)) }()
+	if err := listener.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	read := func(method string) *protocol.Message {
+		req := protocol.NewMessage()
+		if err := req.Decode(conn); err != nil {
+			t.Fatal(err)
+		}
+		if req.ServiceMethod != method {
+			t.Fatalf("received %s, want %s", req.ServiceMethod, method)
+		}
+		for key := range req.Metadata {
+			if key != share.ServerTimeout && key != "trace" {
+				t.Fatalf("unexpected wire metadata %q", key)
+			}
+		}
+		return req
+	}
+	req := read("Read")
+	expired, stop := context.WithCancel(ctx)
+	stop()
+	if err := client.Call(expired, "Assets", "Grant", 2, new(int)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled call: %v", err)
+	}
+	// The next frame must be the admitted request, never Grant.
+	active, abort := context.WithCancel(context.WithValue(ctx, share.ReqMetaDataKey, map[string]string{"trace": "ok"}))
+	defer abort()
+	second := make(chan error, 1)
+	go func() { second <- client.Call(active, "Assets", "Check", 3, new(int)) }()
+	if next := read("Check"); next.Seq() != req.Seq()+1 || next.Metadata["trace"] != "ok" {
+		t.Fatalf("unexpected request: %v", next)
+	}
+	abort()
+	if err := <-second; !errors.Is(err, context.Canceled) {
+		t.Fatalf("in-flight cancellation: %v", err)
+	}
+	req.SetMessageType(protocol.Response)
+	if _, err := req.WriteTo(conn); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-first; err != nil {
+		t.Fatalf("independent call failed: %v", err)
 	}
 }

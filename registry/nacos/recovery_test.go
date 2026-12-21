@@ -41,12 +41,13 @@ func testHosts(id string, weight float64) []model.Instance {
 func TestInvalidRoutingMetadataKeepsSnapshot(t *testing.T) {
 	good := testHosts("good", 1)
 	good[0].Metadata[metaFieldEndpoint] = "grpc://[::1]:9000?is_secure=true"
-	previous, err := parseInstances(good)
+	previous, err := parseInstances("mesh", good)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wm := newWatcherMgr(&Registry{}, "mesh", previous)
 	for _, tc := range []struct{ field, value string }{
+		{metaFieldState, "unknown"}, {metaFieldKind, "gate"}, {metaFieldName, "node"},
 		{metaFieldID, " "}, {metaFieldName, ""}, {metaFieldKind, ""}, {metaFieldState, ""},
 		{metaFieldEndpoint, ""}, {metaFieldEndpoint, "grpc://:9000"},
 		{metaFieldEndpoint, "grpc://host"}, {metaFieldEndpoint, "grpc://host:0"},
@@ -55,14 +56,14 @@ func TestInvalidRoutingMetadataKeepsSnapshot(t *testing.T) {
 	} {
 		bad := testHosts("bad", 1)
 		bad[0].Metadata[tc.field] = tc.value
-		if _, err := parseInstances(bad); !errors.Is(err, errors.ErrAllInstancesParseFailed) {
+		if _, err := parseInstances("mesh", bad); !errors.Is(err, errors.ErrAllInstancesParseFailed) {
 			t.Fatalf("invalid %s %q accepted: %v", tc.field, tc.value, err)
 		}
 		wm.callback(bad, nil)
 		if got, err := wm.services(); err != nil || len(got) != 1 || got[0].ID != "good" {
 			t.Fatalf("invalid metadata replaced the previous snapshot: %v, %v", got, err)
 		}
-		if got, err := parseInstances(append(bad, good...)); err != nil || len(got) != 1 || got[0].ID != "good" {
+		if got, err := parseInstances("mesh", append(bad, good...)); err != nil || len(got) != 1 || got[0].ID != "good" {
 			t.Fatalf("mixed snapshot = %v, %v", got, err)
 		}
 	}
@@ -240,4 +241,22 @@ func TestStopUnblocksBeforeUnsubscribe(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestServiceScopeAndStateCompatibility(t *testing.T) {
+	hosts := testHosts("id", 1)
+	if _, err := parseInstances("node", hosts); !errors.Is(err, errors.ErrAllInstancesParseFailed) {
+		t.Fatalf("wrong service accepted: %v", err)
+	}
+	for _, state := range []string{"work", "busy", "hang", "shut"} {
+		hosts[0].Metadata[metaFieldState] = state
+		if _, err := parseInstances("mesh", hosts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hosts[0].Metadata[metaFieldName] = "custom"
+	hosts[0].Metadata[metaFieldState] = "active"
+	if _, err := parseInstances("custom", hosts); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -190,7 +190,7 @@ func (m *watcherMgr) callback(instances []model.Instance, err error) {
 	m.callbackID++
 	id := m.callbackID
 	m.registry.mu.Unlock()
-	services, err := parseInstances(instances)
+	services, err := parseInstances(m.serviceName, instances)
 	if err != nil {
 		log.Warnf("%s instances parse failed: %v", m.serviceName, err)
 		return

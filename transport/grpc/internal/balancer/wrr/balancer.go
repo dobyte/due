@@ -3,6 +3,7 @@ package wrr
 import (
 	"sync"
 
+	"github.com/dobyte/due/v2/errors"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/resolver"
@@ -84,8 +85,10 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 }
 
 func (b *Balancer) updatePicker() {
-	if len(b.subConns) == 0 {
-		b.picker = &Picker{err: balancer.ErrNoSubConnAvailable}
+	// An ordinary picker error lets fail-fast RPCs return Unavailable
+	// while WaitForReady calls keep waiting for a recovery.
+	if b.cse.CurrentState() == connectivity.TransientFailure {
+		b.picker = &Picker{err: errors.ErrNotFoundEndpoint}
 		return
 	}
 

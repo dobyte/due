@@ -10,6 +10,7 @@ import (
 	"github.com/dobyte/due/transport/rpcx/v2/internal/resolver/direct"
 	"github.com/dobyte/due/transport/rpcx/v2/internal/resolver/discovery"
 	"github.com/dobyte/due/v2/cluster"
+	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/registry"
 	cli "github.com/smallnest/rpcx/client"
 )
@@ -189,6 +190,28 @@ func TestWatchConcurrentClose(t *testing.T) {
 			for _, ch := range []chan []*cli.KVPair{removed, stopped, d.WatchService()} {
 				for range ch {
 				}
+			}
+		})
+	}
+}
+
+func TestMixedProtocols(t *testing.T) {
+	for _, b := range []resolver.Builder{direct.NewBuilder(), discovery.NewBuilder()} {
+		t.Run(b.Scheme(), func(t *testing.T) {
+			b.UpdateStates([]*registry.ServiceInstance{
+				{ID: "reward", State: "work", Endpoint: "grpc://127.0.0.1:9001", Services: []string{"reward"}},
+				{ID: "compatible", State: "busy", Endpoint: "rpcx://127.0.0.1:9002", Services: []string{"reward"}},
+			})
+			defer b.Close()
+			if b.Scheme() == "direct" {
+				if _, err := b.Build(&url.URL{Scheme: b.Scheme(), Host: "reward"}); !errors.Is(err, errors.ErrNotFoundServiceAddress) {
+					t.Fatalf("wrong transport: %v", err)
+				}
+				return
+			}
+			pairs := subscribe(t, b).GetServices()
+			if len(pairs) != 1 || pairs[0].Key != "tcp@127.0.0.1:9002" {
+				t.Fatalf("unexpected addresses: %v", pairs)
 			}
 		})
 	}

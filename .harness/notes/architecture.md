@@ -502,11 +502,15 @@ gRPC 和 RPCX 都在首次 `NewClient` 时初始化同一 `Transporter` 共享�
 
 按服务名或实例 ID 寻址时，gRPC 先注册解析器，再读取地址。推送期间收到的变更会在当前推送结束后重新读取。RPCX 在订阅时补发当前快照，每个订阅者独立持有地址列表。慢订阅者只保留最近一次未消费的完整快照，全部实例下线时也会收到空列表。地址变化不会触发业务请求重放。
 
+RPCX 的 Due 客户端在进入调用时检查调用方上下文。同步调用通过连接池内置插件，在 SDK 登记请求序号后才向该次调用传递取消信号，避免影响同一连接的其他请求。直接使用原生句柄或替换内置插件会绕过该保护。
+
 RPCX 传输器关闭后，已取得的 Due 客户端再调用 `Call` 会返回 `ErrClientClosed`。关闭会取消进行中的 Due 调用，连接池在最后一个调用返回后释放。取消不保证服务端尚未执行。通过 `Client()` 取得的原生 RPCX 句柄由连接池管理，业务方应在关闭前停止使用。
+
+gRPC 随机、加权轮询和一致性哈希在地址为空或所有连接均失败时，默认返回 `Unavailable`。显式启用 `WaitForReady` 的调用仍等待恢复或上下文结束。
 
 gRPC 加权轮询在地址未变时复用已有连接，并用最新权重重建 Picker。权重移除后回到默认值 1。
 
-gRPC/RPCX discovery 按每个业务服务独立采用 `Work > Busy > Hang`：没有 Work/Busy 时仍回退 Hang。它与 Node 无状态路由排除 Hang 的规则不同，Hang 不能单独充当 Mesh 的强制流量隔离措施；direct 实例调用也不遵循上述统一选择。
+按服务名或实例 ID 解析时，gRPC 跳过 `rpcx://`，RPCX 跳过 `grpc://`。保留自定义协议和直接指定主机端口的用法。gRPC/RPCX discovery 按每个业务服务独立采用 `Work > Busy > Hang`：没有 Work/Busy 时仍回退 Hang。它与 Node 无状态路由排除 Hang 的规则不同，Hang 不能单独充当 Mesh 的强制流量隔离措施；direct 实例调用也不遵循上述统一选择。
 
 gRPC 支持随机、轮询、加权轮询、一致性哈希；RPCX 映射到底层选择模式。gRPC 一致性哈希默认按 RPC FullMethodName，不是自动按 UID 的会话亲和性。RPCX 默认 Failtry 也不完成业务幂等。
 
@@ -537,7 +541,7 @@ gRPC 提供原生 ServerOption/DialOption 扩展点，可安装认证、deadline
 | Nacos | naming SDK、ephemeral/healthy 实例及订阅 | 先订阅再同步快照，每 10 秒校准。Services 和 Watch 可取消等待，底层调用仍受 SDK 超时约束 |
 | Polaris | Provider/Consumer API、实例订阅与权重 | 重复注册兼容；一致性与超时依赖 SDK 和配置 |
 
-Nacos 注册和发现要求非空的 `ID`、`Name`、`Kind`、`State` 以及带协议、主机和有效端口的 `Endpoint`。发现时跳过无效实例。若健康、启用且权重大于零的实例全部解析失败，监听保留旧快照。可用实例确实为零时发布空列表。
+Nacos 注册和发现要求非空的 `ID`、`Name`、`Kind`、`State` 以及带协议、主机和有效端口的 `Endpoint`。发现时，元数据中的名称必须与查询的服务名一致。内建服务的类型必须与名称一致，状态限于 `work`、`busy`、`hang`、`shut`。发现时跳过无效实例。若健康、启用且权重大于零的实例全部解析失败，监听保留旧快照。可用实例确实为零时发布空列表。
 
 etcd watcher 默认约每 5 分钟全量校正；etcd/Consul 的 Services 在 manager 健康时可读本地缓存，而非每次直读远端。注册成功、已开始监听、业务 readiness 是不同条件。
 
@@ -557,6 +561,8 @@ etcd watcher 默认约每 5 分钟全量校正；etcd/Consul 的 Services 在 ma
 Redis BindGate 覆盖 GID并保留已有 TTL，BindNode 覆盖服务组字段；实现不主动为新定位数据设置 TTL。Unbind 使用 Lua 比较 GID/NID 后删除，旧实例不能误删已换绑的新位置；不匹配时无删除，API 仍可能返回 nil。
 
 存储更新后再单独 Pub/Sub 通知，通知失败可能仅记录日志而绑定返回成功。Watcher 容量 1024，满时丢旧事件；断线重订阅不提供历史补放。链接器的本地位置缓存因此是尽力通知更新，并有查询/部分失败再定位路径，不是严格一致的全局会话表。
+
+GateLinker 合并同一 UID 的并发位置查询。绑定和解绑通知会使在途查询失效，并唤醒等待者。带 GID 的解绑通知和成功的解绑 RPC 只清理匹配的缓存。相同 GID 上的新旧会话仍需业务版本号区分。
 
 NodeLinker 观察绑定到本 NID 的用户时登记 Node 关闭等待计数，解绑定或迁出时释放；定位通知质量也会影响局部缓存与停服等待。进程崩溃后，Registry 租约到期不会自动删除所有 Locator 记录。
 
@@ -578,7 +584,7 @@ NodeLinker 观察绑定到本 NID 的用户时登记 Node 关闭等待计数，�
 - Watch 以新事件合并当前视图，不是持续按静态 source 优先级重算；同名内容可能由后到事件覆盖。
 - Set 修改内存；Store 才尝试写源，仍受读写模式限制。
 - 配置内容支持 JSON/XML/YAML/TOML；它与消息 codec 的支持列表不同。
-- 未显式标记删除时，文件缺失、空内容或解码失败会保留旧值。Nacos 对完整列表确认的移除及精确 dataId 读取返回的空内容发送 `Configuration.Deleted`，仅当来源和路径仍匹配时删除当前值。
+- 未显式标记删除时，文件缺失、空内容或解码失败会保留旧值。Nacos 对列表中消失的文件按 dataId 回查，回查失败时保留旧值。回查或精确条目读取成功且内容为空时发送 `Configuration.Deleted`，仅当来源和路径仍匹配时删除当前值。
 - Nacos 可读源的 Watch 自行校准初始快照和后续变更。内置 SDK 默认禁止远程失败时回退磁盘快照，兼容开关见 [Nacos 配置说明](../../config/nacos/README-ZH.md)。
 - 配置器通过可选的 `WithWatchSnapshot` 为每个 Nacos 监听保留启动快照摘要，重开时沿用 `Next` 已交付的进度。`Configurator.Load` 只查询，不推进该进度。直接调用 `Source.Watch` 默认仍以最近一次成功的全量加载为准。
 - 日志默认值：`core/config` 不内置 logger，未通过 `core/config.WithLogger` 注入时丢弃日志；`config` 门面默认注入 Due logger（`log` 包未初始化时回退标准库）；`etc` 在 `etc/logger.go` 自行实现标准库 logger 并显式注入。

@@ -1,11 +1,13 @@
 package nacos
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -269,7 +271,17 @@ func TestIncompleteCatalogKeepsLastState(t *testing.T) {
 		if c.canceled != 0 || !cfg.Has("app") || s.cache["app.json"].content != c.current {
 			t.Fatal("partial scan changed last good state")
 		}
-		c.page = &model.ConfigPage{PageNumber: 1, PageItems: []model.ConfigItem{}}
+		c.page = &model.ConfigPage{PageNumber: 1}
+		if _, err := s.Load(t.Context()); err == nil {
+			t.Fatal("accepted a missing pageItems field")
+		}
+		c.page = catalog("")
+		s.rescan <- struct{}{}
+		synctest.Wait()
+		if c.canceled != 0 || !cfg.Has("app") {
+			t.Fatal("removed a file still present on direct read")
+		}
+		c.current = ""
 		s.rescan <- struct{}{}
 		synctest.Wait()
 		if c.canceled != 1 || cfg.Has("app") {
@@ -337,4 +349,93 @@ func TestInitialLoadFailureRecoversThroughWatch(t *testing.T) {
 			t.Fatal("missing recovery")
 		}
 	})
+}
+
+func TestPageDriftPreservesLiveFile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const content = "{\"val\":\"ok\"}"
+		var (
+			shift  bool
+			client = &stubConfigClient{getContent: content}
+		)
+		client.searchFunc = func(p vo.SearchConfigParam) (*model.ConfigPage, error) {
+			var (
+				start = (p.PageNo - 1) * 20
+				count = min(20, 21-start)
+				page  = &model.ConfigPage{PageNumber: p.PageNo, PagesAvailable: 2, TotalCount: 21}
+			)
+			// c00 is deleted and c21 added after reading page 1. c20 has
+			// moved to the previous page without changing the total.
+			if shift && p.PageNo == 2 {
+				start++
+			}
+			for n := range count {
+				page.PageItems = append(page.PageItems, model.ConfigItem{Group: p.Group, DataId: fmt.Sprintf("c%02d.json", start+n), Md5: util.Md5(content)})
+			}
+			return page, nil
+		}
+		source := newWatchTestSource(t, WithClient(client))
+		cfg := config.NewConfigurator(config.WithSources(source))
+		defer cfg.Close()
+		synctest.Wait()
+		if !cfg.Has("c20") {
+			t.Fatal("missing initial value")
+		}
+		shift = true
+		source.rescan <- struct{}{}
+		synctest.Wait()
+		if !cfg.Has("c20") || !cfg.Has("c21") {
+			t.Fatal("unstable pages dropped a live configuration")
+		}
+		if _, ok := source.listening["c20.json"]; !ok {
+			t.Fatal("removed live listener")
+		}
+	})
+}
+
+func TestLoginFailureBackoffAndRecovery(t *testing.T) {
+	var (
+		logins  atomic.Int32
+		lists   atomic.Int32
+		healthy atomic.Bool
+		server  = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, v3LoginPath) {
+				logins.Add(1)
+				if !healthy.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte("{\"accessToken\":\"token\",\"tokenTtl\":100}"))
+				return
+			}
+			lists.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+	)
+	defer server.Close()
+	client := NewListConfigClient(&stubConfigClient{}, WithUrls(server.URL), WithUsername("test")).(*listClient)
+	defer client.CloseClient()
+	client.invalidateToken()
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			_, _ = client.SearchConfig(vo.SearchConfigParam{Search: "blur", Group: defaultGroupName})
+			if _, err := client.Export(defaultGroupName); err == nil {
+				t.Error("expected login error")
+			}
+		})
+	}
+	wg.Wait()
+	if logins.Load() != 1 || lists.Load() != 0 {
+		t.Fatalf("logins=%d, unauthorized GETs=%d", logins.Load(), lists.Load())
+	}
+	healthy.Store(true)
+	client.lastFailure = time.Now().Add(-2 * time.Minute)
+	if token, err := client.getAccessToken(); err != nil || token != "token" {
+		t.Fatalf("recovery %q %v", token, err)
+	}
+	client.lastRefresh -= 90
+	if _, err := client.getAccessToken(); err != nil || logins.Load() != 3 {
+		t.Fatalf("ttl refresh: %d, %v", logins.Load(), err)
+	}
 }
