@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/locate"
 	"github.com/dobyte/due/v2/registry"
 )
 
@@ -112,4 +114,92 @@ func TestLinkerWatchClusterInstanceStopsOnTerminalError(t *testing.T) {
 			}
 		})
 	}
+}
+
+type blockingWatch[T any] struct {
+	done   chan struct{}
+	stops  atomic.Int32
+	exited atomic.Bool
+}
+
+func (w *blockingWatch[T]) Next() ([]*T, error) {
+	<-w.done
+	w.exited.Store(true)
+	return nil, errors.ErrWatcherStopped
+}
+
+func (w *blockingWatch[T]) Stop() error {
+	if w.stops.Add(1) == 1 {
+		close(w.done)
+	}
+	return nil
+}
+
+func TestLinkerStopsBlockedWatchers(t *testing.T) {
+	for _, parentFirst := range []bool{false, true} {
+		for _, node := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				var (
+					linker interface {
+						WatchUserLocate()
+						WatchClusterInstance()
+						Close() error
+					}
+					locations = &blockingWatch[locate.Event]{done: make(chan struct{})}
+					instances = &blockingWatch[registry.ServiceInstance]{done: make(chan struct{})}
+					opts      = baseLinkOptions()
+				)
+				opts.Locator = &locatorStub{watchFn: func(context.Context, ...string) (locate.Watcher, error) { return locations, nil }}
+				opts.Registry = &registryStub{watchFn: func(context.Context, string) (registry.Watcher, error) { return instances, nil }}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if node {
+					linker = NewNodeLinker(ctx, opts)
+				} else {
+					linker = NewGateLinker(ctx, opts)
+				}
+				linker.WatchUserLocate()
+				linker.WatchClusterInstance()
+				synctest.Wait()
+				if parentFirst {
+					cancel()
+					synctest.Wait()
+					if !locations.exited.Load() || !instances.exited.Load() {
+						t.Fatal("parent cancellation left Next blocked")
+					}
+				}
+				for range 2 {
+					if err := linker.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				linker.WatchUserLocate()
+				linker.WatchClusterInstance()
+				synctest.Wait()
+				if !locations.exited.Load() || !instances.exited.Load() || locations.stops.Load() != 1 || instances.stops.Load() != 1 {
+					t.Fatal("each watch must be stopped and joined exactly once")
+				}
+			})
+		}
+	}
+}
+
+func TestLinkerCloseDuringWatchRegistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			linker  *GateLinker
+			opts    = baseLinkOptions()
+			watcher = &blockingWatch[registry.ServiceInstance]{done: make(chan struct{})}
+		)
+		opts.Registry = &registryStub{watchFn: func(ctx context.Context, _ string) (registry.Watcher, error) {
+			<-ctx.Done()
+			return watcher, nil
+		}}
+		linker = NewGateLinker(t.Context(), opts)
+		go linker.WatchClusterInstance()
+		synctest.Wait()
+		if err := linker.Close(); err != nil || watcher.stops.Load() != 1 {
+			t.Fatalf("late registration leaked: stops=%d, err=%v", watcher.stops.Load(), err)
+		}
+	})
 }

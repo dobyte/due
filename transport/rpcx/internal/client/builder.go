@@ -23,6 +23,8 @@ import (
 
 const defaultPoolSize = 10
 
+const maxConcurrentEncoders = 64
+
 const defaultTimeout = 10 * time.Second
 
 // Builder is the client connection pool builder that creates rpcx connection pools and manages
@@ -38,6 +40,7 @@ type Builder struct {
 	watcher   registry.Watcher
 	watchDone chan struct{}
 	poolMu    sync.RWMutex // OneClientPool.Close clears the slice read by Get.
+	encoders  chan struct{}
 	poolRefs  atomic.Int64 // One builder reference plus one for each admitted Call.
 	closed    bool
 }
@@ -55,7 +58,7 @@ type Options struct {
 // NewBuilder prepares the resolvers and TLS configuration. The caller must run InitDiscovery
 // before publishing the builder and close it even if InitDiscovery fails.
 func NewBuilder(ctx context.Context, opts *Options) (*Builder, error) {
-	b := &Builder{}
+	b := &Builder{encoders: make(chan struct{}, maxConcurrentEncoders)}
 	b.opts = opts
 	b.builders = make(map[string]resolver.Builder)
 	b.dialOpts = cli.DefaultOption
@@ -208,9 +211,8 @@ func (b *Builder) Build(target string) (*Client, error) {
 			selectMode = cli.RandomSelect
 		case def.WeightedRoundRobin:
 			selectMode = cli.WeightedRoundRobin
-		case def.ConsistentHash:
-			selectMode = cli.ConsistentHash
 		default:
+			// ConsistentHash overrides this selector in the pool plugin.
 			selectMode = cli.RoundRobin
 		}
 
@@ -218,6 +220,9 @@ func (b *Builder) Build(target string) (*Client, error) {
 		pool = cli.NewOneClientPool(size, b.opts.FailMode, selectMode, dis, b.dialOpts)
 		plugins := cli.NewPluginContainer()
 		plugins.Add(newRegistrationGuard())
+		if b.opts.Dispatch == def.ConsistentHash {
+			plugins.Add(hashSelector{discovery: dis, done: b.ctx.Done()})
+		}
 		pool.SetPlugins(plugins)
 		b.pools.Store(target, pool)
 		return pool, nil

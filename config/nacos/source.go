@@ -244,10 +244,13 @@ func (s *Source) matchFile(dataId string) bool {
 
 // fixedItems converts an exact file list into config list items, so that loading reuses the same
 // per-item logic as a full group load. The items carry no md5, so the content of every listed
-// dataId is fetched and the export shortcut is skipped. Pattern mode does not use it.
+// dataId is fetched and the export shortcut is skipped. Wildcard entries are handled separately.
 func (s *Source) fixedItems() []model.ConfigItem {
 	items := make([]model.ConfigItem, 0, len(s.opts.files))
 	for _, file := range s.opts.files {
+		if coreconfig.IsWildcard(file) {
+			continue
+		}
 		items = append(items, model.ConfigItem{DataId: file})
 	}
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
@@ -13,7 +12,6 @@ import (
 	"github.com/dobyte/due/v2/internal/dispatcher"
 	"github.com/dobyte/due/v2/internal/transporter/gate"
 	"github.com/dobyte/due/v2/locate"
-	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/registry"
 	"golang.org/x/sync/errgroup"
 )
@@ -21,8 +19,10 @@ import (
 const gateRPCAttempts = 2
 
 type GateLinker struct {
-	ctx        context.Context        // Context
-	opts       *Options               // Options
+	watches    *watchGroup // Watch lifetime
+	opts       *Options    // Options
+	bindMu     sync.Mutex
+	binding    map[int64]*gateBind
 	sources    sync.Map               // UID -> GID or *gateLookup during a cache miss
 	builder    *gate.Builder          // Builder
 	dispatcher *dispatcher.Dispatcher // Dispatcher
@@ -30,8 +30,9 @@ type GateLinker struct {
 
 func NewGateLinker(ctx context.Context, opts *Options) *GateLinker {
 	l := &GateLinker{
-		ctx:        ctx,
+		watches:    newWatchGroup(ctx),
 		opts:       opts,
+		binding:    make(map[int64]*gateBind),
 		dispatcher: dispatcher.NewDispatcher(opts.Dispatch),
 		builder: gate.NewBuilder(&gate.ClientOptions{
 			ID:                opts.ID,
@@ -51,7 +52,12 @@ func NewGateLinker(ctx context.Context, opts *Options) *GateLinker {
 
 // Close closes the clients to the gateways and rejects new RPCs to them.
 func (l *GateLinker) Close() error {
-	return l.builder.Close()
+	l.watches.cancel()
+	err := l.builder.Close()
+	if watchErr := l.watches.wait(); err == nil {
+		err = watchErr
+	}
+	return err
 }
 
 // HasGate reports whether the gate identified by gid exists.
@@ -74,6 +80,7 @@ func (l *GateLinker) AskGate(ctx context.Context, gid string, uid int64) (string
 // A bind replaces the marker and an unbind removes it.
 type gateLookup struct {
 	done chan struct{}
+	err  error // Published by closing done, never retained in the cache.
 }
 
 // LocateGate returns the gate where the user is located.
@@ -92,6 +99,12 @@ func (l *GateLinker) LocateGate(ctx context.Context, uid int64) (string, error) 
 			case *gateLookup:
 				select {
 				case <-current.done:
+					if err := ctx.Err(); err != nil {
+						return "", err
+					}
+					if current.err != nil {
+						return "", current.err
+					}
 				case <-ctx.Done():
 					return "", ctx.Err()
 				}
@@ -108,7 +121,15 @@ func (l *GateLinker) LocateGate(ctx context.Context, uid int64) (string, error) 
 			return gid, nil
 		}
 		if l.sources.CompareAndDelete(uid, lookup) {
+			if err == nil {
+				err = errors.ErrNotFoundUserLocation
+			}
+			// A canceled leader cannot decide the outcome for live waiters.
+			if ctx.Err() == nil {
+				lookup.err = err
+			}
 			close(lookup.done)
+			return "", err
 		}
 		if err != nil {
 			return "", err
@@ -122,9 +143,21 @@ func (l *GateLinker) LocateGate(ctx context.Context, uid int64) (string, error) 
 	}
 }
 
+// A token exists only while a bind can still publish its response.
+type gateBind struct {
+	gid string
+}
+
+func (l *GateLinker) rememberGate(uid int64, gid string) {
+	l.bindMu.Lock()
+	delete(l.binding, uid)
+	l.publishGate(uid, gid)
+	l.bindMu.Unlock()
+}
+
 // The goroutine that replaces or removes the marker wakes all waiters,
 // even if the locator has not yet returned.
-func (l *GateLinker) rememberGate(uid int64, gid string) {
+func (l *GateLinker) publishGate(uid int64, gid string) {
 	previous, _ := l.sources.Swap(uid, gid)
 	if lookup, ok := previous.(*gateLookup); ok {
 		close(lookup.done)
@@ -132,6 +165,11 @@ func (l *GateLinker) rememberGate(uid int64, gid string) {
 }
 
 func (l *GateLinker) forgetGate(uid int64, gid string) {
+	l.bindMu.Lock()
+	defer l.bindMu.Unlock()
+	if pending := l.binding[uid]; pending != nil && (gid == "" || gid == pending.gid) {
+		delete(l.binding, uid)
+	}
 	for {
 		value, ok := l.sources.Load(uid)
 		if !ok {
@@ -157,13 +195,21 @@ func (l *GateLinker) BindGate(ctx context.Context, gid string, cid, uid int64) e
 		return err
 	}
 
-	if err = client.Bind(ctx, cid, uid); err != nil {
-		return err
+	pending := &gateBind{gid: gid}
+	l.bindMu.Lock()
+	l.binding[uid] = pending
+	l.bindMu.Unlock()
+
+	err = client.Bind(ctx, cid, uid)
+	l.bindMu.Lock()
+	if l.binding[uid] == pending {
+		delete(l.binding, uid)
+		if err == nil {
+			l.publishGate(uid, gid)
+		}
 	}
-
-	l.rememberGate(uid, gid)
-
-	return nil
+	l.bindMu.Unlock()
+	return err
 }
 
 // UnbindGate unbinds the user from its gate.
@@ -868,71 +914,27 @@ func (l *GateLinker) WatchUserLocate() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(l.ctx, 3*time.Second)
-	watcher, err := l.opts.Locator.Watch(ctx, cluster.Gate.String())
-	cancel()
-	if err != nil {
-		log.Fatalf("user locate event watch failed: %v", err)
-	}
-
-	go func() {
-		defer watcher.Stop()
-		for {
-			select {
-			case <-l.ctx.Done():
-				return
+	startWatch(l.watches, func(ctx context.Context) (locate.Watcher, error) {
+		return l.opts.Locator.Watch(ctx, cluster.Gate.String())
+	}, func(events []*locate.Event) {
+		for _, event := range events {
+			switch event.Type {
+			case locate.BindGate:
+				l.rememberGate(event.UID, event.InsID)
+			case locate.UnbindGate:
+				l.forgetGate(event.UID, event.InsID)
 			default:
-				events, err := watcher.Next()
-				if err != nil {
-					if errors.Is(err, errors.ErrWatcherStopped) {
-						return
-					} else {
-						continue
-					}
-				}
-
-				for _, event := range events {
-					switch event.Type {
-					case locate.BindGate:
-						l.rememberGate(event.UID, event.InsID)
-					case locate.UnbindGate:
-						l.forgetGate(event.UID, event.InsID)
-					default:
-						// ignore
-					}
-				}
+				// ignore
 			}
 		}
-	}()
+	})
 }
 
 // WatchClusterInstance watches cluster instance changes and refreshes the dispatcher.
 func (l *GateLinker) WatchClusterInstance() {
-	ctx, cancel := context.WithTimeout(l.ctx, 3*time.Second)
-	watcher, err := l.opts.Registry.Watch(ctx, cluster.Gate.String())
-	cancel()
-	if err != nil {
-		log.Fatalf("the dispatcher instance watch failed: %v", err)
-	}
-
-	go func() {
-		defer watcher.Stop()
-		for {
-			select {
-			case <-l.ctx.Done():
-				return
-			default:
-				services, err := watcher.Next()
-				if err != nil {
-					if errors.Is(err, context.Canceled) || errors.Is(err, errors.ErrWatcherStopped) {
-						return
-					} else {
-						continue
-					}
-				}
-
-				l.dispatcher.ReplaceServices(services...)
-			}
-		}
-	}()
+	startWatch(l.watches, func(ctx context.Context) (registry.Watcher, error) {
+		return l.opts.Registry.Watch(ctx, cluster.Gate.String())
+	}, func(services []*registry.ServiceInstance) {
+		l.dispatcher.ReplaceServices(services...)
+	})
 }

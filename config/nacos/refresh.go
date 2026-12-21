@@ -2,6 +2,7 @@ package nacos
 
 import (
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dobyte/due/v2/config"
@@ -54,29 +55,39 @@ func (s *Source) refresh() {
 		case <-s.rescan:
 			s.search()
 		case <-s.wake:
-			s.dirtyMu.Lock()
-			files := s.dirty
-			s.dirty = make(map[string]struct{})
-			s.dirtyMu.Unlock()
-			watchers := s.activeWatchers()
-			for file := range files {
-				if s.ctx.Err() != nil {
-					return
-				}
-				if len(watchers) == 0 {
-					continue
-				}
-				if _, ok := s.listening[file]; !ok {
-					// A successful Store may have created a new dataId.
-					select {
-					case s.rescan <- struct{}{}:
-					default:
-					}
-					continue
-				}
-				s.refreshItem(model.ConfigItem{DataId: file}, watchers)
-			}
+			s.refreshDirty(nil)
 		}
+	}
+}
+
+// A callback supersedes any outstanding deletion probe for the same file.
+func (s *Source) refreshDirty(missing map[string]struct{}) {
+	var (
+		files    map[string]struct{}
+		watchers []*watcher
+	)
+	s.dirtyMu.Lock()
+	files = s.dirty
+	s.dirty = make(map[string]struct{})
+	s.dirtyMu.Unlock()
+	watchers = s.activeWatchers()
+	for file := range files {
+		delete(missing, file)
+		if s.ctx.Err() != nil {
+			return
+		}
+		if len(watchers) == 0 {
+			continue
+		}
+		if _, ok := s.listening[file]; !ok {
+			// A successful Store may have created a new dataId.
+			select {
+			case s.rescan <- struct{}{}:
+			default:
+			}
+			continue
+		}
+		s.refreshItem(model.ConfigItem{DataId: file}, watchers)
 	}
 }
 
@@ -102,56 +113,68 @@ func (s *Source) cancelListen(file string) error {
 	return nil
 }
 
-// search validates the complete catalog before applying additions or removals.
-// A watcher opened during this scan requests a fresh pass via rescan.
+func (s *Source) reconcileItem(item model.ConfigItem, watchers []*watcher) {
+	file := item.DataId
+	if _, ok := s.listening[file]; !ok {
+		err := s.opts.client.ListenConfig(vo.ConfigParam{DataId: file, Group: s.opts.groupName, OnChange: s.onChange})
+		if err != nil {
+			log.Warnf("listen %s failed: %v", file, err)
+		} else {
+			s.listening[file] = struct{}{}
+		}
+	}
+	for _, w := range watchers {
+		if item.Md5 == "" || !strings.EqualFold(w.known[file], item.Md5) {
+			s.refreshItem(item, watchers)
+			break
+		}
+	}
+}
+
+// An unavailable wildcard catalog must not prevent point reads or listener
+// registration for exact names. Only a complete scan can imply deletions.
 func (s *Source) search() {
 	var (
-		items    []model.ConfigItem
-		err      error
 		watchers = s.activeWatchers()
+		present  = make(map[string]struct{})
+		missing  = make(map[string]struct{})
 	)
-	if len(s.opts.files) > 0 && !s.patternMode {
-		items = s.fixedItems()
-	} else {
-		items, err = s.discover(s.ctx)
-		if err != nil {
-			if !s.searchFailed && s.ctx.Err() == nil {
-				log.Warnf("search config list failed: %v", err)
-			}
-			s.searchFailed = true
+	for _, item := range s.fixedItems() {
+		if s.ctx.Err() != nil {
 			return
 		}
+		if _, ok := present[item.DataId]; !ok {
+			present[item.DataId] = struct{}{}
+			s.reconcileItem(item, watchers)
+		}
+	}
+	if len(s.opts.files) > 0 && !s.patternMode {
+		return
+	}
+	items, err := s.discover(s.ctx)
+	if err != nil {
+		if !s.searchFailed && s.ctx.Err() == nil {
+			log.Warnf("search config list failed: %v", err)
+		}
+		s.searchFailed = true
+		return
 	}
 	if s.searchFailed {
 		s.searchFailed = false
 		log.Infof("search config list recovered")
 	}
-	present := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		if s.ctx.Err() != nil {
 			return
 		}
-		file := item.DataId
-		present[file] = struct{}{}
-		if _, ok := s.listening[file]; !ok {
-			err := s.opts.client.ListenConfig(vo.ConfigParam{DataId: file, Group: s.opts.groupName, OnChange: s.onChange})
-			if err != nil {
-				log.Warnf("listen %s failed: %v", file, err)
-			} else {
-				s.listening[file] = struct{}{}
-			}
-		}
-		for _, w := range watchers {
-			if item.Md5 == "" || !strings.EqualFold(w.known[file], item.Md5) {
-				s.refreshItem(item, watchers)
-				break
-			}
+		if _, ok := present[item.DataId]; !ok {
+			present[item.DataId] = struct{}{}
+			s.reconcileItem(item, watchers)
 		}
 	}
 	// A deletion and insertion between pages can preserve both the count
 	// and uniqueness while skipping a live file. Confirm each missing name
 	// once, including startup values whose listener was never installed.
-	missing := make(map[string]struct{})
 	for file := range s.listening {
 		if _, ok := present[file]; !ok {
 			missing[file] = struct{}{}
@@ -164,24 +187,77 @@ func (s *Source) search() {
 			}
 		}
 	}
+	s.confirmMissing(missing, watchers)
+}
+
+// Reserve one read slot for listener callbacks. Only this goroutine owns
+// listener state and watcher digests, including while probes are running.
+func (s *Source) confirmMissing(missing map[string]struct{}, watchers []*watcher) {
+	if len(missing) == 0 {
+		return
+	}
+	type result struct {
+		file  string
+		empty bool
+		err   error
+	}
+	var (
+		wg        sync.WaitGroup
+		remaining = len(missing)
+		jobs      = make(chan string, len(missing))
+		results   = make(chan result, loadConcurrency)
+	)
 	for file := range missing {
-		content, err := s.fetchContent(s.ctx, file)
-		if s.ctx.Err() != nil {
+		jobs <- file
+	}
+	close(jobs)
+	defer wg.Wait()
+	for range min(loadConcurrency-1, len(missing)) {
+		wg.Go(func() {
+			for file := range jobs {
+				if s.ctx.Err() != nil {
+					return
+				}
+				content, err := s.fetchContent(s.ctx, file)
+				select {
+				case results <- result{file: file, empty: content == "", err: err}:
+				case <-s.ctx.Done():
+					return
+				}
+			}
+		})
+	}
+
+	for remaining > 0 {
+		select {
+		case <-s.ctx.Done():
 			return
-		}
-		if err != nil {
-			log.Warnf("confirm deletion of config %s failed: %v", file, err)
-			continue
-		}
-		if content != "" {
-			continue
-		}
-		if _, ok := s.listening[file]; ok {
-			_ = s.cancelListen(file)
-			s.invalidateCache(file)
-		}
-		for _, w := range watchers {
-			s.remove(w, file)
+		case <-s.wake:
+			s.refreshDirty(missing)
+		case res := <-results:
+			remaining--
+			file := res.file
+			if res.err != nil {
+				log.Warnf("confirm deletion of config %s failed: %v", file, res.err)
+				continue
+			}
+			if _, ok := missing[file]; !ok || !res.empty || s.ctx.Err() != nil {
+				continue
+			}
+			// The wake signal and a result may become ready together.
+			s.dirtyMu.Lock()
+			_, dirty := s.dirty[file]
+			s.dirtyMu.Unlock()
+			if dirty {
+				continue
+			}
+			if _, ok := s.listening[file]; ok {
+				_ = s.cancelListen(file)
+				s.invalidateCache(file)
+			}
+			for _, w := range watchers {
+				s.remove(w, file)
+			}
 		}
 	}
 }

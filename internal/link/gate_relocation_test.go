@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -273,6 +274,112 @@ func TestRebindWakesGateLookupWaiters(t *testing.T) {
 		close(resume)
 		if gid := <-first; gid != "new" {
 			t.Fatalf("stale result: %q", gid)
+		}
+	})
+}
+
+func TestGateBindResponseAfterRebind(t *testing.T) {
+	var (
+		linker  *GateLinker
+		opts    = baseLinkOptions()
+		watcher = &locateWatcherStub{steps: make(chan locateWatchStep)}
+	)
+	opts.Locator = &locatorStub{
+		watchFn: func(context.Context, ...string) (locate.Watcher, error) { return watcher, nil },
+	}
+	linker = NewGateLinker(t.Context(), opts)
+	defer linker.Close()
+	linker.WatchUserLocate()
+	_, addr := startGateServer(t, &gateProviderStub{bindFn: func(_ context.Context, cid, uid int64) error {
+		watcher.steps <- locateWatchStep{events: []*locate.Event{
+			{UID: uid, InsID: "old", Type: locate.BindGate},
+			{UID: uid, InsID: "new", Type: locate.BindGate},
+		}}
+		watcher.steps <- locateWatchStep{}
+		return nil
+	}})
+	linker.dispatcher.ReplaceServices(gateService("old", addr))
+	if err := linker.BindGate(t.Context(), "old", 1, 7); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := linker.sources.Load(int64(7)); got != "new" || len(linker.binding) != 0 {
+		t.Fatalf("late response replaced new binding: %v", got)
+	}
+}
+
+func TestGateConcurrentMissesShareFailure(t *testing.T) {
+	for _, failure := range []error{nil, errors.ErrUnknownError} {
+		synctest.Test(t, func(t *testing.T) {
+			var (
+				linker *GateLinker
+				calls  atomic.Int32
+				opts   = baseLinkOptions()
+				done   = make(chan error, 20)
+				want   = failure
+			)
+			if failure == nil {
+				want = errors.ErrNotFoundUserLocation
+			}
+			opts.Locator = &locatorStub{locateGateFn: func(context.Context, int64) (string, error) {
+				calls.Add(1)
+				time.Sleep(100 * time.Millisecond)
+				return "", failure
+			}}
+			linker = NewGateLinker(t.Context(), opts)
+			defer linker.Close()
+			for range cap(done) {
+				go func() {
+					_, err := linker.LocateGate(t.Context(), 7)
+					done <- err
+				}()
+			}
+			for range cap(done) {
+				if err := <-done; !errors.Is(err, want) {
+					t.Fatalf("got %v, want %v", err, want)
+				}
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("concurrent misses required %d queries", calls.Load())
+			}
+			if _, err := linker.LocateGate(t.Context(), 7); !errors.Is(err, want) || calls.Load() != 2 {
+				t.Fatal("negative lookup result was cached")
+			}
+		})
+	}
+}
+
+func TestGateLookupLeaderCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			linker *GateLinker
+			opts   = baseLinkOptions()
+			leader = make(chan error, 1)
+			waiter = make(chan string, 1)
+		)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		opts.Locator = &locatorStub{locateGateFn: func(c context.Context, uid int64) (string, error) {
+			if c == ctx {
+				<-c.Done()
+				return "", c.Err()
+			}
+			return "live", nil
+		}}
+		linker = NewGateLinker(t.Context(), opts)
+		defer linker.Close()
+		go func() {
+			_, err := linker.LocateGate(ctx, 7)
+			leader <- err
+		}()
+		synctest.Wait()
+		go func() {
+			gid, _ := linker.LocateGate(t.Context(), 7)
+			waiter <- gid
+		}()
+		synctest.Wait()
+		cancel()
+		if !errors.Is(<-leader, context.Canceled) || <-waiter != "live" {
+			t.Fatal("leader cancellation affected another caller")
 		}
 	})
 }

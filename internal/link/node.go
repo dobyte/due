@@ -3,7 +3,6 @@ package link
 import (
 	"context"
 	"sync"
-	"time"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
@@ -33,7 +32,7 @@ type sourceShard struct {
 }
 
 type NodeLinker struct {
-	ctx        context.Context             // Context
+	watches    *watchGroup                 // Watch lifetime
 	opts       *Options                    // Options
 	builder    *node.Builder               // Builder
 	dispatcher *dispatcher.Dispatcher      // Dispatcher
@@ -42,7 +41,7 @@ type NodeLinker struct {
 
 func NewNodeLinker(ctx context.Context, opts *Options) *NodeLinker {
 	l := &NodeLinker{
-		ctx:        ctx,
+		watches:    newWatchGroup(ctx),
 		opts:       opts,
 		dispatcher: dispatcher.NewDispatcher(opts.Dispatch),
 		builder: node.NewBuilder(&node.ClientOptions{
@@ -67,7 +66,12 @@ func NewNodeLinker(ctx context.Context, opts *Options) *NodeLinker {
 
 // Close closes the clients to the business nodes and rejects new RPCs to them.
 func (l *NodeLinker) Close() error {
-	return l.builder.Close()
+	l.watches.cancel()
+	err := l.builder.Close()
+	if watchErr := l.watches.wait(); err == nil {
+		err = watchErr
+	}
+	return err
 }
 
 // shard returns the source cache shard that owns uid.
@@ -500,71 +504,27 @@ func (l *NodeLinker) WatchUserLocate() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(l.ctx, 3*time.Second)
-	watcher, err := l.opts.Locator.Watch(ctx, cluster.Node.String())
-	cancel()
-	if err != nil {
-		log.Fatalf("user locate event watch failed: %v", err)
-	}
-
-	go func() {
-		defer watcher.Stop()
-		for {
-			select {
-			case <-l.ctx.Done():
-				return
+	startWatch(l.watches, func(ctx context.Context) (locate.Watcher, error) {
+		return l.opts.Locator.Watch(ctx, cluster.Node.String())
+	}, func(events []*locate.Event) {
+		for _, event := range events {
+			switch event.Type {
+			case locate.BindNode:
+				l.doStoreSource(event.UID, event.InsName, event.InsID)
+			case locate.UnbindNode:
+				l.doDeleteSource(event.UID, event.InsName, event.InsID)
 			default:
-				events, err := watcher.Next()
-				if err != nil {
-					if errors.Is(err, errors.ErrWatcherStopped) {
-						return
-					} else {
-						continue
-					}
-				}
-
-				for _, event := range events {
-					switch event.Type {
-					case locate.BindNode:
-						l.doStoreSource(event.UID, event.InsName, event.InsID)
-					case locate.UnbindNode:
-						l.doDeleteSource(event.UID, event.InsName, event.InsID)
-					default:
-						// ignore
-					}
-				}
+				// ignore
 			}
 		}
-	}()
+	})
 }
 
 // WatchClusterInstance watches cluster instance changes and refreshes the dispatcher.
 func (l *NodeLinker) WatchClusterInstance() {
-	ctx, cancel := context.WithTimeout(l.ctx, 3*time.Second)
-	watcher, err := l.opts.Registry.Watch(ctx, cluster.Node.String())
-	cancel()
-	if err != nil {
-		log.Fatalf("the cluster instance watch failed: %v", err)
-	}
-
-	go func() {
-		defer watcher.Stop()
-		for {
-			select {
-			case <-l.ctx.Done():
-				return
-			default:
-				services, err := watcher.Next()
-				if err != nil {
-					if errors.Is(err, context.Canceled) || errors.Is(err, errors.ErrWatcherStopped) {
-						return
-					} else {
-						continue
-					}
-				}
-
-				l.dispatcher.ReplaceServices(services...)
-			}
-		}
-	}()
+	startWatch(l.watches, func(ctx context.Context) (registry.Watcher, error) {
+		return l.opts.Registry.Watch(ctx, cluster.Node.String())
+	}, func(services []*registry.ServiceInstance) {
+		l.dispatcher.ReplaceServices(services...)
+	})
 }
