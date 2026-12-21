@@ -94,7 +94,7 @@ func (t *Transporter) NewClient(target string) (transport.Client, error) {
 		return nil, err
 	}
 
-	return client.NewClient(cli), nil
+	return cli, nil
 }
 
 // Close cancels pending initialization and permanently closes the client side of the transporter.

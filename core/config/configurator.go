@@ -235,20 +235,32 @@ func (c *defaultConfigurator) init() {
 				c.scheduleReload(s)
 			}
 
-			c.wg.Go(func() {
-				c.watchSource(s, true)
-			})
-
-			continue
+			// A failed load may have returned partial data. None was applied.
+			cs = nil
 		}
 
-		c.apply(s.Name(), cs)
+		// Capture the source's own snapshot before a decoder can modify its
+		// input. Ordinary Load calls must not advance this watcher's progress.
+		watchCtx := c.ctx
+		if source, ok := s.(snapshotWatchSource); ok && reconcilesOnWatch(s) {
+			watchCtx = source.WithWatchSnapshot(c.ctx, cs)
+		}
+		if err == nil {
+			c.apply(s.Name(), cs)
+		}
 
 		// Minimize the interval between the initial load and watch registration.
 		c.wg.Go(func() {
-			c.watchSource(s, false)
+			c.watchSource(watchCtx, s, err != nil)
 		})
 	}
+}
+
+// snapshotWatchSource optionally prepares a per-configurator watch from the
+// startup load. Pass the same context to Watch on every reopen, including
+// through decorators that wrap Source.Watch.
+type snapshotWatchSource interface {
+	WithWatchSnapshot(ctx context.Context, initial []*Configuration) context.Context
 }
 
 // reconcilesOnWatch reports whether the source refreshes its own snapshot
@@ -538,7 +550,7 @@ func (c *defaultConfigurator) writableValues(keys []string) (map[string]any, []s
 // that was just loaded at startup does not need it. Both a watcher that cannot be opened and one
 // that stops are retried with a backoff, so that a temporary failure does not disable hot reload
 // permanently.
-func (c *defaultConfigurator) watchSource(s Source, reloadOnOpen bool) {
+func (c *defaultConfigurator) watchSource(ctx context.Context, s Source, reloadOnOpen bool) {
 	var (
 		delay  = watchMinBackoff
 		warned bool
@@ -552,7 +564,7 @@ func (c *defaultConfigurator) watchSource(s Source, reloadOnOpen bool) {
 			// exec watch
 		}
 
-		w, err := s.Watch(c.ctx)
+		w, err := s.Watch(ctx)
 		if err == nil && w == nil {
 			err = errors.New("nil config watcher")
 		}

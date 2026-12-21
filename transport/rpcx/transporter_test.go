@@ -2,6 +2,7 @@ package rpcx_test
 
 import (
 	"context"
+	"net"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -11,6 +12,7 @@ import (
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/registry"
+	cli "github.com/smallnest/rpcx/client"
 	"go.uber.org/atomic"
 )
 
@@ -74,7 +76,8 @@ func TestTransporterClose(t *testing.T) {
 		tr = rpcx.NewTransporter(rpcx.WithClientDiscovery(&mockDiscovery{watcher: w}))
 	)
 
-	if _, err := tr.NewClient("direct://127.0.0.1:8011"); err != nil {
+	c, err := tr.NewClient("discovery://assets")
+	if err != nil {
 		t.Fatalf("NewClient error: %v", err)
 	}
 
@@ -86,10 +89,72 @@ func TestTransporterClose(t *testing.T) {
 	if n := w.stopCalls.Load(); n != 1 {
 		t.Errorf("watcher.Stop should be called once, got %d", n)
 	}
+	if err := c.Call(t.Context(), "assets", "Get", 1, new(int)); !errors.Is(err, errors.ErrClientClosed) {
+		t.Fatalf("first call on retained client: %v", err)
+	}
 
 	// NewClient returns ErrClientClosed after Close.
 	if _, err := tr.NewClient("direct://127.0.0.1:8011"); !errors.Is(err, errors.ErrClientClosed) {
 		t.Errorf("NewClient after Close should return ErrClientClosed, got %v", err)
+	}
+}
+
+func TestExistingClientAfterClose(t *testing.T) {
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	tr := rpcx.NewTransporter(rpcx.WithClientFailMode(cli.Failfast))
+	defer tr.Close()
+	c, err := tr.NewClient("direct://" + listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, ok := c.Client().(*cli.OneClient)
+	if !ok {
+		t.Fatal("expected native OneClient")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.Call(ctx, "assets", "Get", 1, new(int)) }()
+	if err := listener.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("in-flight call returned %v", err)
+	}
+	for _, service := range []string{"assets", "user"} {
+		if err := c.Call(ctx, service, "Get", 1, new(int)); !errors.Is(err, errors.ErrClientClosed) {
+			t.Fatalf("Call(%s) after close: %v", service, err)
+		}
+	}
+	if err := native.Call(ctx, "user", "Get", 1, new(int)); !errors.Is(err, cli.ErrXClientNoServer) {
+		t.Fatalf("native lazy client received a server after close: %v", err)
+	}
+	if err := listener.SetDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if extra, err := listener.Accept(); err == nil {
+		extra.Close()
+		t.Fatal("dialed a new connection after close")
+	} else if e, ok := err.(net.Error); !ok || !e.Timeout() {
+		t.Fatal(err)
 	}
 }
 

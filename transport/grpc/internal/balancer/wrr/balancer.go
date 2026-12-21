@@ -36,37 +36,37 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	addrsSet := make(map[string]struct{})
+	pending := make(map[string]resolver.Address, len(s.ResolverState.Addresses))
 	for _, addr := range s.ResolverState.Addresses {
-		addrsSet[addr.Addr] = struct{}{}
+		if _, exists := pending[addr.Addr]; !exists {
+			pending[addr.Addr] = addr
+		}
 	}
 
 	for sc, addr := range b.subConns {
-		if _, ok := addrsSet[addr.Addr]; !ok {
-			b.cse.RecordTransition(b.scStates[sc], connectivity.Shutdown)
-			sc.Shutdown()
-			delete(b.subConns, sc)
-			delete(b.scStates, sc)
+		if current, ok := pending[addr.Addr]; ok {
+			// Weight belongs to the picker. Keep the ready connection and
+			// rebuild the picker below using the latest resolver attributes.
+			b.subConns[sc] = current
+			delete(pending, addr.Addr)
+			continue
 		}
+		b.cse.RecordTransition(b.scStates[sc], connectivity.Shutdown)
+		sc.Shutdown()
+		delete(b.subConns, sc)
+		delete(b.scStates, sc)
 	}
 
 	for _, addr := range s.ResolverState.Addresses {
-		exists := false
-		for _, existingAddr := range b.subConns {
-			if existingAddr.Addr == addr.Addr {
-				exists = true
-				break
-			}
-		}
-		if exists {
+		if _, ok := pending[addr.Addr]; !ok {
 			continue
 		}
-
 		sc, err := b.cc.NewSubConn([]resolver.Address{addr}, balancer.NewSubConnOptions{})
 		if err != nil {
 			continue
 		}
 
+		delete(pending, addr.Addr)
 		b.subConns[sc] = addr
 		b.scStates[sc] = connectivity.Idle
 		b.cse.RecordTransition(connectivity.Shutdown, connectivity.Idle)

@@ -1,9 +1,11 @@
 package nacos
 
 import (
+	"fmt"
 	"math"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/dobyte/due/v2/encoding/json"
@@ -58,6 +60,28 @@ func parseInstances(instances []model.Instance) ([]*registry.ServiceInstance, er
 	return services, nil
 }
 
+// instanceAddress checks the routing metadata shared by registration and
+// discovery. A healthy SDK host alone is not a routable Due instance.
+func instanceAddress(ins *registry.ServiceInstance) (string, uint64, error) {
+	if ins == nil || strings.TrimSpace(ins.ID) == "" || strings.TrimSpace(ins.Name) == "" ||
+		strings.TrimSpace(ins.Kind) == "" || strings.TrimSpace(ins.State) == "" {
+		return "", 0, errors.New("missing Nacos instance id, name, kind or state")
+	}
+	raw, err := url.Parse(ins.Endpoint)
+	if err != nil || raw.Scheme == "" || raw.User != nil {
+		return "", 0, errors.New("invalid Nacos instance endpoint")
+	}
+	host, p, err := net.SplitHostPort(raw.Host)
+	if err != nil || host == "" {
+		return "", 0, errors.New("invalid Nacos instance host or port")
+	}
+	port, err := strconv.ParseUint(p, 10, 16)
+	if err != nil || port == 0 {
+		return "", 0, fmt.Errorf("invalid Nacos instance port %q", p)
+	}
+	return host, port, nil
+}
+
 // parseInstance parses one service instance.
 func parseInstance(instance model.Instance) (*registry.ServiceInstance, error) {
 	ins := &registry.ServiceInstance{}
@@ -67,6 +91,9 @@ func parseInstance(instance model.Instance) (*registry.ServiceInstance, error) {
 	ins.Alias = instance.Metadata[metaFieldAlias]
 	ins.State = instance.Metadata[metaFieldState]
 	ins.Endpoint = instance.Metadata[metaFieldEndpoint]
+	if _, _, err := instanceAddress(ins); err != nil {
+		return nil, err
+	}
 	ins.Routes = make([]registry.Route, 0)
 	ins.Events = make([]int, 0)
 	ins.Services = make([]string, 0)

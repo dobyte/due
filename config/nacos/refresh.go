@@ -171,7 +171,7 @@ func (s *Source) remove(w *watcher, file string) {
 	s.invalidateCache(file)
 	cfg := s.conv(file, "")
 	cfg.Deleted = true
-	w.notice(cfg)
+	w.notice(cfg, "")
 }
 
 func (s *Source) refreshItem(item model.ConfigItem, watchers []*watcher) {
@@ -198,7 +198,7 @@ func (s *Source) refreshItem(item model.ConfigItem, watchers []*watcher) {
 	for _, w := range watchers {
 		if w.known[file] != digest {
 			w.known[file] = digest
-			w.notice(s.conv(file, content))
+			w.notice(s.conv(file, content), digest)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/registry"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/model"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
@@ -31,7 +32,56 @@ func (c *testNaming) SelectInstances(vo.SelectInstancesParam) ([]model.Instance,
 	return c.selectFn()
 }
 func testHosts(id string, weight float64) []model.Instance {
-	return []model.Instance{{Healthy: true, Enable: true, Weight: weight, Metadata: map[string]string{metaFieldID: id, metaFieldWeight: "10", metaFieldMetadata: `{"k":"v"}`}}}
+	return []model.Instance{{Healthy: true, Enable: true, Weight: weight, Metadata: map[string]string{
+		metaFieldID: id, metaFieldName: "mesh", metaFieldKind: "mesh", metaFieldState: "work",
+		metaFieldEndpoint: "grpc://127.0.0.1:9000", metaFieldWeight: "10", metaFieldMetadata: `{"k":"v"}`,
+	}}}
+}
+
+func TestInvalidRoutingMetadataKeepsSnapshot(t *testing.T) {
+	good := testHosts("good", 1)
+	good[0].Metadata[metaFieldEndpoint] = "grpc://[::1]:9000?is_secure=true"
+	previous, err := parseInstances(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wm := newWatcherMgr(&Registry{}, "mesh", previous)
+	for _, tc := range []struct{ field, value string }{
+		{metaFieldID, " "}, {metaFieldName, ""}, {metaFieldKind, ""}, {metaFieldState, ""},
+		{metaFieldEndpoint, ""}, {metaFieldEndpoint, "grpc://:9000"},
+		{metaFieldEndpoint, "grpc://host"}, {metaFieldEndpoint, "grpc://host:0"},
+		{metaFieldEndpoint, "grpc://host:65536"}, {metaFieldEndpoint, "bad"},
+		{metaFieldEndpoint, "grpc://host:80:90"},
+	} {
+		bad := testHosts("bad", 1)
+		bad[0].Metadata[tc.field] = tc.value
+		if _, err := parseInstances(bad); !errors.Is(err, errors.ErrAllInstancesParseFailed) {
+			t.Fatalf("invalid %s %q accepted: %v", tc.field, tc.value, err)
+		}
+		wm.callback(bad, nil)
+		if got, err := wm.services(); err != nil || len(got) != 1 || got[0].ID != "good" {
+			t.Fatalf("invalid metadata replaced the previous snapshot: %v, %v", got, err)
+		}
+		if got, err := parseInstances(append(bad, good...)); err != nil || len(got) != 1 || got[0].ID != "good" {
+			t.Fatalf("mixed snapshot = %v, %v", got, err)
+		}
+	}
+}
+
+func TestRegisterRejectsInvalidMetadata(t *testing.T) {
+	r := NewRegistry(WithClient(&testNaming{}))
+	defer r.Close()
+	// The naming stub has no RegisterInstance implementation. Invalid
+	// instances must fail locally before attempting an SDK operation.
+	for _, ins := range []*registry.ServiceInstance{
+		nil,
+		{Name: "mesh", Kind: "mesh", State: "work", Endpoint: "grpc://host:9000"},
+		{ID: "a", Name: "mesh", Kind: "mesh", State: "work", Endpoint: "grpc://host:0"},
+	} {
+		if err := r.Register(t.Context(), ins); err == nil {
+			t.Fatalf("accepted invalid registration: %+v", ins)
+		}
+	}
 }
 
 func TestSubscribeBeforeSnapshot(t *testing.T) {

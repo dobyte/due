@@ -18,6 +18,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const gateRPCAttempts = 2
+
 type GateLinker struct {
 	ctx        context.Context        // Context
 	opts       *Options               // Options
@@ -78,6 +80,7 @@ func (l *GateLinker) LocateGate(ctx context.Context, uid int64) (string, error) 
 		if gid := val.(string); gid != "" {
 			return gid, nil
 		}
+		l.sources.CompareAndDelete(uid, "")
 	}
 
 	gid, err := l.opts.Locator.LocateGate(ctx, uid)
@@ -89,9 +92,9 @@ func (l *GateLinker) LocateGate(ctx context.Context, uid int64) (string, error) 
 		return "", errors.ErrNotFoundUserLocation
 	}
 
-	l.sources.Store(uid, gid)
-
-	return gid, nil
+	// A bind notification may have superseded the in-flight lookup.
+	current, _ := l.sources.LoadOrStore(uid, gid)
+	return current.(string), nil
 }
 
 // BindGate binds the connection cid and user uid to the gate identified by gid.
@@ -354,7 +357,7 @@ func (l *GateLinker) doIndirectPush(ctx context.Context, kind cluster.Session, t
 
 	if ack {
 		// Reserve one release for each possible transport attempt.
-		buf.Delay(2)
+		buf.Delay(gateRPCAttempts)
 	}
 
 	return l.doPush(ctx, kind, target, disconnect, buf, ack)
@@ -362,30 +365,20 @@ func (l *GateLinker) doIndirectPush(ctx context.Context, kind cluster.Session, t
 
 // doPush pushes a message to a single target through the gate that owns it.
 func (l *GateLinker) doPush(ctx context.Context, kind cluster.Session, target int64, disconnect bool, message buffer.Buffer, ack bool) error {
-	_, err := l.doRPC(ctx, target, func(client *gate.Client, index, total int) (bool, any, error) {
-		if err := client.Push(ctx, kind, target, disconnect, message, ack); ack {
-			if errors.Is(err, errors.ErrNotFoundSession) {
-				return true, nil, err
-			} else {
-				for range total - index {
-					message.Release()
-				}
-
-				return false, nil, err
-			}
-		} else {
-			return false, nil, err
-		}
-	}, func(index, total int) {
-		// This attempt never reached the transport, so release its share too.
-		releases := 1
-		if ack {
-			releases = total - index + 1
-		}
-		for range releases {
-			message.Release()
-		}
+	// Only an actual Push transfers a release to the transport. Re-locating
+	// a missing endpoint consumes an attempt but leaves the payload intact.
+	remaining := 1
+	if ack {
+		remaining = gateRPCAttempts
+	}
+	_, err := l.doRPC(ctx, target, func(client *gate.Client, _, _ int) (bool, any, error) {
+		remaining--
+		err := client.Push(ctx, kind, target, disconnect, message, ack)
+		return ack && errors.Is(err, errors.ErrNotFoundSession), nil, err
 	})
+	for range remaining {
+		message.Release()
+	}
 
 	return err
 }
@@ -455,7 +448,7 @@ func (l *GateLinker) doIndirectMulticast(ctx context.Context, args *MulticastArg
 	}
 
 	if args.Ack {
-		message.Delay(n * 2)
+		message.Delay(n * gateRPCAttempts)
 
 		if n == 1 {
 			if err := l.doPush(ctx, args.Kind, args.Targets[0], args.Disconnect, message, args.Ack); err != nil {
@@ -747,48 +740,47 @@ func sessionResult(index, total int, reply any, err error) (bool, any, error) {
 	return retry, reply, err
 }
 
-// doRPC retries once on relocation. If the gate is unchanged, return the previous RPC
-// result. failedHandler releases resources for attempts that never reached the transport.
-func (l *GateLinker) doRPC(ctx context.Context, uid int64, successHandler func(client *gate.Client, index int, total int) (bool, any, error), failedHandler ...func(index int, total int)) (any, error) {
+// doRPC allows one relocation for a missing endpoint or a missing session.
+// Never send twice to the same gate or replay an ambiguous transport failure.
+func (l *GateLinker) doRPC(ctx context.Context, uid int64, invoke func(client *gate.Client, index, total int) (bool, any, error)) (any, error) {
 	var (
 		err       error
 		prev      string
-		client    *gate.Client
 		continued bool
 		reply     any
-		total     = 2
 	)
 
-	for i := range total {
+	for i := range gateRPCAttempts {
 		gid, locateErr := l.LocateGate(ctx, uid)
 		if locateErr != nil {
-			if len(failedHandler) > 0 {
-				failedHandler[0](i+1, total)
-			}
 			return nil, locateErr
 		}
 
 		if gid == prev {
-			if len(failedHandler) > 0 {
-				failedHandler[0](i+1, total)
-			}
 			return reply, err
 		}
 
-		prev = gid
-
-		if client, err = l.doBuildClient(gid); err != nil {
-			if len(failedHandler) > 0 {
-				failedHandler[0](i+1, total)
+		client, buildErr := l.doBuildClient(gid)
+		if buildErr != nil {
+			if !errors.Is(buildErr, errors.ErrNotFoundEndpoint) {
+				return nil, buildErr
 			}
-			return nil, err
+			l.sources.CompareAndDelete(uid, gid)
+			if i+1 == gateRPCAttempts {
+				return nil, buildErr
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			continue
 		}
 
-		if continued, reply, err = successHandler(client, i+1, total); !continued {
+		prev = gid
+		if continued, reply, err = invoke(client, i+1, gateRPCAttempts); !continued {
 			break
 		}
 
-		l.sources.Delete(uid)
+		l.sources.CompareAndDelete(uid, gid)
 	}
 
 	return reply, err

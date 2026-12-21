@@ -154,7 +154,7 @@ func (r *Registry) Register(ctx context.Context, ins *registry.ServiceInstance) 
 		return err
 	}
 
-	host, port, err := net.ParseHostPort(ins.Endpoint)
+	host, port, err := instanceAddress(ins)
 	if err != nil {
 		return err
 	}

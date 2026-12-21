@@ -63,12 +63,17 @@ func TestExportDigestAndKMS(t *testing.T) {
 
 func TestSnapshotPolicy(t *testing.T) {
 	var (
-		o   = defaultOptions()
-		dir = filepath.Join(t.TempDir(), "config")
-		key = util.GetConfigCacheKey("a.json", o.groupName, o.namespaceId)
+		stub   = &stubConfigClient{}
+		source = newWatchTestSource(t, WithGroupName(""), WithClient(stub), WithCacheDir(t.TempDir()))
+		opts   = *source.opts
+		o      = &opts
+		dir    = filepath.Join(o.cacheDir, "config")
+		key    = util.GetConfigCacheKey("a.json", defaultGroupName, o.namespaceId)
 	)
-	o.cacheDir = filepath.Dir(dir)
-	o.client = &stubConfigClient{}
+	defer source.Close()
+	if o.groupName != defaultGroupName {
+		t.Fatalf("empty group resolved to %q", o.groupName)
+	}
 	if !newClientConfig(o).DisableUseSnapShot {
 		t.Fatal("snapshot fallback enabled by default")
 	}
@@ -79,7 +84,7 @@ func TestSnapshotPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Source{opts: o, builtin: true}
-	if _, err := s.Load(t.Context(), "a.json"); err == nil {
+	if _, err := s.Load(t.Context(), "a.json"); err == nil || stub.getCalls.Load() != 0 {
 		t.Fatal("strict read accepted failover")
 	}
 	WithAllowSnapshot(true)(o)
@@ -88,6 +93,74 @@ func TestSnapshotPolicy(t *testing.T) {
 	}
 	if _, err := s.Load(t.Context(), "a.json"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCatalogScopeMismatchKeepsSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const old = `{"value":"old"}`
+		var (
+			page   = catalog(old)
+			client = &changeClient{stubConfigClient: &stubConfigClient{page: page}, current: old}
+		)
+		page.PageItems[0].Group = "game"
+		page.PageItems[0].Tenant = "prod"
+		s := newWatchTestSource(t, WithClient(client), WithGroupName("game"), WithNamespaceId("prod"), WithFiles("*.json"))
+		cfg := config.NewConfigurator(config.WithSources(s))
+		defer cfg.Close()
+		synctest.Wait()
+		for _, scope := range []struct{ group, tenant string }{
+			{"other", "prod"}, {"game", "dev"}, {"game", ""}, {"", "prod"},
+		} {
+			client.page = &model.ConfigPage{PageNumber: 1, PagesAvailable: 1, TotalCount: 1,
+				PageItems: []model.ConfigItem{{DataId: "foreign.json", Group: scope.group, Tenant: scope.tenant, Content: old}}}
+			if items, err := cfg.Load(t.Context(), Name); err == nil || len(items) != 0 {
+				t.Fatalf("accepted out-of-scope page %+v", scope)
+			}
+			s.rescan <- struct{}{}
+			synctest.Wait()
+			if client.canceled != 0 || cfg.Has("foreign") || cfg.Get("app.value").String() != "old" || s.cache["app.json"].content != old {
+				t.Fatalf("out-of-scope page changed cache or listeners: %+v", scope)
+			}
+		}
+	})
+}
+
+func TestPublicNamespaceAliases(t *testing.T) {
+	for _, pair := range [][2]string{{"", "public"}, {"public", ""}} {
+		page := catalog("fetched")
+		page.PageItems[0].Tenant = pair[1]
+		page.PageItems[0].Group = defaultGroupName
+		s := &Source{opts: &options{client: &stubConfigClient{page: page}, namespaceId: pair[0]}}
+		if got, err := s.Load(t.Context()); err != nil || len(got) != 1 {
+			t.Fatalf("public namespace %q: %v, %v", pair, got, err)
+		}
+	}
+}
+
+func TestV3ScopeMismatchRejectsWholePage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, configExportPath) {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"totalCount":2,"pageNumber":1,"pagesAvailable":1,"pageItems":[
+			{"dataId":"a.json","groupName":"game","namespaceId":"prod"},
+			{"dataId":"b.json","groupName":"game","namespaceId":"dev"}
+		]}}`))
+	}))
+	defer server.Close()
+	var (
+		stub   = &stubConfigClient{}
+		client = NewListConfigClient(stub, WithUrls(server.URL), WithNamespaceId("prod"))
+		s      = newWatchTestSource(t, WithClient(client), WithGroupName("game"), WithNamespaceId("prod"))
+	)
+	defer s.Close()
+	if got, err := s.Load(t.Context()); err == nil || len(got) > 0 {
+		t.Fatalf("accepted mixed v3 scope: %v, %v", got, err)
+	}
+	if stub.getCalls.Load() != 0 || stub.listenCalls.Load() != 0 {
+		t.Fatal("partially applied a rejected v3 page")
 	}
 }
 

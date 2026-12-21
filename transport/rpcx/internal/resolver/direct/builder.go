@@ -3,10 +3,9 @@ package direct
 import (
 	"net"
 	"net/url"
-	"sync"
 
+	iresolver "github.com/dobyte/due/transport/rpcx/v2/internal/resolver"
 	"github.com/dobyte/due/v2/core/endpoint"
-	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/registry"
 	cli "github.com/smallnest/rpcx/client"
@@ -18,9 +17,7 @@ const scheme = "direct"
 //
 // It supports both direct://address and direct://instance_ID forms.
 type Builder struct {
-	rw        sync.RWMutex
-	pairs     map[string][]*cli.KVPair
-	resolvers sync.Map
+	directory iresolver.Directory
 }
 
 // NewBuilder returns a new builder for the direct connection resolver.
@@ -42,19 +39,7 @@ func (b *Builder) Build(target *url.URL) (cli.ServiceDiscovery, error) {
 		return cli.NewPeer2PeerDiscovery("tcp@"+target.Host, "")
 	}
 
-	b.rw.RLock()
-	pairs, ok := b.pairs[target.Host]
-	b.rw.RUnlock()
-	if !ok {
-		return nil, errors.ErrNotFoundServiceAddress
-	}
-
-	r := newResolver(target.Host, b)
-	r.updateState(pairs)
-
-	b.resolvers.Store(target.Host, r)
-
-	return r, nil
+	return b.directory.Subscribe(target.Host)
 }
 
 // UpdateStates updates the state of service instances and synchronizes it to each service discovery
@@ -74,29 +59,10 @@ func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
 		pairs[instance.ID] = append(pairs[instance.ID], &cli.KVPair{Key: "tcp@" + ep.Address()})
 	}
 
-	b.rw.Lock()
-	b.pairs = pairs
-	b.rw.Unlock()
-
-	b.resolvers.Range(func(_, value any) bool {
-		r := value.(*Resolver)
-		r.updateState(pairs[r.name])
-
-		return true
-	})
-}
-
-// removeResolver removes a service discovery instance.
-func (b *Builder) removeResolver(r *Resolver) {
-	b.resolvers.Delete(r.name)
+	b.directory.Replace(pairs)
 }
 
 // Close closes the builder and releases all service discovery instances.
 func (b *Builder) Close() error {
-	b.resolvers.Range(func(_, value any) bool {
-		value.(*Resolver).Close()
-		return true
-	})
-
-	return nil
+	return b.directory.Close()
 }

@@ -577,7 +577,7 @@ func TestSourceLoadUsesSearchContent(t *testing.T) {
 				TotalCount:     1,
 				PageNumber:     1,
 				PagesAvailable: 1,
-				PageItems:      []model.ConfigItem{{DataId: "config.json", Content: "from-search"}},
+				PageItems:      []model.ConfigItem{{DataId: "config.json", Content: "from-search", Group: "test-group"}},
 			}}
 
 			o := defaultOptions()
@@ -617,6 +617,9 @@ func TestSourceLoadReusesCachedContent(t *testing.T) {
 
 	load := func(items ...model.ConfigItem) {
 		t.Helper()
+		for i := range items {
+			items[i].Group = o.groupName
+		}
 
 		stub.page = &model.ConfigPage{
 			TotalCount:     len(items),
@@ -803,8 +806,8 @@ func TestSourceLoadPatternUsesBlurPattern(t *testing.T) {
 			PageNumber:     1,
 			PagesAvailable: 1,
 			PageItems: []model.ConfigItem{
-				{DataId: "hangzhoumahjong.json", Content: `{"a":1}`},
-				{DataId: "other.json", Content: `{"b":2}`},
+				{DataId: "hangzhoumahjong.json", Group: param.Group, Content: `{"a":1}`},
+				{DataId: "other.json", Group: param.Group, Content: `{"b":2}`},
 			},
 		}, nil
 	}}
@@ -921,7 +924,7 @@ func TestWatcherNextSkipsEmptySignal(t *testing.T) {
 		// Next is still waiting for a real change, as expected.
 	}
 
-	w.notice(&config.Configuration{File: "a.json", FullPath: "a.json"})
+	w.notice(&config.Configuration{File: "a.json", FullPath: "a.json"}, "")
 
 	select {
 	case r := <-done:
@@ -941,8 +944,8 @@ func TestWatcherNextSkipsEmptySignal(t *testing.T) {
 func TestWatcherKeepsConfigsWithSameBaseName(t *testing.T) {
 	w := newWatcher(context.Background(), &Source{})
 
-	w.notice(&config.Configuration{Path: "a/config.json", File: "config.json", FullPath: "a/config.json"})
-	w.notice(&config.Configuration{Path: "b/config.json", File: "config.json", FullPath: "b/config.json"})
+	w.notice(&config.Configuration{Path: "a/config.json", File: "config.json", FullPath: "a/config.json"}, "")
+	w.notice(&config.Configuration{Path: "b/config.json", File: "config.json", FullPath: "b/config.json"}, "")
 
 	configs, err := w.Next()
 	if err != nil {
@@ -1272,6 +1275,7 @@ func TestSourceLoadPatterns(t *testing.T) {
 				continue
 			}
 
+			item.Group = param.Group
 			pageItems = append(pageItems, item)
 		}
 
@@ -1327,7 +1331,7 @@ func TestSourceLoadPatternsSendsEveryPattern(t *testing.T) {
 				TotalCount:     1,
 				PageNumber:     1,
 				PagesAvailable: 1,
-				PageItems:      []model.ConfigItem{{DataId: "gate-a.json", Md5: util.Md5("fetched")}},
+				PageItems:      []model.ConfigItem{{DataId: "gate-a.json", Group: param.Group, Md5: util.Md5("fetched")}},
 			}, nil
 		},
 	}

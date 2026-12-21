@@ -5,11 +5,69 @@ import (
 
 	"google.golang.org/grpc/attributes"
 	"google.golang.org/grpc/balancer"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/resolver"
 )
 
 type mockSubConn struct {
 	balancer.SubConn
+}
+
+func (*mockSubConn) Connect()  {}
+func (*mockSubConn) Shutdown() {}
+
+type mockClientConn struct {
+	balancer.ClientConn
+	conns   map[string]balancer.SubConn
+	state   balancer.State
+	created int
+}
+
+func (c *mockClientConn) NewSubConn(addrs []resolver.Address, _ balancer.NewSubConnOptions) (balancer.SubConn, error) {
+	sc := &mockSubConn{}
+	c.conns[addrs[0].Addr] = sc
+	c.created++
+	return sc, nil
+}
+
+func (c *mockClientConn) UpdateState(state balancer.State) { c.state = state }
+
+func TestWeightChangeReusesReadyConnections(t *testing.T) {
+	var (
+		cc = &mockClientConn{conns: make(map[string]balancer.SubConn)}
+		b  = (&Builder{}).Build(cc, balancer.BuildOptions{})
+	)
+	defer b.Close()
+	for _, weight := range []int{1, 9, 0} {
+		addrs := []resolver.Address{{Addr: "a"}, {Addr: "b"}}
+		if weight > 0 {
+			addrs[0].Attributes = attributes.New(WeightAttrKey, uint32(weight))
+		}
+		if err := b.UpdateClientConnState(balancer.ClientConnState{ResolverState: resolver.State{Addresses: addrs}}); err != nil {
+			t.Fatal(err)
+		}
+		if weight == 1 {
+			for _, sc := range cc.conns {
+				b.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: connectivity.Ready})
+			}
+		}
+		if cc.created != 2 || cc.state.ConnectivityState != connectivity.Ready {
+			t.Fatal("weight change disrupted ready connections")
+		}
+		var count int
+		for range 10 {
+			pick, err := cc.state.Picker.Pick(balancer.PickInfo{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pick.SubConn == cc.conns["a"] {
+				count++
+			}
+		}
+		if want := 10 * max(1, weight) / (max(1, weight) + 1); count != want {
+			t.Fatalf("weight %d: picked a %d times, want %d", weight, count, want)
+		}
+	}
 }
 
 func TestPickerNoSubConn(t *testing.T) {

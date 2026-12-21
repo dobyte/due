@@ -4,6 +4,7 @@ import (
 	"net"
 	"sync"
 
+	iresolver "github.com/dobyte/due/transport/grpc/v2/internal/resolver"
 	"github.com/dobyte/due/v2/core/endpoint"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/registry"
@@ -16,9 +17,9 @@ const scheme = "direct"
 //
 // It supports both direct://address and direct://instance_ID forms.
 type Builder struct {
-	rw        sync.RWMutex
-	states    map[string]*resolver.State
-	resolvers sync.Map
+	rw            sync.RWMutex
+	states        map[string]*resolver.State
+	subscriptions iresolver.Subscriptions
 }
 
 var _ resolver.Builder = &Builder{}
@@ -33,25 +34,16 @@ func NewBuilder() *Builder {
 // An address is parsed directly as host:port, while an instance ID is looked up in the cached
 // states.
 func (b *Builder) Build(target resolver.Target, cc resolver.ClientConn, opts resolver.BuildOptions) (resolver.Resolver, error) {
-	r := &Resolver{builder: b, target: target, cc: cc}
-
 	if _, _, err := net.SplitHostPort(target.URL.Host); err == nil {
-		r.updateState(resolver.State{Addresses: []resolver.Address{{Addr: target.URL.Host}}})
-	} else {
+		return iresolver.Fixed(cc, target.URL.Host), nil
+	}
+
+	return b.subscriptions.Watch(cc, func() *resolver.State {
 		b.rw.RLock()
 		state := b.states[target.URL.Host]
 		b.rw.RUnlock()
-
-		if state != nil {
-			r.updateState(*state)
-		} else {
-			r.updateState(resolver.State{})
-		}
-
-		b.resolvers.Store(target.URL.Host, r)
-	}
-
-	return r, nil
+		return state
+	}), nil
 }
 
 // Scheme returns the resolver scheme.
@@ -83,13 +75,5 @@ func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
 	b.states = states
 	b.rw.Unlock()
 
-	b.resolvers.Range(func(key, value any) bool {
-		r := value.(*Resolver)
-		if state, ok := states[r.target.URL.Host]; ok {
-			r.updateState(*state)
-		} else {
-			r.updateState(resolver.State{})
-		}
-		return true
-	})
+	b.subscriptions.Refresh()
 }

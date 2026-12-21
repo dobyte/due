@@ -62,7 +62,7 @@ type Source struct {
 	rescan       chan struct{}
 	dirtyMu      sync.Mutex
 	dirty        map[string]struct{}
-	baseline     map[string]string     // Last full load before Watch, guarded by cacheMu.
+	baseline     map[string]string     // Last full load for direct Watch calls, guarded by cacheMu.
 	listening    map[string]struct{}   // dataIds whose listener is registered; refresh goroutine only
 	searchFailed bool                  // Whether a search failure was logged; refresh goroutine only
 	patternMode  bool                  // Whether the file list contains "*" patterns
@@ -84,6 +84,9 @@ func NewSource(opts ...Option) config.Source {
 		opt(o)
 	}
 
+	// The SDK substitutes DEFAULT_GROUP for empty groups on point reads.
+	// Use the same key for failover checks, list requests and listeners.
+	o.groupName = configGroup(o.groupName)
 	o.files = coreconfig.NormalizeFiles(o.files)
 
 	for _, file := range coreconfig.UnmatchableFiles(o.files) {
@@ -211,19 +214,12 @@ func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configurat
 		return nil, err
 	}
 	sort.Slice(configs, func(i, j int) bool { return configs[i].FullPath < configs[j].FullPath })
-	baseline := make(map[string]string, len(configs))
-	for _, cfg := range configs {
-		if entry, ok := entries[cfg.FullPath]; ok {
-			baseline[cfg.FullPath] = entry.md5
-		} else {
-			baseline[cfg.FullPath] = util.Md5(string(cfg.Content))
-		}
-	}
+	baseline := snapshotDigests(configs, entries)
 	s.cacheMu.Lock()
 	if !fixed {
 		s.cache = entries
 	}
-	// Keep the startup snapshot until a watcher can reconcile the intervening changes.
+	// A direct Load followed by Watch still starts from the last full load.
 	s.baseline = baseline
 	s.cacheMu.Unlock()
 	return configs, nil
@@ -350,6 +346,22 @@ func (s *Source) searchTerms() []string {
 	return terms
 }
 
+func configGroup(group string) string {
+	if group == "" {
+		return defaultGroupName
+	}
+	return group
+}
+
+// Nacos v1 may return the public namespace as an empty tenant, while
+// the v3 API uses the explicit namespace ID.
+func configNamespace(tenant string) string {
+	if tenant == "" {
+		return "public"
+	}
+	return tenant
+}
+
 // eachSearchPage pages through the config list of the group and calls fn for every page. dataId is
 // used as the server-side blur pattern; an empty value lists the whole group.
 func (s *Source) eachSearchPage(ctx context.Context, dataId string, fn func([]model.ConfigItem)) error {
@@ -380,6 +392,12 @@ func (s *Source) eachSearchPage(ctx context.Context, dataId string, fn func([]mo
 			return fmt.Errorf("inconsistent Nacos config page %d", index)
 		}
 		for _, item := range page.PageItems {
+			// Reject the entire scan. Filtering an out-of-scope item could
+			// make a partial catalog look like a confirmed deletion.
+			if configGroup(item.Group) != configGroup(s.opts.groupName) ||
+				configNamespace(item.Tenant) != configNamespace(s.opts.namespaceId) {
+				return fmt.Errorf("unexpected group %q or namespace %q on Nacos config page %d", item.Group, item.Tenant, index)
+			}
 			if _, exists := seen[item.DataId]; exists || item.DataId == "" {
 				return fmt.Errorf("invalid or duplicate dataId on config page %d", index)
 			}
@@ -580,8 +598,18 @@ func (s *Source) Store(ctx context.Context, file string, content []byte) error {
 	return nil
 }
 
-// Watch watches configuration items. It creates a new watcher and registers it
-// with the config source; the watcher is notified when the configuration changes.
+type watchProgressKey struct{ source *Source }
+
+// WithWatchSnapshot binds a configurator's startup snapshot to its watch
+// context. Reuse the context for successive watches of the same consumer.
+// Only digests are retained. A failed startup passes an empty snapshot.
+func (s *Source) WithWatchSnapshot(ctx context.Context, initial []*config.Configuration) context.Context {
+	progress := &watchProgress{digests: snapshotDigests(initial, nil)}
+	return context.WithValue(ctx, watchProgressKey{s}, progress)
+}
+
+// Watch reconciles against the last successful full Load unless the context
+// carries this consumer's own progress from WithWatchSnapshot.
 func (s *Source) Watch(ctx context.Context) (config.Watcher, error) {
 	if s.err != nil {
 		return nil, s.err

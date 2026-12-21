@@ -3,11 +3,10 @@ package discovery
 import (
 	"fmt"
 	"net/url"
-	"sync"
 
+	iresolver "github.com/dobyte/due/transport/rpcx/v2/internal/resolver"
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/endpoint"
-	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/registry"
 	cli "github.com/smallnest/rpcx/client"
@@ -20,9 +19,7 @@ const scheme = "discovery"
 // It obtains service instances from the registry and aggregates addresses by service name and
 // instance state.
 type Builder struct {
-	rw        sync.RWMutex
-	pairs     map[string][]*cli.KVPair
-	resolvers sync.Map
+	directory iresolver.Directory
 }
 
 // NewBuilder returns a new builder for the service discovery resolver.
@@ -39,20 +36,7 @@ func (b *Builder) Scheme() string {
 //
 // It looks up the addresses for the service name in the cached state and pushes them.
 func (b *Builder) Build(target *url.URL) (cli.ServiceDiscovery, error) {
-	b.rw.RLock()
-	pairs, ok := b.pairs[target.Host]
-	b.rw.RUnlock()
-
-	if !ok {
-		return nil, errors.ErrNotFoundServiceAddress
-	}
-
-	r := newResolver(target.Host, b)
-	r.updateState(pairs)
-
-	b.resolvers.Store(target.Host, r)
-
-	return r, nil
+	return b.directory.Subscribe(target.Host)
 }
 
 // UpdateStates updates the state of service instances and synchronizes it to each service discovery
@@ -119,28 +103,10 @@ func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
 		}
 	}
 
-	b.rw.Lock()
-	b.pairs = pairs
-	b.rw.Unlock()
-
-	b.resolvers.Range(func(_, value any) bool {
-		r := value.(*Resolver)
-		r.updateState(pairs[r.name])
-		return true
-	})
-}
-
-// removeResolver removes a service discovery instance.
-func (b *Builder) removeResolver(r *Resolver) {
-	b.resolvers.Delete(r.name)
+	b.directory.Replace(pairs)
 }
 
 // Close closes the builder and releases all service discovery instances.
 func (b *Builder) Close() error {
-	b.resolvers.Range(func(_, value any) bool {
-		value.(*Resolver).Close()
-		return true
-	})
-
-	return nil
+	return b.directory.Close()
 }

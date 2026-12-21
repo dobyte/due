@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dobyte/due/transport/rpcx/v2/internal/resolver"
@@ -37,6 +38,7 @@ type Builder struct {
 	watcher   registry.Watcher
 	watchDone chan struct{}
 	poolMu    sync.RWMutex // OneClientPool.Close clears the slice read by Get.
+	poolRefs  atomic.Int64 // One builder reference plus one for each admitted Call.
 	closed    bool
 }
 
@@ -74,6 +76,7 @@ func NewBuilder(ctx context.Context, opts *Options) (*Builder, error) {
 	}
 
 	b.ctx, b.cancel = context.WithCancel(ctx)
+	b.poolRefs.Store(1)
 	return b, nil
 }
 
@@ -158,9 +161,9 @@ func (b *Builder) updateInstances(instances []*registry.ServiceInstance) {
 //
 // A connection pool for the same target is cached and reused, and singleflight prevents concurrent
 // duplicate pool creation.
-func (b *Builder) Build(target string) (*cli.OneClient, error) {
+func (b *Builder) Build(target string) (*Client, error) {
 	b.poolMu.RLock()
-	if b.closed {
+	if b.closed || b.ctx.Err() != nil {
 		b.poolMu.RUnlock()
 		return nil, errors.ErrClientClosed
 	}
@@ -168,7 +171,7 @@ func (b *Builder) Build(target string) (*cli.OneClient, error) {
 	if val, ok := b.pools.Load(target); ok {
 		c := val.(*cli.OneClientPool).Get()
 		b.poolMu.RUnlock()
-		return c, nil
+		return &Client{cli: c, builder: b}, nil
 	}
 
 	defer b.poolMu.RUnlock()
@@ -211,6 +214,7 @@ func (b *Builder) Build(target string) (*cli.OneClient, error) {
 			selectMode = cli.RoundRobin
 		}
 
+		dis = &poolDiscovery{ServiceDiscovery: dis, done: b.ctx.Done()}
 		pool = cli.NewOneClientPool(size, b.opts.FailMode, selectMode, dis, b.dialOpts)
 		b.pools.Store(target, pool)
 		return pool, nil
@@ -219,7 +223,7 @@ func (b *Builder) Build(target string) (*cli.OneClient, error) {
 		return nil, err
 	}
 
-	return val.(*cli.OneClientPool).Get(), nil
+	return &Client{cli: val.(*cli.OneClientPool).Get(), builder: b}, nil
 }
 
 // Close closes the builder and releases all connection pools and watch resources. It is idempotent.
@@ -247,12 +251,9 @@ func (b *Builder) Close() error {
 		}
 	}
 
-	// Close all connection pools.
-	b.pools.Range(func(_, value any) bool {
-		value.(*cli.OneClientPool).Close()
-		return true
-	})
-	b.pools.Clear()
+	// Never wait on a call that may itself have invoked Close from a plugin.
+	// RPCX requires the pool to be idle before it is closed.
+	b.releasePools()
 
 	// Close the resolver builders and release the watch resources.
 	for _, builder := range b.builders {
@@ -262,4 +263,15 @@ func (b *Builder) Close() error {
 	}
 
 	return firstErr
+}
+
+func (b *Builder) releasePools() {
+	if b.poolRefs.Add(-1) != 0 {
+		return
+	}
+	b.pools.Range(func(_, value any) bool {
+		value.(*cli.OneClientPool).Close()
+		return true
+	})
+	b.pools.Clear()
 }

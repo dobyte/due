@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/wrr"
+	iresolver "github.com/dobyte/due/transport/grpc/v2/internal/resolver"
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/endpoint"
 	"github.com/dobyte/due/v2/log"
@@ -19,9 +20,9 @@ const scheme = "discovery"
 // It obtains service instances from the registry and aggregates addresses by service name and
 // instance state.
 type Builder struct {
-	rw        sync.RWMutex
-	states    map[string]*resolver.State
-	resolvers sync.Map
+	rw            sync.RWMutex
+	states        map[string]*resolver.State
+	subscriptions iresolver.Subscriptions
 }
 
 var _ resolver.Builder = &Builder{}
@@ -35,21 +36,12 @@ func NewBuilder() *Builder {
 //
 // It looks up the addresses for the service name in the cached states and pushes them.
 func (b *Builder) Build(target resolver.Target, cc resolver.ClientConn, opts resolver.BuildOptions) (resolver.Resolver, error) {
-	b.rw.RLock()
-	state := b.states[target.URL.Host]
-	b.rw.RUnlock()
-
-	r := &Resolver{builder: b, target: target, cc: cc}
-
-	if state != nil {
-		r.updateState(*state)
-	} else {
-		r.updateState(resolver.State{})
-	}
-
-	b.resolvers.Store(target.URL.Host, r)
-
-	return r, nil
+	return b.subscriptions.Watch(cc, func() *resolver.State {
+		b.rw.RLock()
+		state := b.states[target.URL.Host]
+		b.rw.RUnlock()
+		return state
+	}), nil
 }
 
 // Scheme returns the resolver scheme.
@@ -130,13 +122,5 @@ func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
 	b.states = states
 	b.rw.Unlock()
 
-	b.resolvers.Range(func(key, value any) bool {
-		r := value.(*Resolver)
-		if state, ok := states[r.target.URL.Host]; ok {
-			r.updateState(*state)
-		} else {
-			r.updateState(resolver.State{})
-		}
-		return true
-	})
+	b.subscriptions.Refresh()
 }
