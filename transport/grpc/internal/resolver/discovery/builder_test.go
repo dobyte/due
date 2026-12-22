@@ -62,6 +62,18 @@ func TestUpdateStates_PerServicePriority(t *testing.T) {
 		want      map[string][]string
 	}{
 		{
+			name: "invalid work entries do not suppress a usable lower tier",
+			instances: []*registry.ServiceInstance{
+				makeInstance("a", "work", "", 1, "foo"),
+				makeInstance("b", "work", "grpc://:8000", 1, "foo"),
+				makeInstance("c", "work", "grpc://node", 1, "foo"),
+				makeInstance("d", "work", "grpc://node:0", 1, "foo"),
+				makeInstance("e", "work", "grpc://node:65536", 1, "foo"),
+				makeInstance("f", "busy", "custom://[::1]:8001", 1, "foo"),
+			},
+			want: map[string][]string{"foo": {"[::1]:8001"}},
+		},
+		{
 			name: "service A has Work, service B only has Hang: B not stripped",
 			instances: []*registry.ServiceInstance{
 				makeInstance("ins-1", cluster.Work.String(), "grpc://10.0.0.1:9000", 1, "foo"),

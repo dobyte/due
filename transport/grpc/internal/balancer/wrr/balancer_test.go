@@ -163,3 +163,36 @@ func TestGetWeight(t *testing.T) {
 		t.Errorf("want weight 1 for zero weight, got %d", w)
 	}
 }
+
+func TestRepeatedSnapshotsPreserveWeights(t *testing.T) {
+	var (
+		count int
+		cc    = &mockClientConn{conns: make(map[string]balancer.SubConn)}
+		b     = (&Builder{}).Build(cc, balancer.BuildOptions{})
+		state = balancer.ClientConnState{ResolverState: resolver.State{Addresses: []resolver.Address{
+			{Addr: "a", Attributes: attributes.New(WeightAttrKey, uint32(3))}, {Addr: "b"},
+		}}}
+	)
+	defer b.Close()
+	if err := b.UpdateClientConnState(state); err != nil {
+		t.Fatal(err)
+	}
+	for _, sc := range cc.conns {
+		b.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	}
+	for range 100 {
+		if err := b.UpdateClientConnState(state); err != nil {
+			t.Fatal(err)
+		}
+		pick, err := cc.state.Picker.Pick(balancer.PickInfo{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pick.SubConn == cc.conns["a"] {
+			count++
+		}
+	}
+	if count != 75 {
+		t.Fatalf("got %d:%d, want 75:25", count, 100-count)
+	}
+}

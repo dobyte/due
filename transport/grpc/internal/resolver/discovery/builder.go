@@ -6,8 +6,6 @@ import (
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/wrr"
 	iresolver "github.com/dobyte/due/transport/grpc/v2/internal/resolver"
 	"github.com/dobyte/due/v2/cluster"
-	"github.com/dobyte/due/v2/core/endpoint"
-	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/registry"
 	"google.golang.org/grpc/attributes"
 	"google.golang.org/grpc/resolver"
@@ -65,13 +63,8 @@ func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
 		if instance == nil {
 			continue
 		}
-		ep, err := endpoint.ParseEndpoint(instance.Endpoint)
-		if err != nil {
-			log.Errorf("parse discovery endpoint failed: %v", err)
-			continue
-		}
-		// Keep legacy custom schemes, but never route to the other Due transport.
-		if ep.Scheme() == "rpcx" {
+		address, ok := iresolver.InstanceAddress(instance.Endpoint)
+		if !ok {
 			continue
 		}
 
@@ -88,7 +81,7 @@ func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
 
 		for _, service := range instance.Services {
 			addr := resolver.Address{
-				Addr:       ep.Address(),
+				Addr:       address,
 				Attributes: attributes.New(wrr.WeightAttrKey, uint32(max(1, instance.Weight))),
 			}
 

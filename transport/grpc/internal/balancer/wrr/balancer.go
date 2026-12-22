@@ -92,6 +92,11 @@ func (b *Balancer) updatePicker() {
 		return
 	}
 
+	// The picker owns the dynamic weights. Retain it across identical
+	// snapshots and changes affecting only non-ready connections.
+	if p, ok := b.picker.(*Picker); ok && p.err == nil && b.sameReadySet(p) {
+		return
+	}
 	readyConns := make([]*weightedSubConn, 0, len(b.subConns))
 	for sc, addr := range b.subConns {
 		if b.scStates[sc] == connectivity.Ready {
@@ -108,6 +113,25 @@ func (b *Balancer) updatePicker() {
 	}
 
 	b.picker = &Picker{subConns: readyConns}
+}
+
+func (b *Balancer) sameReadySet(p *Picker) bool {
+	var count int
+	for _, state := range b.scStates {
+		if state == connectivity.Ready {
+			count++
+		}
+	}
+	if count != len(p.subConns) {
+		return false
+	}
+	// sc and weight are immutable. Only Pick touches currentWeight.
+	for _, entry := range p.subConns {
+		if b.scStates[entry.sc] != connectivity.Ready || getWeight(b.subConns[entry.sc]) != entry.weight {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Balancer) ResolverError(err error) {

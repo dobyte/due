@@ -30,11 +30,11 @@ type Transporter struct {
 	builder atomic.Pointer[client.Builder]
 
 	// Serialize initialization across targets. Successful calls only load builder.
-	initMu     sync.Mutex
-	retired    *client.Builder // A builder completed during cancellation. Close owns its cleanup.
-	initErr    error
-	retryAt    time.Time
-	retryDelay time.Duration
+	initMu      sync.Mutex
+	unpublished *client.Builder // Pending discovery setup or cleanup after cancellation.
+	initErr     error
+	retryAt     time.Time
+	retryDelay  time.Duration
 }
 
 // NewTransporter returns a new transporter configured with the given options.
@@ -53,11 +53,21 @@ func (t *Transporter) Name() string {
 	return name
 }
 
-// SetDefaultDiscovery sets the default service discovery component.
+// SetDefaultDiscovery sets discovery if none was configured. After a direct
+// dial, the next NewClient initializes discovery without closing live connections.
 func (t *Transporter) SetDefaultDiscovery(discovery registry.Discovery) {
-	if t.opts.client.Discovery == nil {
-		t.opts.client.Discovery = discovery
+	if discovery == nil {
+		return
 	}
+	t.initMu.Lock()
+	defer t.initMu.Unlock()
+	if t.ctx.Err() != nil || t.opts.client.Discovery != nil {
+		return
+	}
+	t.opts.client.Discovery = discovery
+	// The next NewClient initializes discovery under the same retry policy.
+	// Keep the existing builder and its live connections throughout.
+	t.unpublished = t.builder.Swap(nil)
 }
 
 // NewServer creates a microservice server.
@@ -100,9 +110,9 @@ func (t *Transporter) Close() error {
 	t.initMu.Lock()
 	b := t.builder.Swap(nil)
 	if b == nil {
-		b = t.retired
+		b = t.unpublished
 	}
-	t.retired = nil
+	t.unpublished = nil
 	t.initMu.Unlock()
 
 	// Stop and connection callbacks may call NewClient on this transporter.
@@ -130,9 +140,17 @@ func (t *Transporter) initBuilder() (*client.Builder, error) {
 		return nil, t.initErr
 	}
 
-	b, err := client.NewBuilder(t.ctx, &t.opts.client)
+	var (
+		err error
+		b   = t.unpublished
+	)
+	if b == nil {
+		b, err = client.NewBuilder(t.ctx, &t.opts.client)
+	} else {
+		err = b.StartDiscovery(t.opts.client.Discovery)
+	}
 	if t.ctx.Err() != nil {
-		t.retired = b
+		t.unpublished = b
 		return nil, errors.ErrClientClosed
 	}
 	if err != nil {
@@ -144,6 +162,8 @@ func (t *Transporter) initBuilder() (*client.Builder, error) {
 	}
 
 	t.initErr = nil
+	t.retryDelay = 0
+	t.unpublished = nil
 	t.builder.Store(b)
 	return b, nil
 }

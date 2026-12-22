@@ -42,7 +42,8 @@ func (c *Client) Call(ctx context.Context, service, method string, args any, rep
 	return c.cc.Invoke(ctx, path, args, reply, options...)
 }
 
-// Client returns the underlying gRPC client connection.
+// Client returns a shared connection owned by the transporter. Closing it
+// affects all current users. The next NewClient call replaces a closed channel.
 func (c *Client) Client() any {
 	return c.cc
 }
