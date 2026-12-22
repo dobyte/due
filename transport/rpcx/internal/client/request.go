@@ -61,6 +61,9 @@ func (b *Builder) encode(ctx context.Context, args any) (any, error) {
 	done = make(chan struct{})
 	go func() {
 		defer func() {
+			if v := recover(); v != nil {
+				err = fmt.Errorf("rpcx: encode request: %v", v)
+			}
 			<-b.encoders
 			close(done)
 		}()
@@ -84,6 +87,25 @@ func (b *Builder) encode(ctx context.Context, args any) (any, error) {
 		}
 		return req, err
 	}
+}
+
+// RPCX invokes UnmarshalMsg on its connection reader. Recover at the
+// callback boundary so a faulty decoder fails just this invocation.
+type guardedReply struct {
+	dst any
+	err error
+}
+
+func (r *guardedReply) UnmarshalMsg(data []byte) ([]byte, error) {
+	// v1.9.4 exits the shared read loop on codec errors. Report the error
+	// to the waiting caller after the SDK signals completion instead.
+	defer func() {
+		if v := recover(); v != nil {
+			r.err = fmt.Errorf("rpcx: decode response: %v", v)
+		}
+	}()
+	r.err = (codec.MsgpackCodec{}).Decode(data, r.dst)
+	return nil, nil
 }
 
 // RPCX seeds each OneClient's hash buckets from map iteration. Rendezvous

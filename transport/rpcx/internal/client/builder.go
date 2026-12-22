@@ -37,6 +37,7 @@ type Builder struct {
 	builders  map[string]resolver.Builder
 	sfg       singleflight.Group
 	pools     sync.Map
+	peers     sync.Map // peerKey -> *peer, shared by calls on the same pool member
 	watcher   registry.Watcher
 	watchDone chan struct{}
 	poolMu    sync.RWMutex // OneClientPool.Close clears the slice read by Get.
@@ -199,7 +200,9 @@ func (b *Builder) Build(target string) (*Client, error) {
 
 		var (
 			pool       *cli.OneClientPool
+			plugins    *routingPlugins
 			selectMode cli.SelectMode
+			poolOpts   = b.dialOpts
 			size       = b.opts.PoolSize
 		)
 		if size <= 0 {
@@ -217,9 +220,11 @@ func (b *Builder) Build(target string) (*Client, error) {
 		}
 
 		dis = &poolDiscovery{ServiceDiscovery: dis, done: b.ctx.Done()}
-		pool = cli.NewOneClientPool(size, b.opts.FailMode, selectMode, dis, b.dialOpts)
-		plugins := cli.NewPluginContainer()
-		plugins.Add(newRegistrationGuard())
+		// A sticky native connection bypasses DoWrapSelect entirely. Due
+		// implements Failtry affinity per invocation instead.
+		poolOpts.Sticky = false
+		pool = cli.NewOneClientPool(size, b.opts.FailMode, selectMode, dis, poolOpts)
+		plugins = &routingPlugins{PluginContainer: cli.NewPluginContainer(), guard: newRegistrationGuard()}
 		if b.opts.Dispatch == def.ConsistentHash {
 			plugins.Add(hashSelector{discovery: dis, done: b.ctx.Done()})
 		}
@@ -277,6 +282,13 @@ func (b *Builder) releasePools() {
 	if b.poolRefs.Add(-1) != 0 {
 		return
 	}
+	b.peers.Range(func(_, value any) bool {
+		if conn := value.(*peer).conn; conn != nil && !conn.IsShutdown() {
+			conn.Close()
+		}
+		return true
+	})
+	b.peers.Clear()
 	b.pools.Range(func(_, value any) bool {
 		value.(*cli.OneClientPool).Close()
 		return true

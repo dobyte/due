@@ -5,6 +5,7 @@ import (
 	"maps"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/utils/xuuid"
@@ -18,8 +19,7 @@ type guardedCall struct{}
 // rpcx v1.9.4 starts send in a goroutine. Until send assigns the sequence,
 // Client.call would cancel pending[0], potentially a different RPC. Delay
 // cancellation for each SDK attempt until the before-encode hook, which
-// runs after the sequence assignment. Failbackup uses Go without that
-// cancellation path and does not invoke PreCall.
+// runs after the sequence assignment. All Due attempts use Client.Call.
 type registrationGuard struct {
 	key     string
 	mu      sync.Mutex
@@ -96,6 +96,11 @@ func (g *registrationGuard) ClientBeforeEncode(msg *protocol.Message) error {
 	delete(msg.Metadata, g.key)
 	g.mu.Lock()
 	if a := g.pending[id]; a != nil && a.stop == nil {
+		if deadline, ok := a.Deadline(); ok {
+			msg.Metadata[share.ServerTimeout] = strconv.FormatInt(max(0, time.Until(deadline).Milliseconds()), 10)
+		} else {
+			delete(msg.Metadata, share.ServerTimeout)
+		}
 		a.stop = context.AfterFunc(a.Context, func() { close(a.done) })
 	}
 	g.mu.Unlock()
