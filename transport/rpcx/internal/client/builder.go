@@ -38,6 +38,7 @@ type Builder struct {
 	sfg       singleflight.Group
 	pools     sync.Map
 	peers     sync.Map // peerKey -> *peer, shared by calls on the same pool member
+	dials     sync.Map // peerKey -> *dialRound, shared until ClientConnected returns
 	watcher   registry.Watcher
 	watchDone chan struct{}
 	poolMu    sync.RWMutex // OneClientPool.Close clears the slice read by Get.
@@ -159,6 +160,11 @@ func (b *Builder) updateInstances(instances []*registry.ServiceInstance) {
 	for _, builder := range b.builders {
 		builder.UpdateStates(instances)
 	}
+	b.prunePeers()
+}
+
+func (b *Builder) client(pool *cli.OneClientPool) *Client {
+	return &Client{cli: pool.Get(), builder: b, discovery: pool.GetPlugins().(*routingPlugins).discovery}
 }
 
 // Build builds a client.
@@ -173,9 +179,9 @@ func (b *Builder) Build(target string) (*Client, error) {
 	}
 
 	if val, ok := b.pools.Load(target); ok {
-		c := val.(*cli.OneClientPool).Get()
+		c := b.client(val.(*cli.OneClientPool))
 		b.poolMu.RUnlock()
-		return &Client{cli: c, builder: b}, nil
+		return c, nil
 	}
 
 	defer b.poolMu.RUnlock()
@@ -202,6 +208,7 @@ func (b *Builder) Build(target string) (*Client, error) {
 			pool       *cli.OneClientPool
 			plugins    *routingPlugins
 			selectMode cli.SelectMode
+			discovery  = &poolDiscovery{ServiceDiscovery: dis, done: b.ctx.Done()}
 			poolOpts   = b.dialOpts
 			size       = b.opts.PoolSize
 		)
@@ -219,14 +226,16 @@ func (b *Builder) Build(target string) (*Client, error) {
 			selectMode = cli.RoundRobin
 		}
 
-		dis = &poolDiscovery{ServiceDiscovery: dis, done: b.ctx.Done()}
 		// A sticky native connection bypasses DoWrapSelect entirely. Due
 		// implements Failtry affinity per invocation instead.
 		poolOpts.Sticky = false
-		pool = cli.NewOneClientPool(size, b.opts.FailMode, selectMode, dis, poolOpts)
-		plugins = &routingPlugins{PluginContainer: cli.NewPluginContainer(), guard: newRegistrationGuard()}
+		pool = cli.NewOneClientPool(size, b.opts.FailMode, selectMode, discovery, poolOpts)
+		plugins = &routingPlugins{PluginContainer: cli.NewPluginContainer()}
+		if _, fixed := dis.(*cli.Peer2PeerDiscovery); !fixed {
+			plugins.discovery = discovery
+		}
 		if b.opts.Dispatch == def.ConsistentHash {
-			plugins.Add(hashSelector{discovery: dis, done: b.ctx.Done()})
+			plugins.Add(hashSelector{discovery: discovery, done: b.ctx.Done()})
 		}
 		pool.SetPlugins(plugins)
 		b.pools.Store(target, pool)
@@ -236,7 +245,7 @@ func (b *Builder) Build(target string) (*Client, error) {
 		return nil, err
 	}
 
-	return &Client{cli: val.(*cli.OneClientPool).Get(), builder: b}, nil
+	return b.client(val.(*cli.OneClientPool)), nil
 }
 
 // Close closes the builder and releases all connection pools and watch resources. It is idempotent.
@@ -283,9 +292,7 @@ func (b *Builder) releasePools() {
 		return
 	}
 	b.peers.Range(func(_, value any) bool {
-		if conn := value.(*peer).conn; conn != nil && !conn.IsShutdown() {
-			conn.Close()
-		}
+		value.(*peer).retire()
 		return true
 	})
 	b.peers.Clear()

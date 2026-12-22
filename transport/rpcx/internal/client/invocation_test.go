@@ -238,7 +238,7 @@ func TestPluginMetadataReplacement(t *testing.T) {
 	}
 }
 
-func TestPluginRejectionReleasesGuard(t *testing.T) {
+func TestPluginRejectionLeavesNoPendingCall(t *testing.T) {
 	var (
 		p       = newTestPeer(t, Options{FailMode: cli.Failfast})
 		plugins = p.client.cli.GetPlugins().(*routingPlugins)
@@ -249,11 +249,7 @@ func TestPluginRejectionReleasesGuard(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	plugins.guard.mu.Lock()
-	defer plugins.guard.mu.Unlock()
-	if len(plugins.guard.pending) != 0 {
-		t.Fatal("retained attempts", len(plugins.guard.pending))
-	}
+	assertNoPending(t, p)
 }
 
 func TestHandshakeRespectsDeadline(t *testing.T) {

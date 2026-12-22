@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dobyte/due/v2/errors"
+	"github.com/petermattis/goid"
 	cli "github.com/smallnest/rpcx/client"
 	"github.com/smallnest/rpcx/share"
 )
@@ -19,13 +20,41 @@ type invocation struct {
 	method    string
 	args      any
 	replyType reflect.Type
+	admission *admission
+	caller    int64 // synchronous caller before Failbackup launches goroutines
+}
+
+// Only the first application admission decision is shared by concurrent
+// attempts. A rejected call must not get a second chance via a backup.
+type admission struct {
+	once sync.Once
+	err  error
+}
+
+func (i *invocation) preCall(ctx *share.Context) error {
+	if a := i.admission; a != nil {
+		first := false
+		a.once.Do(func() {
+			first = true
+			a.err = i.plugins.DoPreCall(ctx, i.service, i.method, i.args)
+		})
+		if first || a.err != nil {
+			return a.err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return i.plugins.DoPreCall(ctx, i.service, i.method, i.args)
 }
 
 type outcome struct {
 	reply    any
 	metadata map[string]string
 	err      error
-	started  bool
+	post     *share.Context
+	peer     *peer
+	retry    bool // transport failure, never an application rejection
 }
 
 func (i *invocation) run(ctx context.Context) outcome {
@@ -52,7 +81,8 @@ func (i *invocation) run(ctx context.Context) outcome {
 			return outcome{err: err}
 		}
 		result = i.invoke(ctx, req, &address)
-		if result.err == nil || n >= retries || !retryable(result.err) {
+		i.postCall(result)
+		if !result.retry || n >= retries || ctx.Err() != nil {
 			return result
 		}
 		if mode == cli.Failover {
@@ -68,69 +98,93 @@ func (i *invocation) run(ctx context.Context) outcome {
 	}
 }
 
-func retryable(err error) bool {
-	var serviceErr cli.ServiceError
-	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
-		!errors.Is(err, cli.ErrXClientNoServer) && !(errors.As(err, &serviceErr) && serviceErr.IsServiceError())
+func (i *invocation) postCall(r outcome) {
+	if r.peer != nil {
+		r.peer.release()
+	}
+	if r.post != nil {
+		i.plugins.DoPostCall(r.post, i.service, i.method, i.args, r.reply, r.err)
+	}
 }
 
-// Each attempt owns a reply, a cancellation barrier and its response metadata.
-// Cancel and join the losing attempt before releasing the pool reference.
+// Publish completion before running PostCall. A slow callback cannot start a
+// second RPC or turn an acknowledged response into a cancellation. Join the
+// callbacks before exposing their reply and metadata to the caller.
 func (i *invocation) backup(parent context.Context, req map[string]string) outcome {
+	type completion struct {
+		outcome
+		index int
+	}
 	var (
+		first   completion
 		wg      sync.WaitGroup
-		results = make(chan outcome, 2) // each of the two attempts can always finish
+		stops   [2]context.CancelFunc
+		results = make(chan completion, 2)
 		timer   = time.NewTimer(i.client.builder.dialOpts.BackupLatency)
+		launch  = func(index int) {
+			ctx, cancel := context.WithCancel(parent)
+			stops[index] = cancel
+			wg.Go(func() {
+				var (
+					address string
+					r       outcome
+					local   = make(map[string]string, len(req)+2)
+				)
+				defer cancel()
+				maps.Copy(local, req)
+				r = i.invoke(ctx, local, &address)
+				results <- completion{outcome: r, index: index}
+				i.postCall(r)
+			})
+		}
 	)
 	defer timer.Stop()
-	ctx, cancel := context.WithCancel(parent)
-	defer func() {
-		cancel()
-		wg.Wait()
-	}()
-	launch := func() {
-		wg.Go(func() {
-			var (
-				address string
-				local   = make(map[string]string, len(req)+2)
-			)
-			maps.Copy(local, req)
-			results <- i.invoke(ctx, local, &address)
-		})
-	}
-	launch()
+	defer wg.Wait()
+	i.admission = &admission{}
+	i.caller = goid.Get()
+	launch(0)
 	select {
-	case <-ctx.Done():
-		return outcome{err: ctx.Err()}
-	case r := <-results:
-		if r.started || ctx.Err() != nil {
-			return r
-		}
-		// The first dial failed. The backup is the only remaining attempt.
-		launch()
-		return <-results
+	case first = <-results:
 	case <-timer.C:
-	}
-	launch()
-	select {
-	case <-ctx.Done():
-		return outcome{err: ctx.Err()}
-	case r := <-results:
-		if r.started {
-			return r
+		// Prefer an already completed primary if both events are ready.
+		select {
+		case first = <-results:
+		default:
+			if parent.Err() != nil {
+				return (<-results).outcome
+			}
+			launch(1)
+			first = <-results
+			if first.confirmed() {
+				stops[1-first.index]()
+				return first.outcome
+			}
+			// An attempt-local failure cannot invalidate a sibling already in flight.
+			second := <-results
+			if second.post == nil && first.post != nil && parent.Err() == nil {
+				return first.outcome
+			}
+			return second.outcome
 		}
-		// Selection or connection failure says nothing about the other RPC.
-		return <-results
 	}
+	// Do not replay a dispatched RPC that failed before the backup timer.
+	if first.post != nil || !first.retry || parent.Err() != nil {
+		return first.outcome
+	}
+	launch(1)
+	return (<-results).outcome
+}
+
+func (r outcome) confirmed() bool {
+	var serviceErr cli.ServiceError
+	return r.err == nil || (errors.As(r.err, &serviceErr) && serviceErr.IsServiceError())
 }
 
 func (i *invocation) invoke(ctx context.Context, req map[string]string, address *string) outcome {
 	var (
-		err       error
-		wireReply any
-		result    outcome
-		shared    *share.Context
-		args      = i.args
+		err    error
+		result outcome
+		shared *share.Context
 	)
 	if err = ctx.Err(); err != nil {
 		return outcome{err: err}
@@ -143,50 +197,48 @@ func (i *invocation) invoke(ctx context.Context, req map[string]string, address 
 	if *address == "" {
 		*address, err = i.client.selectPeer(ctx, i.service, i.method, i.args)
 		if err != nil {
-			return outcome{err: err}
+			return outcome{err: err, retry: !errors.Is(err, cli.ErrXClientNoServer) || i.client.builder.opts.FailMode == cli.Failbackup}
 		}
 	}
-	conn, err := i.client.connect(ctx, i.service, *address, i.plugins)
+	peer, err := i.connect(ctx, *address)
 	if err != nil {
-		return outcome{err: err}
+		// A socket or TLS deadline can expire before the caller's deadline.
+		return outcome{err: err, retry: ctx.Err() == nil}
 	}
-
-	// Run application plugins before installing the barrier. They can reject
-	// the call or replace all request metadata without stranding an attempt.
+	// Publish the outcome before releasing the last reference. Retiring a
+	// connection can synchronously invoke slow close callbacks.
+	result.peer = peer
 	shared = share.NewContext(ctx)
 	shared.SetValue(share.ReqMetaDataKey, maps.Clone(req))
-	if err = i.plugins.DoPreCall(shared, i.service, i.method, i.args); err != nil {
-		return outcome{err: err}
+	if err = i.preCall(shared); err != nil {
+		result.err = err
+		return result
 	}
-	shared.Context = context.WithValue(shared.Context, guardedCall{}, true)
-	if err = i.plugins.guard.PreCall(shared, i.service, i.method, i.args); err != nil {
-		return outcome{err: err}
-	}
-
 	if i.replyType != nil {
 		result.reply = reflect.New(i.replyType).Interface()
-		wireReply = result.reply
 	}
-	if encoded, ok := args.(*encodedRequest); ok {
-		local := *encoded
-		local.ctx = ctx
-		args = &local
-		if result.reply != nil {
-			wireReply = &guardedReply{dst: result.reply}
-		}
+	result.post = shared
+	msg, err := i.prepare(shared, peer.seq.Add(1)-1)
+	if err != nil {
+		result.err = err
+		return result
 	}
-	result.started = true
-	result.err = conn.Call(shared, i.service, i.method, args, wireReply)
-	i.plugins.guard.PostCall(shared, i.service, i.method, i.args, result.reply, result.err)
-	// Only SDK success synchronizes access to the decoder. A local decode
-	// failure after a response must never replay an acknowledged operation.
-	if decoded, ok := wireReply.(*guardedReply); ok && result.err == nil && decoded.err != nil {
-		result.err = cli.NewServiceError(decoded.err.Error())
+	r := peer.exchange(ctx, msg, result.reply)
+	result.err = r.err
+	if result.metadata != nil && len(r.metadata) > 0 {
+		maps.Copy(result.metadata, r.metadata)
+		result.metadata[share.ServerAddress] = peer.conn.RemoteAddr().String()
 	}
-	// A canceled call can still be decoding into its private object.
+	// A canceled reader may still be decoding into its private object.
 	if result.err != nil && i.replyType != nil {
 		result.reply = reflect.New(i.replyType).Interface()
 	}
-	i.plugins.DoPostCall(shared, i.service, i.method, i.args, result.reply, result.err)
+	if result.err != nil {
+		if ctx.Err() != nil && !result.confirmed() {
+			result.err = ctx.Err()
+		}
+		result.retry = ctx.Err() == nil && !result.confirmed() &&
+			!errors.Is(result.err, context.Canceled) && !errors.Is(result.err, context.DeadlineExceeded)
+	}
 	return result
 }

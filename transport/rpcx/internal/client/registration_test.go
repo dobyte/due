@@ -2,59 +2,70 @@ package client
 
 import (
 	"context"
-	"maps"
 	"testing"
-	"testing/synctest"
 
+	"github.com/dobyte/due/v2/errors"
 	cli "github.com/smallnest/rpcx/client"
 	"github.com/smallnest/rpcx/protocol"
-	"github.com/smallnest/rpcx/share"
 )
 
-func TestCancellationWaitsForSequenceRegistration(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var (
-			guard  = newRegistrationGuard()
-			meta   = map[string]string{"trace": "ok"}
-			parent = context.WithValue(t.Context(), share.ReqMetaDataKey, meta)
-		)
-		ctx, cancel := context.WithCancel(context.WithValue(parent, guardedCall{}, true))
-		defer cancel()
-		shared := share.NewContext(ctx)
-		if err := guard.PreCall(shared, "svc", "method", nil); err != nil {
-			t.Fatal(err)
-		}
-		cancel()
-		synctest.Wait()
-		select {
-		case <-shared.Done():
-			t.Fatal("SDK saw cancellation before registering a sequence")
-		default:
-		}
-		msg := protocol.NewMessage()
-		msg.Metadata = maps.Clone(shared.Value(share.ReqMetaDataKey).(map[string]string))
-		if err := guard.ClientBeforeEncode(msg); err != nil {
-			t.Fatal(err)
-		}
-		synctest.Wait()
-		if shared.Err() != context.Canceled || len(meta) != 1 || !maps.Equal(meta, msg.Metadata) {
-			t.Fatalf("err=%v metadata=%v", shared.Err(), msg.Metadata)
-		}
-		if err := guard.PostCall(shared, "svc", "method", nil, nil, shared.Err()); err != nil || len(guard.pending) != 0 {
-			t.Fatal("pending attempt after cancellation")
-		}
+func assertNoPending(t *testing.T, p *testPeer) {
+	t.Helper()
+	p.client.builder.peers.Range(func(_, value any) bool {
+		value.(*peer).pending.Range(func(key, _ any) bool {
+			t.Errorf("retained request sequence %v", key)
+			return false
+		})
+		return true
 	})
 }
 
-func TestRegistrationReleasedWhenEncodingFails(t *testing.T) {
+func TestCancellationRemovesOnlyItsOwnSequence(t *testing.T) {
 	var (
-		guard = newRegistrationGuard()
-		ctx   = share.NewContext(context.WithValue(t.Context(), guardedCall{}, true))
+		reply int
+		p     = newTestPeer(t, Options{FailMode: cli.Failfast})
+		first = p.call(t.Context(), &reply)
+		conn  = p.accept()
+		msg   = p.read(conn)
 	)
-	if err := guard.PreCall(ctx, "svc", "method", nil); err != nil {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	second := p.call(ctx, new(int))
+	other := p.read(conn)
+	cancel()
+	if err := <-second; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if err := guard.PostCall(ctx, "svc", "method", nil, nil, cli.ErrUnsupportedCodec); err != nil || len(guard.pending) != 0 {
-		t.Fatal("pending attempt after local failure")
+	p.respond(conn, other, 9)
+	p.respond(conn, msg, 42)
+	if err := <-first; err != nil || reply != 42 {
+		t.Fatal(reply, err)
+	}
+	assertNoPending(t, p)
+}
+
+type denyEncode struct{}
+
+func (denyEncode) ClientBeforeEncode(*protocol.Message) error { return errors.ErrInvalidArgument }
+
+func TestBeforeEncodeRejectionDoesNotSendOrRetry(t *testing.T) {
+	for _, mode := range []cli.FailMode{cli.Failfast, cli.Failtry, cli.Failover, cli.Failbackup} {
+		var (
+			p       = newTestPeer(t, Options{FailMode: mode})
+			plugins = p.client.cli.GetPlugins()
+			hook    = denyEncode{}
+		)
+		plugins.Add(hook)
+		if err := <-p.call(t.Context(), nil); !errors.Is(err, errors.ErrInvalidArgument) {
+			t.Fatal(mode, err)
+		}
+		assertNoPending(t, p)
+		plugins.Remove(hook)
+		if err := p.client.Call(t.Context(), "Assets", "Next", 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		if m := p.read(p.accept()); m.ServiceMethod != "Next" || m.Seq() != 1 {
+			t.Fatal(mode, m)
+		}
 	}
 }

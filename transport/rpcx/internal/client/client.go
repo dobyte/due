@@ -13,8 +13,9 @@ import (
 
 // Client is a microservice client that wraps an rpcx client and provides generic method invocation.
 type Client struct {
-	cli     *cli.OneClient
-	builder *Builder
+	cli       *cli.OneClient
+	builder   *Builder
+	discovery *poolDiscovery
 }
 
 // Call invokes a service method. A non-nil reply must be a writable pointer.

@@ -4,6 +4,7 @@ go 1.27.0
 
 require (
 	github.com/dobyte/due/v2 v2.6.8
+	github.com/petermattis/goid v0.0.0-20260820044319-269ab09b5261
 	github.com/smallnest/rpcx v1.9.4
 	go.uber.org/atomic v1.11.0
 	golang.org/x/sync v0.24.0
