@@ -212,3 +212,171 @@ func TestConsistentHashAcrossPool(t *testing.T) {
 		backend = id
 	}
 }
+
+// A zero-value decoder has no reference to the caller. Pass the rendezvous
+// through a test-only channel so the test can pause the SDK's response reader.
+type decodeBarrier struct {
+	started chan struct{}
+	resume  chan struct{}
+	done    chan struct{}
+}
+
+var replyDecoders = make(chan decodeBarrier, 1)
+
+type pausedReply struct {
+	Value int
+	Data  []byte
+}
+
+func (r *pausedReply) UnmarshalMsg(payload []byte) ([]byte, error) {
+	b := <-replyDecoders
+	close(b.started)
+	<-b.resume
+	r.Value = int(payload[0])
+	r.Data = append(r.Data[:0], payload...)
+	close(b.done)
+	return nil, nil
+}
+
+func TestCancelDuringReplyDecode(t *testing.T) {
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	var (
+		msg      = protocol.NewMessage()
+		tr       = rpcx.NewTransporter(rpcx.WithClientPoolSize(1))
+		reply    = &pausedReply{Value: 1, Data: []byte{1}}
+		done     = make(chan error, 1)
+		barrier  = decodeBarrier{started: make(chan struct{}), resume: make(chan struct{}), done: make(chan struct{})}
+		resume   = sync.OnceFunc(func() { close(barrier.resume) })
+		deadline = time.Now().Add(4 * time.Second)
+	)
+	defer tr.Close()
+	defer resume()
+	client, err := tr.NewClient("direct://" + listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	go func() { done <- client.Call(ctx, "Assets", "Read", 1, reply) }()
+	if err := listener.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := msg.Decode(conn); err != nil {
+		t.Fatal(err)
+	}
+	msg.SetMessageType(protocol.Response)
+	msg.Payload = []byte{42}
+	replyDecoders <- barrier
+	if _, err := msg.WriteTo(conn); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-barrier.started:
+	case <-ctx.Done():
+		t.Fatal("decoder never started")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("call waited for decoder after cancellation")
+	}
+	reply.Value, reply.Data[0] = 99, 99
+	resume()
+	select {
+	case <-barrier.done:
+	case <-time.After(time.Second):
+		t.Fatal("decoder never finished")
+	}
+	if reply.Value != 99 || reply.Data[0] != 99 {
+		t.Fatalf("late decode changed reused reply: %+v", reply)
+	}
+}
+
+type cancelAfterReply struct {
+	cancel context.CancelFunc
+	value  int
+}
+
+func (p *cancelAfterReply) PostCall(_ context.Context, _, _ string, _, reply any, err error) error {
+	if err == nil {
+		p.value = *reply.(*int)
+		p.cancel()
+	}
+	return nil
+}
+
+func TestReplyCancellationPriority(t *testing.T) {
+	for _, mode := range []cli.FailMode{cli.Failtry, cli.Failbackup} {
+		t.Run(map[cli.FailMode]string{cli.Failtry: "decoded", cli.Failbackup: "unconfirmed"}[mode], func(t *testing.T) {
+			listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			var (
+				reply    = 1
+				tr       = rpcx.NewTransporter(rpcx.WithClientPoolSize(1), rpcx.WithClientFailMode(mode))
+				done     = make(chan error, 1)
+				deadline = time.Now().Add(4 * time.Second)
+				msg      = protocol.NewMessage()
+			)
+			defer tr.Close()
+			client, err := tr.NewClient("direct://" + listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			defer cancel()
+			plugin := &cancelAfterReply{cancel: cancel}
+			if mode != cli.Failbackup {
+				client.Client().(*cli.OneClient).GetPlugins().Add(plugin)
+			}
+			go func() { done <- client.Call(ctx, "Assets", "Grant", 1, &reply) }()
+			if err := listener.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			conn, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			if err := msg.Decode(conn); err != nil {
+				t.Fatal(err)
+			}
+			if mode == cli.Failbackup {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) || reply != 1 {
+					t.Fatal("unconfirmed call changed reply", reply, err)
+				}
+				return
+			}
+			msg.SetMessageType(protocol.Response)
+			msg.Payload = []byte{42}
+			if _, err := msg.WriteTo(conn); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil || plugin.value != 42 || reply != 42 || !errors.Is(ctx.Err(), context.Canceled) {
+				t.Fatal("late cancellation hid a successful call", plugin.value, reply, err, ctx.Err())
+			}
+		})
+	}
+}

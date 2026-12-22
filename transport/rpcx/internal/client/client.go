@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"maps"
+	"reflect"
 	"sync"
 
 	"github.com/dobyte/due/v2/errors"
@@ -16,9 +17,15 @@ type Client struct {
 	builder *Builder
 }
 
-// Call invokes a service method.
+// Call invokes a service method. A non-nil reply must be a writable pointer.
+// Decoders receive a fresh zero value, which replaces the reply only on success.
 func (c *Client) Call(ctx context.Context, service, method string, args any, reply any, opts ...any) error {
-	b := c.builder
+	var (
+		result reflect.Value
+		stop   func() bool
+		b      = c.builder
+		dst    = reflect.ValueOf(reply)
+	)
 	b.poolMu.RLock()
 	if b.closed || b.ctx.Err() != nil {
 		b.poolMu.RUnlock()
@@ -28,13 +35,17 @@ func (c *Client) Call(ctx context.Context, service, method string, args any, rep
 		b.poolMu.RUnlock()
 		return err
 	}
+	if reply != nil && (dst.Kind() != reflect.Pointer || dst.IsNil()) {
+		b.poolMu.RUnlock()
+		return errors.ErrInvalidArgument
+	}
 	b.poolRefs.Add(1)
 	b.poolMu.RUnlock()
 	defer b.releasePools()
 
 	// Propagate shutdown without holding a builder lock during network I/O.
 	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(b.ctx, cancel)
+	stop = context.AfterFunc(b.ctx, cancel)
 	defer func() {
 		stop()
 		cancel()
@@ -48,7 +59,26 @@ func (c *Client) Call(ctx context.Context, service, method string, args any, rep
 	defer publish()
 	// Only Due calls use the registration barrier. Native OneClient calls
 	// may supply a shared rpcx context with a different lifetime.
-	return c.cli.Call(context.WithValue(ctx, guardedCall{}, true), service, method, payload, reply)
+	ctx = context.WithValue(ctx, guardedCall{}, true)
+	if reply == nil {
+		return c.cli.Call(ctx, service, method, payload, nil)
+	}
+
+	// RPCX removes the call from pending before decoding. Cancellation may
+	// return while the decoder still runs, so even nested storage must be private.
+	result = reflect.New(dst.Elem().Type())
+	if err := c.cli.Call(ctx, service, method, payload, result.Interface()); err != nil {
+		return err
+	}
+	// Normal synchronous success confirms decoding. A concurrent cancellation
+	// after that point must not turn an acknowledged operation into a retry.
+	// RPCX v1.9.4 Failbackup can return err1 (nil) if starting the second
+	// attempt failed, without having received either response.
+	if b.opts.FailMode == cli.Failbackup && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	dst.Elem().Set(result.Elem())
+	return nil
 }
 
 // Client returns the underlying rpcx client.
