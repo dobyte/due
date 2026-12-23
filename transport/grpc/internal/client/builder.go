@@ -53,6 +53,7 @@ type Builder struct {
 	discoveryOpts  []grpc.DialOption
 	discoveryReady atomic.Bool
 	resolvers      []resolver.Builder
+	routes         iresolver.Snapshot
 	sfg            singleflight.Group
 	connections    sync.Map
 	sweepDone      chan struct{}
@@ -242,9 +243,9 @@ func (b *Builder) takeWatcher() registry.Watcher {
 
 // updateInstances updates the service instances.
 func (b *Builder) updateInstances(instances []*registry.ServiceInstance) {
-	parsed := iresolver.ParseInstances(instances)
+	parsed, changes := b.routes.Update(instances)
 	for _, r := range b.resolvers {
-		r.(iresolver.Builder).UpdateParsed(parsed)
+		r.(iresolver.Builder).UpdateParsed(parsed, changes)
 	}
 }
 
@@ -274,7 +275,12 @@ func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
 	if c := b.cached(target); c != nil {
 		return c, nil
 	}
-	target = b.cacheTarget(target)
+	if key := b.cacheTarget(target); key != target {
+		target = key
+		if c := b.cached(target); c != nil {
+			return c, nil
+		}
+	}
 	c, err, _ := b.sfg.Do(target, func() (any, error) {
 		if b.closed.Load() || b.ctx.Err() != nil {
 			return nil, errors.ErrClientClosed

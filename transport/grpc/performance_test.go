@@ -98,3 +98,49 @@ func BenchmarkUnary(b *testing.B) {
 		})
 	}
 }
+
+// Short-circuit before the network to isolate client lookup and method preparation.
+func BenchmarkClientOverhead(b *testing.B) {
+	const (
+		target  = "direct://127.0.0.1:8011"
+		service = "example.inventory.v1.InventoryService"
+		method  = "GetUserInventory"
+	)
+	tr := due.NewTransporter(due.WithClientDialOptions(grpc.WithUnaryInterceptor(func(context.Context, string, any, any, *grpc.ClientConn, grpc.UnaryInvoker, ...grpc.CallOption) error {
+		return nil
+	})))
+	b.Cleanup(func() { tr.Close() })
+	c, err := tr.NewClient(target)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, addr := range []string{target, target + "?version=1"} {
+		if _, err := tr.NewClient(addr); err != nil {
+			b.Fatal(err)
+		}
+		b.Run(addr, func(b *testing.B) {
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if _, err := tr.NewClient(addr); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		})
+	}
+	b.Run("Call", func(b *testing.B) {
+		for b.Loop() {
+			if err := c.Call(b.Context(), service, method, nil, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("CallOption", func(b *testing.B) {
+		for b.Loop() {
+			if err := c.Call(b.Context(), service, method, nil, nil, grpc.WaitForReady(true)); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

@@ -7,6 +7,7 @@ import (
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/ch"
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/random"
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/wrr"
+	"google.golang.org/grpc/attributes"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/resolver"
@@ -108,4 +109,57 @@ func BenchmarkPicker(b *testing.B) {
 			})
 		}
 	}
+}
+
+func BenchmarkMixedWeights(b *testing.B) {
+	for _, n := range []int{8, 64, 256} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			cc, lb, state := pickerFixture(b, &wrr.Builder{}, n)
+			for i := range state.ResolverState.Addresses {
+				state.ResolverState.Addresses[i].BalancerAttributes = attributes.New(wrr.WeightAttrKey, uint32(i%4+1))
+			}
+			if err := lb.UpdateClientConnState(state); err != nil {
+				b.Fatal(err)
+			}
+			b.Run("Pick", func(b *testing.B) {
+				b.RunParallel(func(pb *testing.PB) {
+					for pb.Next() {
+						cc.state.Picker.Pick(balancer.PickInfo{})
+					}
+				})
+			})
+			b.Run("Repeat", func(b *testing.B) {
+				for b.Loop() {
+					if err := lb.UpdateClientConnState(state); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkRingRecovery(b *testing.B) {
+	for _, n := range []int{8, 64, 256} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			cc, lb, _ := pickerFixture(b, &ch.Builder{}, n)
+			for b.Loop() {
+				lb.UpdateSubConnState(cc.created[0], balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+				lb.UpdateSubConnState(cc.created[0], balancer.SubConnState{ConnectivityState: connectivity.Ready})
+			}
+		})
+	}
+	b.Run("All64", func(b *testing.B) {
+		cc, lb, _ := pickerFixture(b, &ch.Builder{}, 64)
+		for b.Loop() {
+			b.StopTimer()
+			for _, sc := range cc.created {
+				lb.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+			}
+			b.StartTimer()
+			for _, sc := range cc.created {
+				lb.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: connectivity.Ready})
+			}
+		}
+	})
 }

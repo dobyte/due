@@ -210,3 +210,45 @@ func TestRepeatedSnapshotsPreserveWeights(t *testing.T) {
 		t.Fatalf("got %d:%d, want 75:25", count, 100-count)
 	}
 }
+
+func TestCycleMatchesSmoothPicker(t *testing.T) {
+	for _, tc := range []struct {
+		weights []int
+		period  int
+	}{
+		{[]int{9, 6, 3}, 6},
+		{[]int{1, 4, 2, 3}, 10},
+		{[]int{70000, 20000, 10000}, 10},
+		{[]int{maxCycle - 1, 1}, maxCycle},
+		{[]int{maxCycle, 1}, 0},
+	} {
+		var (
+			total   int
+			weights = tc.weights
+			entries = make([]*weightedSubConn, len(weights))
+			current = make([]int, len(weights))
+		)
+		for i, w := range weights {
+			total += w
+			entries[i] = &weightedSubConn{sc: &mockSubConn{}, weight: w}
+		}
+		p := newPicker(entries)
+		for i := range 3 * maxCycle {
+			best := 0
+			for j, w := range weights {
+				current[j] += w
+				if current[j] > current[best] {
+					best = j
+				}
+			}
+			current[best] -= total
+			got, err := p.Pick(balancer.PickInfo{})
+			if err != nil || got.SubConn != entries[best].sc {
+				t.Fatalf("%v pick %d diverged from smooth rotation", weights, i)
+			}
+		}
+		if p.published.Load() != (tc.period != 0) || len(p.cycle) != tc.period {
+			t.Fatalf("unexpected cycle for %v: %d", weights, len(p.cycle))
+		}
+	}
+}

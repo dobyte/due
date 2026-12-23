@@ -3,6 +3,7 @@ package backend_test
 import (
 	"testing"
 
+	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/backend"
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/ch"
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/random"
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/wrr"
@@ -203,5 +204,34 @@ func TestNonComparableMetadata(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSyncOwnsAndReusesAddressCopies(t *testing.T) {
+	var (
+		cse    balancer.ConnectivityStateEvaluator
+		cc     = &channel{}
+		routes = make(map[balancer.SubConn]backend.Route)
+		states = make(map[balancer.SubConn]connectivity.State)
+		input  = resolver.State{Addresses: []resolver.Address{{Addr: "a"}}}
+	)
+	backend.Sync(input, cc, routes, states, &cse)
+	var (
+		sc       = cc.created[0]
+		original = routes[sc].Endpoint.Addresses
+	)
+	backend.Sync(input, cc, routes, states, &cse)
+	if &original[0] != &routes[sc].Endpoint.Addresses[0] {
+		t.Fatal("replaced identical address slice")
+	}
+	input.Addresses[0].BalancerAttributes = attributes.New(wrr.WeightAttrKey, uint32(2))
+	backend.Sync(input, cc, routes, states, &cse)
+	if original[0].BalancerAttributes != nil || routes[sc].Endpoint.Addresses[0].BalancerAttributes == nil {
+		t.Fatal("lost new weight or mutated original state")
+	}
+	input.Addresses[0].Addr = "caller"
+	sc.addresses[0].Addr = "transport"
+	if routes[sc].Endpoint.Addresses[0].Addr != "a" || original[0].Addr != "a" {
+		t.Fatal("borrowed caller or transport slice")
 	}
 }

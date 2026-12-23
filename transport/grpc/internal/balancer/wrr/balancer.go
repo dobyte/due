@@ -188,8 +188,8 @@ func getWeight(addr resolver.Address) int {
 // weighted round-robin algorithm.
 type weightedSubConn struct {
 	sc            balancer.SubConn
-	weight        int // Static weight
-	currentWeight int // Smooth weighted round-robin dynamic weight
+	weight        int   // Static weight
+	currentWeight int64 // Smooth weighted round-robin dynamic weight
 }
 
 // Picker is the weighted round-robin picker.
@@ -198,18 +198,34 @@ type Picker struct {
 	err      error
 	equal    bool
 	next     atomic.Uint64
-	total    int
+	total    int64
 	mu       sync.Mutex
+	// The first smooth cycle fills the bounded table under mu. After
+	// publication the table is immutable, including its slice header.
+	cycle     []balancer.SubConn
+	published atomic.Bool
 }
 
-// With equal weights the smooth algorithm visits the entries in slice order.
+// At most 16 KiB of interface slots per picker on 64-bit platforms.
+const maxCycle = 1024
+
 func newPicker(entries []*weightedSubConn) *Picker {
-	p := &Picker{subConns: entries, equal: true}
+	var (
+		divisor int64
+		p       = &Picker{subConns: entries, equal: true}
+	)
 	for _, entry := range entries {
-		p.total += entry.weight
+		weight := int64(entry.weight)
+		p.total += weight
+		for weight != 0 {
+			divisor, weight = weight, divisor%weight
+		}
 		if entry.weight != entries[0].weight {
 			p.equal = false
 		}
+	}
+	if !p.equal && divisor > 0 && p.total/divisor <= maxCycle {
+		p.cycle = make([]balancer.SubConn, 0, p.total/divisor)
 	}
 	return p
 }
@@ -218,7 +234,7 @@ var _ balancer.Picker = &Picker{}
 
 // Pick selects a target sub-connection.
 //
-// Equal weights rotate without taking the smooth weighted round-robin lock.
+// Equal weights and completed smooth cycles rotate without taking the lock.
 func (p *Picker) Pick(_ balancer.PickInfo) (balancer.PickResult, error) {
 	if p.err != nil {
 		return balancer.PickResult{}, p.err
@@ -236,16 +252,45 @@ func (p *Picker) Pick(_ balancer.PickInfo) (balancer.PickResult, error) {
 		return balancer.PickResult{SubConn: p.subConns[idx].sc}, nil
 	}
 
+	if p.published.Load() {
+		return p.rotate(), nil
+	}
 	p.mu.Lock()
+	if p.published.Load() {
+		p.mu.Unlock()
+		return p.rotate(), nil
+	}
 	var best *weightedSubConn
 	for _, sc := range p.subConns {
-		sc.currentWeight += sc.weight
+		sc.currentWeight += int64(sc.weight)
 		if best == nil || sc.currentWeight > best.currentWeight {
 			best = sc
 		}
 	}
 	best.currentWeight -= p.total
+	if p.cycle != nil {
+		p.record(best.sc)
+	}
 	p.mu.Unlock()
-
 	return balancer.PickResult{SubConn: best.sc}, nil
+}
+
+// Caller holds mu. Only repeat an exact return to the initial state.
+func (p *Picker) record(sc balancer.SubConn) {
+	p.cycle = append(p.cycle, sc)
+	if len(p.cycle) < cap(p.cycle) {
+		return
+	}
+	for _, entry := range p.subConns {
+		if entry.currentWeight != 0 {
+			p.cycle = nil
+			return
+		}
+	}
+	p.published.Store(true)
+}
+
+func (p *Picker) rotate() balancer.PickResult {
+	idx := (p.next.Add(1) - 1) % uint64(len(p.cycle))
+	return balancer.PickResult{SubConn: p.cycle[idx]}
 }

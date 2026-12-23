@@ -87,22 +87,25 @@ func Sync(
 			add(ep)
 		}
 	} else {
-		for _, addr := range state.Addresses {
-			add(resolver.Endpoint{Addresses: []resolver.Address{addr}, Attributes: addr.BalancerAttributes})
+		// Borrow only until Sync returns. Retained and SDK slices are independent.
+		for i, addr := range state.Addresses {
+			add(resolver.Endpoint{Addresses: state.Addresses[i : i+1 : i+1], Attributes: addr.BalancerAttributes})
 		}
 	}
 	for sc, route := range conns {
 		if ep, ok := pending[route.Key]; ok {
-			if !slices.EqualFunc(route.Endpoint.Addresses, ep.Addresses, sameTransport) {
-				// Even a pure reorder can make grpc-go drain a healthy
-				// transport. Apply the new priority on its next dial.
-				route.reordered = states[sc] == connectivity.Ready && sameSet(route.Endpoint.Addresses, ep.Addresses)
-				if !route.reordered {
-					sc.UpdateAddresses(slices.Clone(ep.Addresses))
+			if !slices.Equal(route.Endpoint.Addresses, ep.Addresses) {
+				if !slices.EqualFunc(route.Endpoint.Addresses, ep.Addresses, sameTransport) {
+					// Even a pure reorder can make grpc-go drain a healthy
+					// transport. Apply the new priority on its next dial.
+					route.reordered = states[sc] == connectivity.Ready && sameSet(route.Endpoint.Addresses, ep.Addresses)
+					if !route.reordered {
+						sc.UpdateAddresses(slices.Clone(ep.Addresses))
+					}
 				}
+				route.Endpoint.Addresses = slices.Clone(ep.Addresses)
 			}
 			route.Endpoint.Attributes = ep.Attributes
-			route.Endpoint.Addresses = slices.Clone(ep.Addresses)
 			conns[sc] = route
 			delete(pending, route.Key)
 			continue

@@ -2,6 +2,7 @@ package ch
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -186,5 +187,43 @@ func TestTiedRingPointsIgnoreInputOrder(t *testing.T) {
 				t.Fatalf("unstable tie at %d: %v#%d", i, node.member.key, node.index)
 			}
 		}
+	}
+}
+
+func TestMergeMatchesFullRing(t *testing.T) {
+	var (
+		collisions  [virtualNodes]uint32
+		a           = &hashSubConn{sc: &mockSubConn{}, key: "a", hashes: &collisions}
+		b           = &hashSubConn{sc: &mockSubConn{}, key: "b", hashes: &collisions}
+		c           = &hashSubConn{sc: &mockSubConn{}, key: "c"}
+		d           = &hashSubConn{sc: &mockSubConn{}, key: "d"}
+		replacement = &hashSubConn{sc: c.sc, key: "e"}
+	)
+	picker := func(entries []*hashSubConn) *Picker {
+		p := &Picker{members: make(map[balancer.SubConn]*hashSubConn, len(entries))}
+		for _, m := range entries {
+			p.members[m.sc] = m
+		}
+		return p
+	}
+	var (
+		initial = []*hashSubConn{b, c, d}
+		old     = picker(initial)
+	)
+	old.ring = newConsistentRing(initial)
+	for _, entries := range [][]*hashSubConn{{a, b, c, d}, {a, c, d}, {b, replacement, d}, {d, b, a, c}, {a, b}} {
+		var (
+			saved = slices.Clone(old.ring.nodes)
+			next  = picker(entries)
+			want  = newConsistentRing(entries)
+		)
+		next.ring = next.mergeRing(old, slices.Clone(entries))
+		if !slices.Equal(saved, old.ring.nodes) {
+			t.Fatal("changed published ring")
+		}
+		if !slices.Equal(next.ring.nodes, want.nodes) {
+			t.Fatal("incremental points differ from full sort")
+		}
+		old = next
 	}
 }

@@ -2,8 +2,11 @@ package client
 
 import (
 	"context"
+	"hash/maphash"
 	"net/url"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/dobyte/due/v2/cluster"
@@ -14,11 +17,14 @@ import (
 )
 
 func TestCallPathsAndOptions(t *testing.T) {
-	var path string
+	var (
+		path        string
+		wantOptions int
+	)
 	cc, err := grpc.NewClient("passthrough:///test", grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithUnaryInterceptor(func(_ context.Context, method string, _, _ any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 			path = method
-			if len(opts) != 1 {
+			if len(opts) != wantOptions {
 				t.Fatalf("unexpected options %v", opts)
 			}
 			return nil
@@ -30,8 +36,20 @@ func TestCallPathsAndOptions(t *testing.T) {
 	for _, tc := range []struct{ service, method, want string }{
 		{"svc", "call", "/svc/call"}, {"svc", "", "/svc"}, {"", "call", "/call"}, {"", "", ""},
 	} {
-		if err := NewClient(cc).Call(t.Context(), tc.service, tc.method, nil, nil, grpc.WaitForReady(true), "ignore"); err != nil || path != tc.want {
-			t.Fatalf("got %q, %v", path, err)
+		for _, options := range []struct {
+			args  []any
+			count int
+		}{
+			{nil, 0},
+			{[]any{"ignore"}, 0},
+			{[]any{grpc.WaitForReady(true)}, 1},
+			{[]any{grpc.WaitForReady(true), "ignore"}, 1},
+			{[]any{grpc.WaitForReady(false), nil, grpc.MaxCallRecvMsgSize(10)}, 2},
+		} {
+			wantOptions = options.count
+			if err := NewClient(cc).Call(t.Context(), tc.service, tc.method, nil, nil, options.args...); err != nil || path != tc.want {
+				t.Fatalf("got %q, %v", path, err)
+			}
 		}
 	}
 }
@@ -80,5 +98,62 @@ func BenchmarkSnapshot(b *testing.B) {
 			}
 			b.ReportMetric(float64(cc.calls)/float64(b.N), "callbacks/op")
 		})
+	}
+}
+
+func TestMethodCacheConcurrentCollisions(t *testing.T) {
+	var (
+		wg    sync.WaitGroup
+		cache = methodCache{seed: maphash.MakeSeed()}
+	)
+	for i := range 8 {
+		wg.Go(func() {
+			for j := range 512 {
+				var (
+					service = "svc/" + strconv.Itoa(i)
+					method  = "m/" + strconv.Itoa(j)
+				)
+				if got := cache.fullMethod(service, method); got != "/"+service+"/"+method {
+					t.Errorf("incorrect path %q", got)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	long := strings.Repeat("s", 511)
+	if got := cache.fullMethod(long, "x"); got != "/"+long+"/x" {
+		t.Fatal("truncated method")
+	}
+	for i := range cache.slots {
+		if hit := cache.slots[i].entry.Load(); hit != nil && len(hit.path) > 512 {
+			t.Fatal("retained oversized path")
+		}
+	}
+}
+
+func TestCachedAliasReplacesShutdown(t *testing.T) {
+	b, err := NewBuilder(t.Context(), &Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	const base = "direct://127.0.0.1:8011"
+	cc, err := b.Build(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alias, err := b.Build(base + "/"); err != nil || alias != cc {
+		t.Fatal("alias cache miss", err)
+	}
+	if err := cc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := b.Build(base + "?v=1")
+	if err != nil || fresh == cc {
+		t.Fatal("returned shutdown connection", err)
+	}
+	if again, err := b.Build(base); err != nil || fresh != again {
+		t.Fatal("replacement not shared", err)
 	}
 }

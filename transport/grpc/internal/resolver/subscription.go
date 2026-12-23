@@ -77,7 +77,7 @@ func (r *subscription) send() {
 		}
 		// Due resolvers publish only ordered addresses. Keep their immutable
 		// snapshot, not the slice handed to grpc-go. Retry rejected updates.
-		if !r.delivered || !slices.EqualFunc(r.last, addresses, resolver.Address.Equal) {
+		if !r.delivered || !sameAddresses(r.last, addresses) {
 			r.delivered = r.updateState(resolver.State{Addresses: slices.Clone(addresses)})
 			r.last = addresses
 		}
@@ -91,6 +91,14 @@ func (r *subscription) send() {
 		r.dirty = false
 		r.mu.Unlock()
 	}
+}
+
+// States are immutable. Most targets keep the same slice across updates.
+func sameAddresses(a, b []resolver.Address) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return len(a) == 0 || &a[0] == &b[0] || slices.EqualFunc(a, b, resolver.Address.Equal)
 }
 
 func (r *subscription) ResolveNow(resolver.ResolveNowOptions) {}

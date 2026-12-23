@@ -3,11 +3,9 @@ package discovery
 import (
 	"sync"
 
-	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/wrr"
 	iresolver "github.com/dobyte/due/transport/grpc/v2/internal/resolver"
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/registry"
-	"google.golang.org/grpc/attributes"
 	"google.golang.org/grpc/resolver"
 )
 
@@ -58,52 +56,83 @@ func (b *Builder) Scheme() string {
 // It groups instances by state (work/busy/hang), pushes the most available group first, and
 // attaches the instance weight to the balancer attributes for weighted load balancing.
 func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
-	b.UpdateParsed(iresolver.ParseInstances(instances))
+	b.UpdateParsed(iresolver.ParseInstances(instances), iresolver.Changes{Full: true})
 }
 
-func (b *Builder) UpdateParsed(instances []iresolver.Instance) {
-	// Select the highest available tier independently per service, retaining
-	// registry order within that tier. A better tier replaces the whole list.
+func (b *Builder) UpdateParsed(instances []iresolver.Instance, changes iresolver.Changes) {
+	n := len(changes.Services)
+	if changes.Full {
+		n = len(instances)
+	} else if n == 0 {
+		b.subscriptions.Refresh()
+		return
+	}
+	// Count the winning tier before allocating address lists. Keep registry
+	// order and include unchanged rows when rebuilding a shared service.
+	type group struct {
+		priority int
+		count    int
+	}
 	var (
-		states     = make(map[string]*resolver.State, len(instances))
-		priorities = make(map[string]int, len(instances))
+		groups = make(map[string]group, n)
+		states = make(map[string]*resolver.State, n)
 	)
 	for _, instance := range instances {
-		var (
-			priority int
-			addr     = resolver.Address{Addr: instance.Address}
-		)
-		switch instance.State {
-		case cluster.Work.String():
-			priority = 3
-		case cluster.Busy.String():
-			priority = 2
-		case cluster.Hang.String():
-			priority = 1
-		default:
+		if instance.Address == "" {
 			continue
 		}
-
-		for _, service := range instance.Services {
-			if priorities[service] > priority {
+		priority := tier(instance.State)
+		if priority == 0 {
+			continue
+		}
+		for _, name := range instance.Services {
+			if _, ok := changes.Services[name]; !changes.Full && !ok {
 				continue
 			}
-			if addr.BalancerAttributes == nil {
-				// Attributes are immutable and shared by this instance's services.
-				addr.BalancerAttributes = attributes.New(wrr.WeightAttrKey, uint32(max(1, instance.Weight)))
+			g := groups[name]
+			if priority < g.priority {
+				continue
 			}
-			if priorities[service] < priority {
-				priorities[service] = priority
-				states[service] = &resolver.State{}
+			if priority > g.priority {
+				g = group{priority: priority}
 			}
-			state := states[service]
-			state.Addresses = append(state.Addresses, addr)
+			g.count++
+			groups[name] = g
 		}
 	}
-
+	for name, g := range groups {
+		states[name] = &resolver.State{Addresses: make([]resolver.Address, 0, g.count)}
+	}
+	for _, instance := range instances {
+		if instance.Address == "" {
+			continue
+		}
+		priority := tier(instance.State)
+		for _, name := range instance.Services {
+			if g, ok := groups[name]; ok && g.priority == priority {
+				state := states[name]
+				state.Addresses = append(state.Addresses, resolver.Address{Addr: instance.Address, BalancerAttributes: instance.Weight})
+			}
+		}
+	}
 	b.rw.Lock()
-	b.states = states
+	if changes.Full {
+		b.states = states
+	} else {
+		iresolver.Apply(b.states, states, changes.Services)
+	}
 	b.rw.Unlock()
-
 	b.subscriptions.Refresh()
+}
+
+func tier(state string) int {
+	switch state {
+	case cluster.Work.String():
+		return 3
+	case cluster.Busy.String():
+		return 2
+	case cluster.Hang.String():
+		return 1
+	}
+	return 0
 }

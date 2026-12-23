@@ -1,8 +1,10 @@
 package ch
 
 import (
+	"cmp"
 	"context"
 	"hash/fnv"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -103,7 +105,11 @@ func (b *Balancer) buildPicker(previous *Picker, count int) *Picker {
 	if count == 1 {
 		next.single = ready[0].sc
 	} else {
-		next.ring = newConsistentRing(ready)
+		if previous == nil || previous.ring == nil {
+			next.ring = newConsistentRing(ready)
+		} else {
+			next.ring = next.mergeRing(previous, ready)
+		}
 	}
 	return next
 }
@@ -217,8 +223,23 @@ func virtualHashes(key string) *[virtualNodes]uint32 {
 // newConsistentRing builds a hash ring, generating several virtual nodes per sub-connection to
 // balance distribution.
 func newConsistentRing(subConns []*hashSubConn) *consistentRing {
-	nodes := make([]ringNode, 0, len(subConns)*virtualNodes)
-	for _, sc := range subConns {
+	return &consistentRing{nodes: sortedPoints(subConns, len(subConns))}
+}
+
+// Keep the original collision order independent of map iteration.
+func comparePoint(a, b ringNode) int {
+	if a.hash != b.hash {
+		return cmp.Compare(a.hash, b.hash)
+	}
+	if a.member.key != b.member.key {
+		return cmp.Compare(a.member.key, b.member.key)
+	}
+	return cmp.Compare(a.index, b.index)
+}
+
+func sortedPoints(members []*hashSubConn, capacity int) []ringNode {
+	nodes := make([]ringNode, 0, capacity*virtualNodes)
+	for _, sc := range members {
 		hashes := sc.hashes
 		if hashes == nil {
 			hashes = virtualHashes(sc.key)
@@ -227,19 +248,38 @@ func newConsistentRing(subConns []*hashSubConn) *consistentRing {
 			nodes = append(nodes, ringNode{hash: hash, index: uint32(index), member: sc})
 		}
 	}
+	slices.SortFunc(nodes, comparePoint)
+	return nodes
+}
 
-	// Map iteration order must not decide which member owns a tied point.
-	sort.Slice(nodes, func(i, j int) bool {
-		a, b := nodes[i], nodes[j]
-		if a.hash != b.hash {
-			return a.hash < b.hash
+// Only sort new members. Merge backwards into the spare capacity of the
+// sorted delta so concurrent calls can keep using the previous ring.
+func (p *Picker) mergeRing(old *Picker, ready []*hashSubConn) *consistentRing {
+	added := ready[:0]
+	for _, m := range ready {
+		if old.members[m.sc] != m {
+			added = append(added, m)
 		}
-		if a.member.key != b.member.key {
-			return a.member.key < b.member.key
+	}
+	var (
+		delta   = sortedPoints(added, len(p.members))
+		nodes   = delta[:cap(delta)]
+		out     = len(nodes)
+		removed = len(old.members)+len(added) != len(p.members)
+	)
+	for _, node := range slices.Backward(old.ring.nodes) {
+		if removed && p.members[node.member.sc] != node.member {
+			continue
 		}
-		return a.index < b.index
-	})
-
+		for len(delta) > 0 && comparePoint(delta[len(delta)-1], node) > 0 {
+			out--
+			nodes[out] = delta[len(delta)-1]
+			delta = delta[:len(delta)-1]
+		}
+		out--
+		nodes[out] = node
+	}
+	// Any remaining delta already occupies the start of nodes.
 	return &consistentRing{nodes: nodes}
 }
 
