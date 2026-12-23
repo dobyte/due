@@ -19,6 +19,31 @@ import (
 type routingPlugins struct {
 	cli.PluginContainer
 	discovery *poolDiscovery
+	managed   bool // Only the built-in container dispatches callbacks exclusively through All.
+}
+
+type callHooks struct {
+	prePost      bool
+	beforeEncode bool
+}
+
+// A replacement PluginContainer can override Do methods even when All is empty.
+// Keep its full callback path. Plugins are configured before concurrent use.
+func (p *routingPlugins) callHooks() callHooks {
+	if !p.managed {
+		return callHooks{prePost: true, beforeEncode: true}
+	}
+	var hooks callHooks
+	for _, plugin := range p.All() {
+		switch plugin.(type) {
+		case cli.PreCallPlugin, cli.PostCallPlugin:
+			hooks.prePost = true
+		}
+		if _, ok := plugin.(cli.ClientBeforeEncodePlugin); ok {
+			hooks.beforeEncode = true
+		}
+	}
+	return hooks
 }
 
 type selectionKey struct{}
@@ -120,9 +145,11 @@ type peer struct {
 	closed      atomic.Bool
 	done        chan struct{}
 	writer      chan struct{}
-	writeFailed atomic.Bool // a reentrant warm-up can fail before publication
+	interrupted chan struct{} // only accessed by the current writer and its cancellation callback
+	writeFailed atomic.Bool   // a reentrant warm-up can fail before publication
 	seq         atomic.Uint64
-	pending     sync.Map // sequence -> *pendingCall
+	pendingMu   sync.Mutex
+	pending     map[uint64]*pendingCall
 }
 
 func (p *peer) release() {

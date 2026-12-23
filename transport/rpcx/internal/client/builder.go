@@ -230,7 +230,7 @@ func (b *Builder) Build(target string) (*Client, error) {
 		// implements Failtry affinity per invocation instead.
 		poolOpts.Sticky = false
 		pool = cli.NewOneClientPool(size, b.opts.FailMode, selectMode, discovery, poolOpts)
-		plugins = &routingPlugins{PluginContainer: cli.NewPluginContainer()}
+		plugins = &routingPlugins{PluginContainer: cli.NewPluginContainer(), managed: true}
 		if _, fixed := dis.(*cli.Peer2PeerDiscovery); !fixed {
 			plugins.discovery = discovery
 		}

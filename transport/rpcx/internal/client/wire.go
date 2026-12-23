@@ -13,6 +13,8 @@ import (
 	cli "github.com/smallnest/rpcx/client"
 	"github.com/smallnest/rpcx/protocol"
 	"github.com/smallnest/rpcx/share"
+	"github.com/tinylib/msgp/msgp"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 func (p *peer) shutdown(err error) {
@@ -22,12 +24,13 @@ func (p *peer) shutdown(err error) {
 	p.retire()
 	close(p.done)
 	p.conn.Close()
-	p.pending.Range(func(key, _ any) bool {
-		if call := p.take(key.(uint64)); call != nil {
-			call.done <- response{err: err}
-		}
-		return true
-	})
+	p.pendingMu.Lock()
+	pending := p.pending
+	p.pending = nil
+	p.pendingMu.Unlock()
+	for _, call := range pending {
+		call.done <- response{err: err}
+	}
 	p.key.plugins.DoClientConnectionClose(p.conn)
 }
 
@@ -80,7 +83,12 @@ func decodeReply(msg *protocol.Message, reply any) (err error) {
 	if decoder == nil {
 		return cli.NewServiceError(cli.ErrUnsupportedCodec.Error())
 	}
-	if err = decoder.Decode(msg.Payload, reply); err != nil {
+	if _, generated := reply.(msgp.Unmarshaler); !generated && msg.SerializeType() == protocol.MsgPack && defaultMsgpack(decoder) {
+		err = msgpack.Unmarshal(msg.Payload, reply)
+	} else {
+		err = decoder.Decode(msg.Payload, reply)
+	}
+	if err != nil {
 		// Never retry an operation after receiving its response.
 		return cli.NewServiceError(err.Error())
 	}
@@ -135,13 +143,12 @@ func (p *peer) writeFrame(ctx context.Context, msg *protocol.Message) (error, bo
 	}
 	refreshTimeout(ctx, msg)
 	var (
-		n           int
-		err         error
-		started     bool
-		stop        func() bool
-		data        = msg.EncodeSlicePointer()
-		deadline    = time.Now().Add(defaultTimeout)
-		interrupted = make(chan struct{})
+		n        int
+		err      error
+		started  bool
+		stop     func() bool
+		data     = msg.EncodeSlicePointer()
+		deadline = time.Now().Add(defaultTimeout)
 	)
 	defer protocol.PutData(data)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
@@ -150,10 +157,12 @@ func (p *peer) writeFrame(ctx context.Context, msg *protocol.Message) (error, bo
 	if err := p.conn.SetWriteDeadline(deadline); err != nil {
 		return err, true
 	}
-	stop = context.AfterFunc(ctx, func() {
-		p.conn.SetWriteDeadline(time.Now())
-		close(interrupted)
-	})
+	// The writer token stays held until any cancellation callback has
+	// finished. The next frame can safely reuse the same signal.
+	if p.interrupted == nil {
+		p.interrupted = make(chan struct{}, 1)
+	}
+	stop = context.AfterFunc(ctx, p.interruptWrite)
 	err = ctx.Err()
 	started = err == nil
 	if started {
@@ -163,10 +172,15 @@ func (p *peer) writeFrame(ctx context.Context, msg *protocol.Message) (error, bo
 		}
 	}
 	if !stop() {
-		<-interrupted
+		<-p.interrupted
 	}
 	// The next writer always installs its own deadline first.
 	return err, started && err != nil
+}
+
+func (p *peer) interruptWrite() {
+	p.conn.SetWriteDeadline(time.Now())
+	p.interrupted <- struct{}{}
 }
 
 func (p *peer) heartbeat() {

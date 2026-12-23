@@ -12,10 +12,12 @@ import (
 func assertNoPending(t *testing.T, p *testPeer) {
 	t.Helper()
 	p.client.builder.peers.Range(func(_, value any) bool {
-		value.(*peer).pending.Range(func(key, _ any) bool {
+		peer := value.(*peer)
+		peer.pendingMu.Lock()
+		for key := range peer.pending {
 			t.Errorf("retained request sequence %v", key)
-			return false
-		})
+		}
+		peer.pendingMu.Unlock()
 		return true
 	})
 }

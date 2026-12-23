@@ -6,6 +6,8 @@ require (
 	github.com/dobyte/due/v2 v2.6.8
 	github.com/petermattis/goid v0.0.0-20260820044319-269ab09b5261
 	github.com/smallnest/rpcx v1.9.4
+	github.com/tinylib/msgp v1.2.5
+	github.com/vmihailenco/msgpack/v5 v5.4.1
 	go.uber.org/atomic v1.11.0
 	golang.org/x/sync v0.24.0
 )
@@ -56,11 +58,9 @@ require (
 	github.com/soheilhy/cmux v0.1.5 // indirect
 	github.com/templexxx/cpufeat v0.0.0-20180724012125-cef66df7f161 // indirect
 	github.com/templexxx/xor v0.0.0-20191217153810-f85b25db303b // indirect
-	github.com/tinylib/msgp v1.2.5 // indirect
 	github.com/tjfoc/gmsm v1.4.1 // indirect
 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
 	github.com/valyala/fastrand v1.1.0 // indirect
-	github.com/vmihailenco/msgpack/v5 v5.4.1 // indirect
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 	github.com/xtaci/kcp-go v5.4.20+incompatible // indirect
 	golang.org/x/arch v0.11.0 // indirect

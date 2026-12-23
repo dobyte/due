@@ -16,6 +16,7 @@ import (
 type invocation struct {
 	client    *Client
 	plugins   *routingPlugins
+	hooks     callHooks
 	service   string
 	method    string
 	args      any
@@ -49,12 +50,13 @@ func (i *invocation) preCall(ctx *share.Context) error {
 }
 
 type outcome struct {
-	reply    any
-	metadata map[string]string
-	err      error
-	post     *share.Context
-	peer     *peer
-	retry    bool // transport failure, never an application rejection
+	reply     any
+	metadata  map[string]string
+	err       error
+	post      *share.Context
+	attempted bool // Passed admission, even when there are no plugins.
+	peer      *peer
+	retry     bool // transport failure, never an application rejection
 }
 
 func (i *invocation) run(ctx context.Context) outcome {
@@ -65,7 +67,7 @@ func (i *invocation) run(ctx context.Context) outcome {
 		b       = i.client.builder
 		mode    = b.opts.FailMode
 	)
-	req, _ := ctx.Value(share.ReqMetaDataKey).(map[string]string)
+	req, _ := ctx.Value(requestKey()).(map[string]string)
 	if mode == cli.Failbackup {
 		return i.backup(ctx, req)
 	}
@@ -140,7 +142,9 @@ func (i *invocation) backup(parent context.Context, req map[string]string) outco
 	)
 	defer timer.Stop()
 	defer wg.Wait()
-	i.admission = &admission{}
+	if i.hooks.prePost {
+		i.admission = &admission{}
+	}
 	i.caller = goid.Get()
 	launch(0)
 	select {
@@ -161,14 +165,14 @@ func (i *invocation) backup(parent context.Context, req map[string]string) outco
 			}
 			// An attempt-local failure cannot invalidate a sibling already in flight.
 			second := <-results
-			if second.post == nil && first.post != nil && parent.Err() == nil {
+			if !second.attempted && first.attempted && parent.Err() == nil {
 				return first.outcome
 			}
 			return second.outcome
 		}
 	}
 	// Do not replay a dispatched RPC that failed before the backup timer.
-	if first.post != nil || !first.retry || parent.Err() != nil {
+	if first.attempted || !first.retry || parent.Err() != nil {
 		return first.outcome
 	}
 	launch(1)
@@ -182,17 +186,17 @@ func (r outcome) confirmed() bool {
 
 func (i *invocation) invoke(ctx context.Context, req map[string]string, address *string) outcome {
 	var (
-		err    error
-		result outcome
-		shared *share.Context
+		err        error
+		result     outcome
+		prepareCtx context.Context
 	)
 	if err = ctx.Err(); err != nil {
 		return outcome{err: err}
 	}
-	ctx = context.WithValue(ctx, share.ReqMetaDataKey, req)
-	if _, ok := ctx.Value(share.ResMetaDataKey).(map[string]string); ok {
+	ctx = context.WithValue(ctx, requestKey(), req)
+	if _, ok := ctx.Value(responseKey()).(map[string]string); ok {
 		result.metadata = make(map[string]string)
-		ctx = context.WithValue(ctx, share.ResMetaDataKey, result.metadata)
+		ctx = context.WithValue(ctx, responseKey(), result.metadata)
 	}
 	if *address == "" {
 		*address, err = i.client.selectPeer(ctx, i.service, i.method, i.args)
@@ -208,32 +212,44 @@ func (i *invocation) invoke(ctx context.Context, req map[string]string, address 
 	// Publish the outcome before releasing the last reference. Retiring a
 	// connection can synchronously invoke slow close callbacks.
 	result.peer = peer
-	shared = share.NewContext(ctx)
-	shared.SetValue(share.ReqMetaDataKey, maps.Clone(req))
-	if err = i.preCall(shared); err != nil {
-		result.err = err
-		return result
+	if i.hooks.prePost {
+		shared := share.NewContext(ctx)
+		shared.SetValue(requestKey(), maps.Clone(req))
+		if err = i.preCall(shared); err != nil {
+			result.err = err
+			return result
+		}
+		result.post = shared
+		prepareCtx = shared
+	} else {
+		prepareCtx = ctx
 	}
 	if i.replyType != nil {
 		result.reply = reflect.New(i.replyType).Interface()
 	}
-	result.post = shared
-	msg, err := i.prepare(shared, peer.seq.Add(1)-1)
+	result.attempted = true
+	msg, err := i.prepare(prepareCtx, peer.seq.Add(1)-1)
 	if err != nil {
 		result.err = err
 		return result
 	}
 	r := peer.exchange(ctx, msg, result.reply)
+	if !i.hooks.beforeEncode {
+		// exchange has finished writing even if a canceled reader is still decoding.
+		msg.Reset()
+		requestMessages.Put(msg)
+	}
 	result.err = r.err
 	if result.metadata != nil && len(r.metadata) > 0 {
 		maps.Copy(result.metadata, r.metadata)
 		result.metadata[share.ServerAddress] = peer.conn.RemoteAddr().String()
 	}
 	// A canceled reader may still be decoding into its private object.
-	if result.err != nil && i.replyType != nil {
-		result.reply = reflect.New(i.replyType).Interface()
-	}
 	if result.err != nil {
+		result.reply = nil
+		if result.post != nil && i.replyType != nil {
+			result.reply = reflect.New(i.replyType).Interface()
+		}
 		if ctx.Err() != nil && !result.confirmed() {
 			result.err = ctx.Err()
 		}

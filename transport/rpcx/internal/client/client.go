@@ -67,9 +67,9 @@ func (c *Client) Call(ctx context.Context, service, method string, args any, rep
 	if reply != nil {
 		replyType = dst.Elem().Type()
 	}
-	call = invocation{client: c, plugins: plugins, service: service, method: method, args: payload, replyType: replyType}
+	call = invocation{client: c, plugins: plugins, hooks: plugins.callHooks(), service: service, method: method, args: payload, replyType: replyType}
 	result = call.run(ctx)
-	if meta, ok := ctx.Value(share.ResMetaDataKey).(map[string]string); ok {
+	if meta, ok := ctx.Value(responseKey()).(map[string]string); ok {
 		maps.Copy(meta, result.metadata)
 	}
 	if result.err == nil && reply != nil {
@@ -108,24 +108,44 @@ func (emptyDiscovery) WatchService() chan []*cli.KVPair { return nil }
 
 // Request and response maps may alias, even across distinct builders.
 // Keep SDK writes private and serialize only the snapshot and merge.
-var metadataMu sync.Mutex
+var (
+	metadataMu sync.Mutex
+	// Reuse the interface values passed to context.Value and WithValue.
+	// The SDK exposes variables, so honor keys replaced during startup.
+	defaultRequestKey  any = share.ReqMetaDataKey
+	defaultResponseKey any = share.ResMetaDataKey
+)
+
+func requestKey() any {
+	if share.ReqMetaDataKey != defaultRequestKey.(share.ContextKey) {
+		return share.ReqMetaDataKey
+	}
+	return defaultRequestKey
+}
+
+func responseKey() any {
+	if share.ResMetaDataKey != defaultResponseKey.(share.ContextKey) {
+		return share.ResMetaDataKey
+	}
+	return defaultResponseKey
+}
 
 func isolateMetadata(ctx context.Context) (context.Context, func()) {
-	req, hasReq := ctx.Value(share.ReqMetaDataKey).(map[string]string)
-	res, hasRes := ctx.Value(share.ResMetaDataKey).(map[string]string)
+	req, hasReq := ctx.Value(requestKey()).(map[string]string)
+	res, hasRes := ctx.Value(responseKey()).(map[string]string)
 	if hasReq {
 		local := make(map[string]string)
 		metadataMu.Lock()
 		maps.Copy(local, req)
 		metadataMu.Unlock()
 		delete(local, share.ServerTimeout)
-		ctx = context.WithValue(ctx, share.ReqMetaDataKey, local)
+		ctx = context.WithValue(ctx, requestKey(), local)
 	}
 	if !hasRes {
 		return ctx, func() {}
 	}
 	result := make(map[string]string)
-	return context.WithValue(ctx, share.ResMetaDataKey, result), func() {
+	return context.WithValue(ctx, responseKey(), result), func() {
 		if res != nil && len(result) != 0 {
 			metadataMu.Lock()
 			maps.Copy(res, result)
