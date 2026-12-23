@@ -2,6 +2,10 @@ package grpc_test
 
 import (
 	"context"
+	"io"
+	"net"
+	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,6 +14,8 @@ import (
 	"github.com/dobyte/due/v2/transport"
 	grpcapi "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	pb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
@@ -103,9 +109,22 @@ func TestServerRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Stop()
-	h := health.NewServer()
+	var (
+		h         = health.NewServer()
+		method    = pb.Health_ServiceDesc.Methods[0]
+		stream    = pb.Health_ServiceDesc.Streams[0]
+		collision = stream
+		unmarked  = stream
+	)
+	collision.StreamName = method.MethodName
+	unmarked.ServerStreams, unmarked.ClientStreams = false, false
 	for _, tt := range []struct{ desc, provider any }{
 		{(*grpcapi.ServiceDesc)(nil), h},
+		{&pb.Health_ServiceDesc, nil},
+		{grpcapi.ServiceDesc{ServiceName: "dup", Methods: []grpcapi.MethodDesc{method, method}}, nil},
+		{grpcapi.ServiceDesc{ServiceName: "dup", Streams: []grpcapi.StreamDesc{stream, stream}}, nil},
+		{grpcapi.ServiceDesc{ServiceName: "collision", Methods: []grpcapi.MethodDesc{method}, Streams: []grpcapi.StreamDesc{collision}}, nil},
+		{grpcapi.ServiceDesc{ServiceName: "unmarked", Streams: []grpcapi.StreamDesc{unmarked}}, nil},
 		{grpcapi.ServiceDesc{ServiceName: "broken", HandlerType: 42}, h},
 		{grpcapi.ServiceDesc{ServiceName: "broken", HandlerType: (*int)(nil)}, h},
 		{&pb.Health_ServiceDesc, struct{}{}},
@@ -114,6 +133,14 @@ func TestServerRegistration(t *testing.T) {
 		if err := s.RegisterService(tt.desc, tt.provider); !errors.Is(err, errors.ErrInvalidServiceDesc) {
 			t.Fatalf("invalid registration: %v", err)
 		}
+	}
+	legacy := grpcapi.ServiceDesc{ServiceName: "legacy", Methods: []grpcapi.MethodDesc{{
+		MethodName: "Check", Handler: func(any, context.Context, func(any) error, grpcapi.UnaryServerInterceptor) (any, error) {
+			return &pb.HealthCheckResponse{}, nil
+		},
+	}}}
+	if err := s.RegisterService(legacy, nil); err != nil {
+		t.Fatal(err)
 	}
 	if err := s.RegisterService(pb.Health_ServiceDesc, h); err != nil {
 		t.Fatal(err)
@@ -194,5 +221,177 @@ func TestForcedStopDoesNotWaitForUncooperativeHandler(t *testing.T) {
 	}
 	if err := <-call; err == nil {
 		t.Fatal("forced call succeeded")
+	}
+}
+
+func TestListenerReservedUntilStop(t *testing.T) {
+	tr := grpc.NewTransporter(grpc.WithServerAddr("127.0.0.1:0"))
+	defer tr.Close()
+	s, err := tr.NewServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	if s.Endpoint().Address() != s.Addr() {
+		t.Fatal("advertised port differs from listener")
+	}
+	if other, err := net.Listen("tcp", s.Addr()); err == nil {
+		other.Close()
+		t.Fatal("port was not reserved")
+	}
+	if err := s.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("late start: %v", err)
+	}
+	other, err := net.Listen("tcp", s.Addr())
+	if err != nil {
+		t.Fatalf("socket still bound after stop: %v", err)
+	}
+	other.Close()
+}
+
+type blockedHandshake struct {
+	credentials.TransportCredentials
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *blockedHandshake) ServerHandshake(net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	close(c.entered)
+	<-c.release
+	return nil, nil, context.Canceled
+}
+
+func TestShutdownInterruptsHandshake(t *testing.T) {
+	cred := &blockedHandshake{TransportCredentials: insecure.NewCredentials(), entered: make(chan struct{}), release: make(chan struct{})}
+	s, _ := healthServer(t, health.NewServer(), grpc.WithServerOptions(grpcapi.Creds(cred)), grpc.WithServerShutdownTimeout(40*time.Millisecond))
+	defer close(cred.release)
+	conn, err := net.DialTimeout("tcp", s.Addr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	select {
+	case <-cred.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handshake did not start")
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Stop() }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stop: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop waited for handshake")
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected closed socket, got %v", err)
+	}
+}
+
+func TestConcurrentStartStop(t *testing.T) {
+	tr := grpc.NewTransporter(grpc.WithServerAddr("127.0.0.1:0"))
+	defer tr.Close()
+	for range 20 {
+		s, err := tr.NewServer()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- s.Start() }()
+		if err := s.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("lost concurrent stop")
+		}
+	}
+}
+
+// The first socket belongs to another protocol, the second serves a real RPC,
+// and the third keeps native GracefulStop and Stop waiting in a handshake.
+type dispatchCredentials struct {
+	credentials.TransportCredentials
+	count      atomic.Int32
+	dispatched chan net.Conn
+	entered    chan struct{}
+	release    chan struct{}
+}
+
+func (c *dispatchCredentials) ServerHandshake(conn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	switch c.count.Add(1) {
+	case 1:
+		c.dispatched <- conn
+		return nil, nil, credentials.ErrConnDispatched
+	case 2:
+		return c.TransportCredentials.ServerHandshake(conn)
+	default:
+		close(c.entered)
+		<-c.release
+		return nil, nil, io.EOF
+	}
+}
+
+func TestForcedStopPreservesDispatchedConnection(t *testing.T) {
+	var (
+		dispatched net.Conn
+		buf        = make([]byte, 2)
+		cred       = &dispatchCredentials{
+			TransportCredentials: insecure.NewCredentials(),
+			dispatched:           make(chan net.Conn, 1),
+			entered:              make(chan struct{}),
+			release:              make(chan struct{}),
+		}
+	)
+	s, tr := healthServer(t, health.NewServer(), grpc.WithServerOptions(grpcapi.Creds(cred)), grpc.WithServerShutdownTimeout(50*time.Millisecond))
+	defer close(cred.release)
+	other, err := net.DialTimeout("tcp", s.Addr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	dispatched = <-cred.dispatched
+	defer dispatched.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	stream, err := pb.NewHealthClient(connection(t, tr, "direct://"+s.Addr())).Watch(ctx, &pb.HealthCheckRequest{}, grpcapi.WaitForReady(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	blocked, err := net.DialTimeout("tcp", s.Addr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocked.Close()
+	<-cred.entered
+	if err := s.Stop(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if _, err = stream.Recv(); err == nil || ctx.Err() != nil {
+		t.Fatalf("active stream not interrupted: %v", err)
+	}
+	if err := other.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dispatched.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(other, buf); err != nil || string(buf) != "ok" {
+		t.Fatalf("dispatched connection: %q, %v", buf, err)
 	}
 }

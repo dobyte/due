@@ -93,13 +93,13 @@ func TestTransporterClose(t *testing.T) {
 
 func TestTransporterRetryDiscovery(t *testing.T) {
 	tests := []struct {
-		name        string
-		listErr     error
-		watchErr    error
-		wantWatches int32
+		name      string
+		listErr   error
+		watchErr  error
+		wantLists int32
 	}{
-		{name: "Services", listErr: context.DeadlineExceeded, wantWatches: 1},
-		{name: "Watch", watchErr: context.DeadlineExceeded, wantWatches: 2},
+		{name: "Services", listErr: context.DeadlineExceeded, wantLists: 2},
+		{name: "Watch", watchErr: context.DeadlineExceeded, wantLists: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -116,6 +116,12 @@ func TestTransporterRetryDiscovery(t *testing.T) {
 				if _, err := tr.NewClient("discovery://assets"); err != context.DeadlineExceeded {
 					t.Fatalf("initial error = %v", err)
 				}
+				if tt.listErr != nil {
+					if d.watcher.stopCalls.Load() != 1 {
+						t.Fatal("failed list did not release the watch")
+					}
+					d.watcher = newMockWatcher()
+				}
 				d.listErr, d.watchErr = nil, nil
 				if _, err := tr.NewClient("discovery://user"); err != context.DeadlineExceeded {
 					t.Fatalf("error during cooldown = %v", err)
@@ -126,7 +132,7 @@ func TestTransporterRetryDiscovery(t *testing.T) {
 				if _, err := tr.NewClient("discovery://user"); err != nil {
 					t.Fatalf("second target after recovery: %v", err)
 				}
-				if d.services.Load() != 2 || d.watches.Load() != tt.wantWatches {
+				if d.services.Load() != tt.wantLists || d.watches.Load() != 2 {
 					t.Fatalf("Services = %d, Watch = %d", d.services.Load(), d.watches.Load())
 				}
 				if err := tr.Close(); err != nil || d.watcher.stopCalls.Load() != 1 {
@@ -164,7 +170,7 @@ func checkConcurrentRetry(t *testing.T, tr *grpc.Transporter) {
 func TestTransporterRetryBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var (
-			d  = &mockDiscovery{listErr: context.DeadlineExceeded}
+			d  = &mockDiscovery{listErr: context.DeadlineExceeded, watcher: newMockWatcher()}
 			tr = grpc.NewTransporter(grpc.WithClientDiscovery(d))
 		)
 		defer tr.Close()
@@ -172,6 +178,7 @@ func TestTransporterRetryBackoff(t *testing.T) {
 			if _, err := tr.NewClient("discovery://assets"); err != d.listErr {
 				t.Fatalf("attempt %d: %v", i+1, err)
 			}
+			d.watcher = newMockWatcher()
 			time.Sleep(seconds*time.Second - time.Nanosecond)
 			if _, err := tr.NewClient("discovery://user"); err != d.listErr {
 				t.Fatalf("cooldown %d: %v", i+1, err)

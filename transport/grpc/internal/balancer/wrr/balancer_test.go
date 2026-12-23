@@ -1,6 +1,8 @@
 package wrr
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"google.golang.org/grpc/attributes"
@@ -79,7 +81,7 @@ func TestPickerNoSubConn(t *testing.T) {
 
 func TestPickerSingleSubConn(t *testing.T) {
 	sc := &mockSubConn{}
-	p := &Picker{subConns: []*weightedSubConn{{sc: sc, weight: 5}}}
+	p := newPicker([]*weightedSubConn{{sc: sc, weight: 5}})
 
 	for range 100 {
 		res, err := p.Pick(balancer.PickInfo{})
@@ -97,7 +99,7 @@ func TestPickerWeightedDistribution(t *testing.T) {
 		{sc: &mockSubConn{}, weight: 3},
 		{sc: &mockSubConn{}, weight: 1},
 	}
-	p := &Picker{subConns: subs}
+	p := newPicker(subs)
 
 	const total = 60000
 	counts := make(map[balancer.SubConn]int)
@@ -120,28 +122,40 @@ func TestPickerWeightedDistribution(t *testing.T) {
 }
 
 func TestPickerConcurrentSafe(t *testing.T) {
-	subs := []*weightedSubConn{
-		{sc: &mockSubConn{}, weight: 2},
-		{sc: &mockSubConn{}, weight: 2},
-	}
-	p := &Picker{subConns: subs}
-
-	const goroutines = 8
-	const picks = 20000
-	done := make(chan struct{}, goroutines)
-	for range goroutines {
-		go func() {
-			defer func() { done <- struct{}{} }()
-			for range picks {
-				if _, err := p.Pick(balancer.PickInfo{}); err != nil {
-					t.Errorf("unexpected pick error: %v", err)
-					return
+	const (
+		workers = 8
+		picks   = 20000
+	)
+	for _, weight := range []int{1, 3} {
+		var (
+			wg    sync.WaitGroup
+			count atomic.Int64
+			first = &mockSubConn{}
+			p     = newPicker([]*weightedSubConn{
+				{sc: first, weight: weight},
+				{sc: &mockSubConn{}, weight: 1},
+			})
+		)
+		for range workers {
+			wg.Go(func() {
+				var hits int64
+				for range picks {
+					pick, err := p.Pick(balancer.PickInfo{})
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if pick.SubConn == first {
+						hits++
+					}
 				}
-			}
-		}()
-	}
-	for range goroutines {
-		<-done
+				count.Add(hits)
+			})
+		}
+		wg.Wait()
+		if got, want := count.Load(), int64(workers*picks*weight/(weight+1)); got != want {
+			t.Fatalf("weight %d: got %d picks, want %d", weight, got, want)
+		}
 	}
 }
 

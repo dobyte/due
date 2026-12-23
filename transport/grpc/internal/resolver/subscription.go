@@ -24,6 +24,9 @@ type subscription struct {
 	sending bool
 	dirty   bool
 	closed  bool
+	// Only the current sender touches the last batch and its delivery status.
+	last      []resolver.Address
+	delivered bool
 }
 
 // Watch registers before reading the first snapshot. The initial sender
@@ -68,12 +71,16 @@ func (s *Subscriptions) Refresh() {
 // callbacks. Marking the sender idle and checking dirty must be atomic.
 func (r *subscription) send() {
 	for {
-		var state resolver.State
+		var addresses []resolver.Address
 		if current := r.current(); current != nil {
-			state = *current
-			state.Addresses = slices.Clone(current.Addresses)
+			addresses = current.Addresses
 		}
-		r.updateState(state)
+		// Due resolvers publish only ordered addresses. Keep their immutable
+		// snapshot, not the slice handed to grpc-go. Retry rejected updates.
+		if !r.delivered || !slices.EqualFunc(r.last, addresses, resolver.Address.Equal) {
+			r.delivered = r.updateState(resolver.State{Addresses: slices.Clone(addresses)})
+			r.last = addresses
+		}
 
 		r.mu.Lock()
 		if r.closed || !r.dirty {
@@ -98,11 +105,13 @@ func (r *subscription) Close() {
 	r.owner.active.Delete(r)
 }
 
-func (r *subscription) updateState(state resolver.State) {
+func (r *subscription) updateState(state resolver.State) bool {
 	if err := r.cc.UpdateState(state); err != nil {
 		r.cc.ReportError(err)
 		if !(len(state.Addresses) == 0 && errors.Is(err, balancer.ErrBadResolverState)) {
 			log.Warnf("update client conn state failed: %v", err)
 		}
+		return false
 	}
+	return true
 }

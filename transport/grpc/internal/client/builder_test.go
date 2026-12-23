@@ -3,8 +3,10 @@ package client
 import (
 	"context"
 	"runtime"
+	"strconv"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dobyte/due/v2/errors"
@@ -69,11 +71,14 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 // TestBuilderClose verifies whether the Builder.Close path releases all resources thoroughly.
 func TestBuilderClose(t *testing.T) {
 	discovery := &mockDiscovery{watcher: newMockWatcher()}
-	b, err := NewBuilder(t.Context(), &Options{Discovery: discovery})
+	b, err := NewBuilder(t.Context(), &Options{})
 	if err != nil {
 		t.Fatalf("NewBuilder error: %v", err)
 	}
 	t.Cleanup(func() { _ = b.Close() })
+	if _, err := b.StartDiscovery(discovery); err != nil {
+		t.Fatal(err)
+	}
 
 	// Wait for the watch goroutine to start and block in Next.
 	waitFor(t, 2*time.Second, func() bool { return discovery.watcher.nextEntered.Load() >= 1 })
@@ -142,4 +147,41 @@ func TestBuilderClose(t *testing.T) {
 	if n := runtime.NumGoroutine(); n > before {
 		t.Errorf("goroutine leak detected: %d extra goroutines running", n-before)
 	}
+}
+
+func TestSweepDropsOnlyShutdownConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, err := NewBuilder(t.Context(), &Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		keep, err := b.Build("direct://keep")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 32 {
+			cc, err := b.Build("direct://old-" + strconv.Itoa(i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cc.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		synctest.Wait()
+		time.Sleep(sweepInterval)
+		synctest.Wait()
+		var count int
+		b.connections.Range(func(_, val any) bool {
+			count++
+			if val != keep {
+				t.Error("retained closed channel")
+			}
+			return true
+		})
+		if count != 1 {
+			t.Fatalf("retained %d channels", count)
+		}
+	})
 }

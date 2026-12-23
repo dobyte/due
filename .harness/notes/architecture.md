@@ -494,9 +494,17 @@ Mesh Proxy 同时持有 GateLinker/NodeLinker，可向玩家 Push 或向 Node De
 | `direct://instance_id` | 依赖发现缓存按 Mesh 实例解析 |
 | `discovery://business_service_name` | 订阅 Mesh 实例并按 Services 过滤 |
 
-gRPC 和 RPCX 都在首次 `NewClient` 时初始化同一 `Transporter` 共享的构建器。配置了 Discovery 时，所有目标（包括直连地址）都要先完成 Mesh 实例查询和订阅。gRPC 先查询再订阅，RPCX 先订阅再查询，查询失败时会停止本次订阅。
+gRPC 和 RPCX 都在首次 `NewClient` 时初始化同一 `Transporter` 共享的构建器。首次创建客户端前已配置 Discovery 时，所有目标（包括直连地址）都要先完成 Mesh 实例订阅和查询。两个传输器均先订阅再查询，查询失败时释放本次订阅。
 
 初始化失败后，重试间隔从 1 秒起逐次翻倍，最长 30 秒，从每次失败返回时计时。间隔内直接返回最近一次初始化错误，到期后的下一次调用触发重试，并发调用共享结果。初始化成功后复用构建器，`Close` 后禁止再次初始化。该机制不重放业务 RPC，也不改变 RPCX 的 FailMode。
+
+gRPC 的 `SetDefaultDiscovery` 仅在未配置 Discovery 时生效。先直连再注入时，已有构建器仍可处理 `direct://host:port`。如已创建 `direct://实例ID` 客户端，注入后会在后台补建订阅，失败时与前台调用共用 1 至 30 秒的退避，原客户端可原地恢复。只创建过地址直连时，等下一次非地址目标调用 `NewClient` 再初始化。初始化和重试冷却均不阻塞地址直连。内置直连地址要求主机非空且端口为 1 至 65535，非法目标返回 `ErrInvalidArgument`，显式原生 Resolver 可处理自己的格式。没有可用解析器的 `discovery://` 目标返回 `ErrMissingDiscovery`。原生 `ClientConn` 由传输器共享管理，业务关闭它会影响所有持有者。再次调用 `NewClient` 会替换已进入 Shutdown 的连接。构建器每分钟清理一次已关闭的缓存项，保留空闲或暂时断线的连接。
+
+gRPC 在初始化锁外调用 `Watch` 和 `Services`。同一协程从初始化回调再次请求依赖本次初始化的客户端会立即收到错误，其他并发调用共享当次结果。回调不能同步等待其他协程完成同一次初始化。关闭开始后所有目标均拒绝新客户端。并发 `Close` 等待已发布连接清理，同一协程重入关闭直接返回。尚未返回的初始化调用负责释放迟到的订阅。
+
+gRPC 首次订阅和重建订阅时，若推送与初始列表有差异，会重新调用 `Services` 校准，直到两者一致。未提供版本的实现应让 `Services` 返回最新完整列表，并按序推送。Discovery 和 Watcher 也可分别提供 `ServicesWithRevision(context.Context, string)` 和 `NextWithRevision()`，均返回 `([]*registry.ServiceInstance, uint64, error)`。两个方法同时存在时，以同一订阅内单调递增的版本为准，忽略重复及过期事件。
+
+gRPC 监听期间，普通 `Next` 错误在 1 秒后重试。Watcher 意外返回 `ErrWatcherStopped` 时，传输器保留最后一次快照，按 1 至 30 秒的指数退避重新订阅并查询，成功后刷新原有连接的地址。主动关闭会取消重试。
 
 关闭时，传输器先取消初始化，在锁内移除构建器，再在锁外停止订阅并释放连接。自定义 Watcher 的 `Stop` 应及时返回并唤醒阻塞的 `Next`。若 `Stop` 返回错误，传输器保留该错误并继续清理。若 `Stop` 返回成功，传输器最多再等待 1 秒让监听协程退出，超时返回 `context.DeadlineExceeded` 并继续清理。该期限不覆盖 `Stop` 本身或注册中心的同步调用。自定义实现迟到返回的 `Next` 结果会被丢弃。
 
@@ -514,19 +522,29 @@ RPCX 传输器关闭后，已取得的 Due 客户端再调用 `Call` 会返回 `
 
 gRPC 随机、加权轮询和一致性哈希在地址为空或所有连接均失败时，默认返回 `Unavailable`。显式启用 `WaitForReady` 的调用仍等待恢复或上下文结束。
 
-gRPC 加权轮询在地址未变时复用已有连接，并用最新权重重建 Picker。权重移除后回到默认值 1。
+gRPC 的 `WithClientDialOptions` 传入的本地 Resolver 优先于 Due 同名解析器。随机、加权轮询和一致性哈希支持 `Addresses` 与 `Endpoints`，同一 Endpoint 的多个地址按顺序尝试，只计一次权重。单纯重排地址时，已就绪的连接在下一次拨号前应用新顺序。连接属性变化时立即更新 SubConn。优先使用 Endpoint 权重，未指定时取地址中的最大有效权重，缺省为 1。临时解析错误保留已就绪的连接，明确推送空列表仍会移除所有地址。
+
+gRPC 在每批注册快照中只解析一次相同的 Endpoint。按实例 ID 和服务名寻址的解析器共享校验结果。每条订阅首次发送完整地址列表，此后仅在地址、顺序或有效权重变化时推送。上次推送失败时，下一次刷新会重新尝试。
+
+随机、加权轮询和一致性哈希在就绪集合与选址所需的属性不变时复用 Picker。单个就绪实例直接返回。等权轮询使用原子计数器，不等权时按平滑加权算法分配请求。权重变化时复用连接并更新 Picker，移除权重后回到默认值 1。一致性哈希每次查找只计算一次请求键哈希，重建哈希环时复用未变化成员的虚拟节点哈希值。
 
 按服务名或实例 ID 解析时，gRPC 跳过 `rpcx://`，RPCX 跳过 `grpc://`。保留自定义协议和直接指定主机端口的用法。gRPC/RPCX discovery 按每个业务服务独立采用 `Work > Busy > Hang`：没有 Work/Busy 时仍回退 Hang。它与 Node 无状态路由排除 Hang 的规则不同，Hang 不能单独充当 Mesh 的强制流量隔离措施；direct 实例调用也不遵循上述统一选择。
 
-gRPC 和 RPCX 均支持随机、轮询、加权轮询和一致性哈希。gRPC 一致性哈希默认按 RPC FullMethodName。RPCX 一致性哈希按服务、方法和参数的文本表示对当前地址做 Rendezvous 哈希。连接池各客户端使用同一地址快照时，选择结果与地址顺序无关。升级后原有键可能重新分配，业务需确保参数的文本表示稳定。RPCX 默认 Failtry 仍需业务自行保证幂等。
+gRPC 和 RPCX 均支持随机、轮询、加权轮询和一致性哈希。gRPC 一致性哈希可通过 `grpc.WithHashKey(ctx, key)` 按业务键路由，未设置或键为空时按 RPC FullMethodName 路由。RPCX 一致性哈希按服务、方法和参数的文本表示对当前地址做 Rendezvous 哈希。连接池各客户端使用同一地址快照时，选择结果与地址顺序无关。升级后原有键可能重新分配，业务需确保参数的文本表示稳定。RPCX 默认 Failtry 仍需业务自行保证幂等。
 
 ### 10.3 启停与扩展
 
-Mesh Close 切换 Hang、发布状态并执行 Close hooks，没有自身在途 RPC 计数或禁止新请求的统一门禁。Destroy 才注销并停止 server。gRPC 使用 `GracefulStop`，插件内没有强制截止时间；RPCX Shutdown 使用 5 秒 context。Container 的等待期限不能让阻塞函数自动终止。
+Mesh Close 切换 Hang、发布状态并执行 Close hooks，没有自身在途 RPC 计数或禁止新请求的统一门禁。Destroy 才注销并停止 server。gRPC 默认给 `GracefulStop` 5 秒，超时会关闭仍由 gRPC 管理的套接字（含握手中的连接），保留通过 `credentials.ErrConnDispatched` 移交的连接，异步完成原生 `Stop`，并向调用方返回 `context.DeadlineExceeded`。可通过 `WithServerShutdownTimeout` 或 `etc.transport.grpc.server.shutdownTimeout` 调整，非正值恢复无限等待。自定义握手和业务方法仍需自行退出，阻塞的回调可能延迟原生资源回收。原生凭证的移交识别依赖 grpc-go 在握手完成时清除 deadline，并对接管的连接调用 `TagConn`，升级 grpc-go 时须回归混合连接停服测试。RPCX Shutdown 使用 5 秒 context。Container 的等待期限不能让阻塞函数自动终止。
 
 Mesh Destroy 不自动关闭注入的 Registry、Locator、Transporter，Container 的全局清理也未覆盖这些注入对象。应用需统一安排客户端和插件生命周期，尤其不能由单个组件提前关闭其他组件仍在使用的共享实例。
 
-gRPC 提供原生 ServerOption/DialOption 扩展点，可安装认证、deadline、指标和追踪拦截器；默认 recovery 不构成完整生产治理。TLS 需完整配置证书/密钥或客户端 CA/ServerName，不是只填一个参数就启用。
+gRPC 的 `NewServer` 在返回前完成端口绑定，`Start` 复用该监听器。端口占用会在创建时返回错误。即使尚未启动，也应调用 `Stop` 释放端口，已停止后迟到的 `Start` 会直接返回。通配监听地址使用 `WithServerExpose` 选择公网或私网注册地址。
+
+启用限时停服、传入原生 ServerOption 且未使用 Due 服务端证书时，Due 在监听前通过反射只读检查 grpc-go v1.86.0 的 `Server.opts.creds` 是否为空。确认没有凭证时跳过内部连接跟踪用的 StatsHandler，用户注册的统计处理器仍生效。存在原生凭证或无法判断时，Due 先停止尚未监听的原生 Server，再带连接跟踪创建 Server。升级 grpc-go 时需要回归凭证检测、统计回调及混合协议停服测试。
+
+直接调用 `RegisterService` 时，重复方法名、未声明流方向、实现类型不符、重复注册和启动后注册均返回错误。只有不声明 `HandlerType` 的自包含描述符可使用 nil 实现。Mesh 和 Node 仍按自己的启动策略处理注册失败。
+
+gRPC 提供原生 ServerOption/DialOption 扩展点，可安装认证、deadline、指标和追踪拦截器。框架捕获 Unary 和 Stream 业务方法、链式拦截器以及原生 Unary 拦截器中的同步 panic，向客户端返回 `Internal`。原生 `grpc.StreamInterceptor` 在链外执行，需自行处理其自身的 panic，也可使用 `grpc.ChainStreamInterceptor` 接入。业务自行启动的协程需独立处理 panic。TLS 需完整配置证书/密钥或客户端 CA/ServerName，不是只填一个参数就启用。
 
 **业务建议**：Mesh 适合账号查询、配置计算、匹配入口、排行榜查询和通用业务接口。匹配池、排行榜写入等若持有内存状态，仍须设计分片与恢复，不能因为使用 Mesh 就随意重启。
 

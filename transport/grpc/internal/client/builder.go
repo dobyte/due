@@ -12,11 +12,11 @@ import (
 	iresolver "github.com/dobyte/due/transport/grpc/v2/internal/resolver"
 	"github.com/dobyte/due/transport/grpc/v2/internal/resolver/direct"
 	"github.com/dobyte/due/transport/grpc/v2/internal/resolver/discovery"
-	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/def"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/registry"
+	"github.com/dobyte/due/v2/utils/xreflect"
 	"go.uber.org/atomic"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
@@ -26,7 +26,10 @@ import (
 	"google.golang.org/grpc/resolver"
 )
 
-const defaultTimeout = 10 * time.Second
+const (
+	defaultTimeout = 10 * time.Second
+	sweepInterval  = time.Minute
+)
 
 // Options holds the client options.
 type Options struct {
@@ -42,12 +45,14 @@ type Options struct {
 type Builder struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
+	nativeOpts     []grpc.DialOption
 	dialOpts       []grpc.DialOption
 	discoveryOpts  []grpc.DialOption
 	discoveryReady atomic.Bool
 	resolvers      []resolver.Builder
 	sfg            singleflight.Group
 	connections    sync.Map
+	sweepDone      chan struct{}
 	closed         atomic.Bool
 
 	watchMu   sync.Mutex
@@ -94,68 +99,74 @@ func NewBuilder(ctx context.Context, opts *Options) (*Builder, error) {
 		b.dialOpts = append(b.dialOpts, grpc.WithDefaultServiceConfig(`{"loadBalancingConfig": [{"round_robin":{}}]}`))
 	}
 
-	// Both option sets are immutable. User resolvers retain precedence.
+	// grpc-go selects the first local builder with the requested scheme.
+	b.dialOpts = append(b.dialOpts, opts.DialOpts...)
+	b.nativeOpts = b.dialOpts
 	b.discoveryOpts = append([]grpc.DialOption(nil), b.dialOpts...)
 	b.discoveryOpts = append(b.discoveryOpts, grpc.WithResolvers(b.resolvers...))
-	b.discoveryOpts = append(b.discoveryOpts, opts.DialOpts...)
 	b.dialOpts = append(b.dialOpts, grpc.WithResolvers(b.resolvers[0]))
-	b.dialOpts = append(b.dialOpts, opts.DialOpts...)
 
-	if err := b.StartDiscovery(opts.Discovery); err != nil {
-		b.cancel()
-		return nil, err
-	}
-
+	b.sweepDone = make(chan struct{})
+	go b.sweep()
 	return b, nil
 }
 
-// StartDiscovery is serialized with initialization and Close by the transporter.
-// On failure the same builder can be retried without dropping direct connections.
-func (b *Builder) StartDiscovery(d registry.Discovery) error {
-	if d == nil {
-		return nil
+// A target may never be requested again after a rollout. Drop only terminal
+// channels. An idle or disconnected channel can still have active owners.
+func (b *Builder) sweep() {
+	defer close(b.sweepDone)
+	ticker := time.NewTicker(sweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-ticker.C:
+			b.connections.Range(func(key, value any) bool {
+				if value.(*grpc.ClientConn).GetState() == connectivity.Shutdown {
+					b.connections.CompareAndDelete(key, value)
+				}
+				return true
+			})
+		}
 	}
-	w, instances, err := b.subscribe(d)
+}
+
+// DiscoveryReady reports whether the initial snapshot was installed.
+func (b *Builder) DiscoveryReady() bool { return b.discoveryReady.Load() }
+
+// StartDiscovery returns an unattached watcher to the caller for cleanup on
+// failure. Close can run concurrently with both registry calls.
+func (b *Builder) StartDiscovery(d registry.Discovery) (registry.Watcher, error) {
+	if xreflect.IsNil(d) {
+		return nil, nil
+	}
+	w, snapshot, err := b.subscribe(d)
 	if err != nil {
-		return err
+		return w, err
 	}
 
+	if b.ctx.Err() != nil {
+		return w, errors.ErrClientClosed
+	}
+	b.updateInstances(snapshot.instances)
+	b.watchMu.Lock()
+	defer b.watchMu.Unlock()
+	if b.ctx.Err() != nil || b.closed.Load() {
+		return w, errors.ErrClientClosed
+	}
 	b.watcher = w
 	b.watchDone = make(chan struct{})
-	b.updateInstances(instances)
 	b.discoveryReady.Store(true)
-	go b.watch(d, w)
-	return nil
+	go b.watch(d, w, snapshot)
+	return nil, nil
 }
 
-func (b *Builder) subscribe(d registry.Discovery) (registry.Watcher, []*registry.ServiceInstance, error) {
-	ctx, cancel := context.WithTimeout(b.ctx, defaultTimeout)
-	instances, err := d.Services(ctx, cluster.Mesh.String())
-	cancel()
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := b.ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-
-	ctx, cancel = context.WithTimeout(b.ctx, defaultTimeout)
-	w, err := d.Watch(ctx, cluster.Mesh.String())
-	cancel()
-	if err != nil {
-		return nil, nil, err
-	}
-	if w == nil {
-		return nil, nil, errors.ErrWatcherStopped
-	}
-	return w, instances, nil
-}
-
-func (b *Builder) watch(d registry.Discovery, w registry.Watcher) {
+func (b *Builder) watch(d registry.Discovery, w registry.Watcher, snapshot *watchSnapshot) {
 	defer close(b.watchDone)
 	delay := time.Second
 	for b.ctx.Err() == nil {
-		instances, err := w.Next()
+		instances, err := snapshot.next(b, d, w)
 		if b.ctx.Err() != nil {
 			return
 		}
@@ -183,8 +194,13 @@ func (b *Builder) watch(d registry.Discovery, w registry.Watcher) {
 				return
 			}
 			delay = min(2*delay, 30*time.Second)
-			w, instances, err = b.subscribe(d)
+			w, snapshot, err = b.subscribe(d)
 			if err != nil {
+				if w != nil {
+					if stopErr := w.Stop(); stopErr != nil {
+						log.Warnf("stop grpc watcher after failed query: %v", stopErr)
+					}
+				}
 				continue
 			}
 			b.watchMu.Lock()
@@ -195,7 +211,7 @@ func (b *Builder) watch(d registry.Discovery, w registry.Watcher) {
 			}
 			b.watcher = w
 			b.watchMu.Unlock()
-			b.updateInstances(instances)
+			b.updateInstances(snapshot.instances)
 			break
 		}
 	}
@@ -220,8 +236,9 @@ func (b *Builder) takeWatcher() registry.Watcher {
 
 // updateInstances updates the service instances.
 func (b *Builder) updateInstances(instances []*registry.ServiceInstance) {
+	parsed := iresolver.ParseInstances(instances)
 	for _, r := range b.resolvers {
-		r.(iresolver.Builder).UpdateStates(instances)
+		r.(iresolver.Builder).UpdateParsed(parsed)
 	}
 }
 
@@ -244,7 +261,7 @@ func (b *Builder) cached(target string) *grpc.ClientConn {
 // A connection for the same target is cached and reused, and singleflight prevents concurrent
 // duplicate connection attempts.
 func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
-	if b.closed.Load() {
+	if b.closed.Load() || b.ctx.Err() != nil {
 		return nil, errors.ErrClientClosed
 	}
 
@@ -253,7 +270,7 @@ func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
 	}
 
 	c, err, _ := b.sfg.Do(target, func() (any, error) {
-		if b.closed.Load() {
+		if b.closed.Load() || b.ctx.Err() != nil {
 			return nil, errors.ErrClientClosed
 		}
 		// A previous flight may have finished since the first cache lookup.
@@ -265,6 +282,12 @@ func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
 		if b.discoveryReady.Load() {
 			opts = b.discoveryOpts
 		}
+		// Invalid Due syntax may still belong to an explicit native resolver.
+		// Omit our local builder and reject implicit DNS fallback.
+		scheme, valid := targetScheme(target)
+		if !valid {
+			opts = b.nativeOpts
+		}
 		cc, err := grpc.NewClient(target, opts...)
 		if err != nil {
 			return nil, err
@@ -272,16 +295,20 @@ func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
 
 		// Preserve explicitly supplied native resolvers, but reject gRPC's
 		// implicit DNS fallback for an unconfigured discovery target.
-		if strings.HasPrefix(target, "discovery://") && !strings.HasPrefix(cc.CanonicalTarget(), "discovery:") {
+		if (scheme == "direct" || !valid) && !strings.HasPrefix(cc.CanonicalTarget(), scheme+":") {
+			_ = cc.Close()
+			return nil, errors.ErrInvalidArgument
+		}
+		if scheme == "discovery" && !strings.HasPrefix(cc.CanonicalTarget(), "discovery:") {
 			_ = cc.Close()
 			return nil, errors.ErrMissingDiscovery
 		}
 		b.connections.Store(target, cc)
 
 		// Prevent storing an already-closed connection when Close and Build run concurrently.
-		if b.closed.Load() {
+		if b.closed.Load() || b.ctx.Err() != nil {
 			_ = cc.Close()
-			b.connections.Delete(target)
+			b.connections.CompareAndDelete(target, cc)
 			return nil, errors.ErrClientClosed
 		}
 
@@ -305,15 +332,24 @@ func (b *Builder) Close() error {
 		b.cancel()
 	}
 
-	var firstErr error
+	if b.sweepDone != nil {
+		<-b.sweepDone
+	}
+
 	// A failed Stop may leave Next blocked. Never hold up connection cleanup on it.
-	if b.watchDone != nil {
+	b.watchMu.Lock()
+	var (
+		firstErr error
+		done     = b.watchDone
+	)
+	b.watchMu.Unlock()
+	if done != nil {
 		if w := b.takeWatcher(); w != nil {
 			firstErr = w.Stop()
 		}
 		if firstErr == nil {
 			select {
-			case <-b.watchDone:
+			case <-done:
 			case <-time.After(time.Second):
 				firstErr = context.DeadlineExceeded
 			}

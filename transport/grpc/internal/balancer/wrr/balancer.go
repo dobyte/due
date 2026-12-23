@@ -2,7 +2,9 @@ package wrr
 
 import (
 	"sync"
+	"sync/atomic"
 
+	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/backend"
 	"github.com/dobyte/due/v2/errors"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
@@ -11,7 +13,7 @@ import (
 
 // WeightAttrKey is the attribute key for the service instance weight, attached to the address by
 // the resolver.
-const WeightAttrKey = "weight"
+const WeightAttrKey = backend.WeightAttrKey
 
 var _ balancer.Balancer = &Balancer{}
 
@@ -22,7 +24,7 @@ var _ balancer.Balancer = &Balancer{}
 type Balancer struct {
 	cc       balancer.ClientConn
 	opts     balancer.BuildOptions
-	subConns map[balancer.SubConn]resolver.Address
+	subConns map[balancer.SubConn]backend.Route
 	scStates map[balancer.SubConn]connectivity.State
 	cse      balancer.ConnectivityStateEvaluator
 	picker   balancer.Picker
@@ -37,51 +39,21 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	pending := make(map[string]resolver.Address, len(s.ResolverState.Addresses))
-	for _, addr := range s.ResolverState.Addresses {
-		if _, exists := pending[addr.Addr]; !exists {
-			pending[addr.Addr] = addr
-		}
-	}
-
-	for sc, addr := range b.subConns {
-		if current, ok := pending[addr.Addr]; ok {
-			// Weight belongs to the picker. Keep the ready connection and
-			// rebuild the picker below using the latest resolver attributes.
-			b.subConns[sc] = current
-			delete(pending, addr.Addr)
-			continue
-		}
-		b.cse.RecordTransition(b.scStates[sc], connectivity.Shutdown)
-		sc.Shutdown()
-		delete(b.subConns, sc)
-		delete(b.scStates, sc)
-	}
-
-	for _, addr := range s.ResolverState.Addresses {
-		if _, ok := pending[addr.Addr]; !ok {
-			continue
-		}
-		sc, err := b.cc.NewSubConn([]resolver.Address{addr}, balancer.NewSubConnOptions{})
-		if err != nil {
-			continue
-		}
-
-		delete(pending, addr.Addr)
-		b.subConns[sc] = addr
-		b.scStates[sc] = connectivity.Idle
-		b.cse.RecordTransition(connectivity.Shutdown, connectivity.Idle)
-		sc.Connect()
-	}
-
-	b.updatePicker()
-
-	b.cc.UpdateState(balancer.State{
-		ConnectivityState: b.cse.CurrentState(),
-		Picker:            b.picker,
-	})
+	backend.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
+	b.publishPicker()
 
 	return nil
+}
+
+// Only an unchanged Ready picker may suppress publication. In particular a
+// resolver error must not mask recovery to Connecting or an empty update.
+func (b *Balancer) publishPicker() {
+	previous := b.picker
+	b.updatePicker()
+	if previous == b.picker && b.cse.CurrentState() == connectivity.Ready {
+		return
+	}
+	b.cc.UpdateState(balancer.State{ConnectivityState: b.cse.CurrentState(), Picker: b.picker})
 }
 
 func (b *Balancer) updatePicker() {
@@ -102,7 +74,7 @@ func (b *Balancer) updatePicker() {
 		if b.scStates[sc] == connectivity.Ready {
 			readyConns = append(readyConns, &weightedSubConn{
 				sc:     sc,
-				weight: getWeight(addr),
+				weight: endpointWeight(addr.Endpoint),
 			})
 		}
 	}
@@ -112,22 +84,16 @@ func (b *Balancer) updatePicker() {
 		return
 	}
 
-	b.picker = &Picker{subConns: readyConns}
+	b.picker = newPicker(readyConns)
 }
 
 func (b *Balancer) sameReadySet(p *Picker) bool {
-	var count int
-	for _, state := range b.scStates {
-		if state == connectivity.Ready {
-			count++
-		}
-	}
-	if count != len(p.subConns) {
+	if backend.ReadyCount(b.scStates) != len(p.subConns) {
 		return false
 	}
 	// sc and weight are immutable. Only Pick touches currentWeight.
 	for _, entry := range p.subConns {
-		if b.scStates[entry.sc] != connectivity.Ready || getWeight(b.subConns[entry.sc]) != entry.weight {
+		if b.scStates[entry.sc] != connectivity.Ready || endpointWeight(b.subConns[entry.sc].Endpoint) != entry.weight {
 			return false
 		}
 	}
@@ -138,6 +104,11 @@ func (b *Balancer) ResolverError(err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	// A failed lookup does not withdraw the last usable snapshot. An
+	// explicit empty update still removes all SubConns through Sync.
+	if b.cse.CurrentState() == connectivity.Ready {
+		return
+	}
 	b.picker = &Picker{err: err}
 	b.cc.UpdateState(balancer.State{
 		ConnectivityState: connectivity.TransientFailure,
@@ -153,31 +124,9 @@ func (b *Balancer) UpdateSubConnState(sc balancer.SubConn, state balancer.SubCon
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if _, ok := b.subConns[sc]; !ok {
-		return
+	if backend.Transition(sc, state.ConnectivityState, b.subConns, b.scStates, &b.cse) {
+		b.publishPicker()
 	}
-
-	oldState := b.scStates[sc]
-	b.scStates[sc] = state.ConnectivityState
-
-	switch state.ConnectivityState {
-	case connectivity.Idle:
-		sc.Connect()
-	case connectivity.Shutdown:
-		delete(b.subConns, sc)
-		delete(b.scStates, sc)
-	}
-
-	if oldState != state.ConnectivityState {
-		b.cse.RecordTransition(oldState, state.ConnectivityState)
-	}
-
-	b.updatePicker()
-
-	b.cc.UpdateState(balancer.State{
-		ConnectivityState: b.cse.CurrentState(),
-		Picker:            b.picker,
-	})
 }
 
 // Close closes the load balancer, shuts down all sub-connections and clears its state.
@@ -201,14 +150,32 @@ func (b *Balancer) ExitIdle() {
 
 	for sc, state := range b.scStates {
 		if state == connectivity.Idle {
-			sc.Connect()
+			backend.Connect(sc, b.subConns)
 		}
 	}
+}
+
+// Endpoint attributes take precedence. Legacy resolvers may attach a weight
+// to just one address. Resolve conflicts independently of the dial order.
+func endpointWeight(ep resolver.Endpoint) int {
+	if w, ok := ep.Attributes.Value(WeightAttrKey).(uint32); ok {
+		return max(1, int(w))
+	}
+	weight := 1
+	for _, addr := range ep.Addresses {
+		weight = max(weight, getWeight(addr))
+	}
+	return weight
 }
 
 // getWeight reads the service instance weight from the address attributes, defaulting to 1 when it
 // is unset or missing.
 func getWeight(addr resolver.Address) int {
+	if addr.BalancerAttributes != nil {
+		if v, ok := addr.BalancerAttributes.Value(WeightAttrKey).(uint32); ok && v > 0 {
+			return int(v)
+		}
+	}
 	if addr.Attributes != nil {
 		if v, ok := addr.Attributes.Value(WeightAttrKey).(uint32); ok && v > 0 {
 			return int(v)
@@ -229,15 +196,29 @@ type weightedSubConn struct {
 type Picker struct {
 	subConns []*weightedSubConn
 	err      error
+	equal    bool
+	next     atomic.Uint64
+	total    int
 	mu       sync.Mutex
+}
+
+// With equal weights the smooth algorithm visits the entries in slice order.
+func newPicker(entries []*weightedSubConn) *Picker {
+	p := &Picker{subConns: entries, equal: true}
+	for _, entry := range entries {
+		p.total += entry.weight
+		if entry.weight != entries[0].weight {
+			p.equal = false
+		}
+	}
+	return p
 }
 
 var _ balancer.Picker = &Picker{}
 
 // Pick selects a target sub-connection.
 //
-// It uses the smooth weighted round-robin algorithm and each time selects the sub-connection with
-// the largest current dynamic weight.
+// Equal weights rotate without taking the smooth weighted round-robin lock.
 func (p *Picker) Pick(_ balancer.PickInfo) (balancer.PickResult, error) {
 	if p.err != nil {
 		return balancer.PickResult{}, p.err
@@ -247,23 +228,24 @@ func (p *Picker) Pick(_ balancer.PickInfo) (balancer.PickResult, error) {
 		return balancer.PickResult{}, balancer.ErrNoSubConnAvailable
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	if len(p.subConns) == 1 {
+		return balancer.PickResult{SubConn: p.subConns[0].sc}, nil
+	}
+	if p.equal {
+		idx := (p.next.Add(1) - 1) % uint64(len(p.subConns))
+		return balancer.PickResult{SubConn: p.subConns[idx].sc}, nil
+	}
 
-	// Smooth weighted round-robin: select the sub-connection with the largest current dynamic
-	// weight each time.
-	var (
-		best  *weightedSubConn
-		total int
-	)
+	p.mu.Lock()
+	var best *weightedSubConn
 	for _, sc := range p.subConns {
 		sc.currentWeight += sc.weight
-		total += sc.weight
 		if best == nil || sc.currentWeight > best.currentWeight {
 			best = sc
 		}
 	}
-	best.currentWeight -= total
+	best.currentWeight -= p.total
+	p.mu.Unlock()
 
 	return balancer.PickResult{SubConn: best.sc}, nil
 }

@@ -4,6 +4,7 @@ package grpc
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/registry"
 	"github.com/dobyte/due/v2/transport"
+	"github.com/dobyte/due/v2/utils/xreflect"
+	"github.com/petermattis/goid"
 	"go.uber.org/atomic"
 )
 
@@ -29,12 +32,24 @@ type Transporter struct {
 	cancel  context.CancelFunc
 	builder atomic.Pointer[client.Builder]
 
-	// Serialize initialization across targets. Successful calls only load builder.
-	initMu      sync.Mutex
-	unpublished *client.Builder // Pending discovery setup or cleanup after cancellation.
-	initErr     error
-	retryAt     time.Time
-	retryDelay  time.Duration
+	// Only bookkeeping runs under initMu. Discovery callbacks may reenter.
+	initMu           sync.Mutex
+	pendingDiscovery atomic.Bool
+	initializing     *initRound
+	closing          *initRound
+	waitingID        bool
+	recovering       bool
+	initErr          error
+	retryAt          time.Time
+	retryDelay       time.Duration
+}
+
+// The public API has no context argument for identifying synchronous reentry.
+// Only the slow initialization and shutdown paths need an owner.
+type initRound struct {
+	owner int64
+	done  chan struct{}
+	err   error
 }
 
 // NewTransporter returns a new transporter configured with the given options.
@@ -54,23 +69,28 @@ func (t *Transporter) Name() string {
 }
 
 // SetDefaultDiscovery sets discovery if none was configured. After a direct
-// dial, the next NewClient initializes discovery without closing live connections.
+// dial, pending instance IDs trigger discovery automatically. Otherwise the
+// next non-literal target initializes discovery without interrupting direct dials.
 func (t *Transporter) SetDefaultDiscovery(discovery registry.Discovery) {
-	if discovery == nil {
+	if xreflect.IsNil(discovery) {
 		return
 	}
 	t.initMu.Lock()
 	defer t.initMu.Unlock()
-	if t.ctx.Err() != nil || t.opts.client.Discovery != nil {
+	if t.ctx.Err() != nil || !xreflect.IsNil(t.opts.client.Discovery) {
 		return
 	}
 	t.opts.client.Discovery = discovery
-	// The next NewClient initializes discovery under the same retry policy.
-	// Keep the existing builder and its live connections throughout.
-	t.unpublished = t.builder.Swap(nil)
+	// Keep the original builder published so literal addresses need not
+	// wait for a slow discovery call or its retry cooldown.
+	t.pendingDiscovery.Store(t.builder.Load() != nil)
+	if t.waitingID {
+		t.startRecoveryLocked()
+	}
 }
 
-// NewServer creates a microservice server.
+// NewServer binds the listening socket and returns a microservice server.
+// Call Stop even if Start is never called to release the reserved address.
 func (t *Transporter) NewServer() (transport.Server, error) {
 	return server.NewServer(&t.opts.server)
 }
@@ -85,8 +105,11 @@ func (t *Transporter) NewServer() (transport.Server, error) {
 //	direct://711baf8d-8a06-11ef-b7df-f4f19e1f0070   direct connection by instance ID
 //	discovery://service_name                        service discovery by service name
 func (t *Transporter) NewClient(target string) (transport.Client, error) {
+	if t.ctx.Err() != nil {
+		return nil, errors.ErrClientClosed
+	}
 	b := t.builder.Load()
-	if b == nil {
+	for b == nil || (t.pendingDiscovery.Load() && !client.LiteralTarget(target)) {
 		var err error
 		if b, err = t.initBuilder(); err != nil {
 			return nil, err
@@ -98,24 +121,67 @@ func (t *Transporter) NewClient(target string) (transport.Client, error) {
 		return nil, err
 	}
 
+	if !b.DiscoveryReady() && client.InstanceTarget(target) {
+		t.initMu.Lock()
+		t.waitingID = true
+		if t.pendingDiscovery.Load() {
+			t.startRecoveryLocked()
+		}
+		t.initMu.Unlock()
+	}
+	if t.ctx.Err() != nil {
+		return nil, errors.ErrClientClosed
+	}
 	return client.NewClient(cc), nil
 }
 
-// Close cancels pending initialization and permanently closes the client side of the transporter.
+// A caller may keep using an instance client without calling NewClient again.
+// Share the normal retry window with foreground calls. Close cancels both.
+func (t *Transporter) startRecoveryLocked() {
+	if t.recovering || t.ctx.Err() != nil {
+		return
+	}
+	t.recovering = true
+	go func() {
+		for t.ctx.Err() == nil {
+			if _, err := t.initBuilder(); err == nil {
+				return
+			}
+			t.initMu.Lock()
+			delay := time.Until(t.retryAt)
+			t.initMu.Unlock()
+			select {
+			case <-t.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+		}
+	}()
+}
+
+// Close cancels initialization and closes published connections. A discovery
+// callback can itself call Close, so its caller owns any late result.
 func (t *Transporter) Close() error {
-	if t.cancel == nil || t.ctx.Err() != nil {
+	if t.cancel == nil {
 		return nil
 	}
-	t.cancel()
 	t.initMu.Lock()
-	b := t.builder.Swap(nil)
-	if b == nil {
-		b = t.unpublished
+	if r := t.closing; r != nil {
+		t.initMu.Unlock()
+		if r.owner != goid.Get() {
+			<-r.done
+		}
+		return nil
 	}
-	t.unpublished = nil
+	var (
+		b *client.Builder
+		r = &initRound{owner: goid.Get(), done: make(chan struct{})}
+	)
+	t.closing = r
+	t.cancel()
+	b = t.builder.Swap(nil)
 	t.initMu.Unlock()
-
-	// Stop and connection callbacks may call NewClient on this transporter.
+	defer close(r.done)
 	if b != nil {
 		return b.Close()
 	}
@@ -123,47 +189,89 @@ func (t *Transporter) Close() error {
 }
 
 func (t *Transporter) initBuilder() (*client.Builder, error) {
-	// A cancelled discovery call may still be unwinding under initMu.
-	if t.ctx.Err() != nil {
-		return nil, errors.ErrClientClosed
-	}
 	t.initMu.Lock()
-	defer t.initMu.Unlock()
-
 	if t.ctx.Err() != nil {
+		t.initMu.Unlock()
 		return nil, errors.ErrClientClosed
 	}
-	if b := t.builder.Load(); b != nil {
+	var (
+		err    error
+		failed registry.Watcher
+		r      *initRound
+		opts   client.Options
+		b      = t.builder.Load()
+		fresh  = b == nil
+	)
+	if !fresh && !t.pendingDiscovery.Load() {
+		t.initMu.Unlock()
 		return b, nil
 	}
-	if t.initErr != nil && time.Now().Before(t.retryAt) {
-		return nil, t.initErr
-	}
-
-	var (
-		err error
-		b   = t.unpublished
-	)
-	if b == nil {
-		b, err = client.NewBuilder(t.ctx, &t.opts.client)
-	} else {
-		err = b.StartDiscovery(t.opts.client.Discovery)
-	}
-	if t.ctx.Err() != nil {
-		t.unpublished = b
+	if r := t.initializing; r != nil {
+		t.initMu.Unlock()
+		if r.owner == goid.Get() {
+			return nil, errors.New("recursive grpc client initialization")
+		}
+		select {
+		case <-r.done:
+			if r.err != nil {
+				return nil, r.err
+			}
+			if ready := t.builder.Load(); ready != nil {
+				return ready, nil
+			}
+		case <-t.ctx.Done():
+		}
 		return nil, errors.ErrClientClosed
 	}
-	if err != nil {
-		t.initErr = err
-		// Measure from completion so a slow failed attempt still gets a full cooldown.
-		t.retryDelay = min(maxRetryDelay, max(initialRetryDelay, 2*t.retryDelay))
-		t.retryAt = time.Now().Add(t.retryDelay)
+	if t.initErr != nil && time.Now().Before(t.retryAt) {
+		err := t.initErr
+		t.initMu.Unlock()
 		return nil, err
 	}
 
-	t.initErr = nil
-	t.retryDelay = 0
-	t.unpublished = nil
-	t.builder.Store(b)
+	r = &initRound{owner: goid.Get(), done: make(chan struct{})}
+	opts = t.opts.client
+	t.initializing = r
+	t.initMu.Unlock()
+
+	if fresh {
+		b, err = client.NewBuilder(t.ctx, &opts)
+	}
+	if err == nil {
+		failed, err = b.StartDiscovery(opts.Discovery)
+	}
+
+	t.initMu.Lock()
+	switch {
+	case t.ctx.Err() != nil:
+		err = errors.ErrClientClosed
+	case err != nil:
+		t.initErr = err
+		t.retryDelay = min(maxRetryDelay, max(initialRetryDelay, 2*t.retryDelay))
+		t.retryAt = time.Now().Add(t.retryDelay)
+	default:
+		t.initErr = nil
+		t.retryDelay = 0
+		// SetDefaultDiscovery may have raced with the first builder creation.
+		// Publish the pending bit before exposing a direct-only builder.
+		t.pendingDiscovery.Store(!b.DiscoveryReady() && !xreflect.IsNil(t.opts.client.Discovery))
+		t.builder.Store(b)
+	}
+	r.err = err
+	t.initializing = nil
+	close(r.done)
+	t.initMu.Unlock()
+
+	if err != nil {
+		if fresh && b != nil {
+			_ = b.Close()
+		}
+		if failed != nil {
+			if stopErr := failed.Stop(); stopErr != nil {
+				return nil, fmt.Errorf("%w (stop watcher: %w)", err, stopErr)
+			}
+		}
+		return nil, err
+	}
 	return b, nil
 }

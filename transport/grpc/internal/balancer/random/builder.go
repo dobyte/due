@@ -1,9 +1,9 @@
 package random
 
 import (
+	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/backend"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/resolver"
 )
 
 // Name is the load balancer name.
@@ -24,7 +24,7 @@ func (b *Builder) Build(cc balancer.ClientConn, opts balancer.BuildOptions) bala
 	return &Balancer{
 		cc:       cc,
 		opts:     opts,
-		subConns: make(map[balancer.SubConn]resolver.Address),
+		subConns: make(map[balancer.SubConn]backend.Route),
 		scStates: make(map[balancer.SubConn]connectivity.State),
 	}
 }

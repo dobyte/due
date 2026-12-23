@@ -22,17 +22,19 @@ func NewClient(cc *grpc.ClientConn) *Client {
 // It builds the full invocation path from service and method, and passes through any
 // grpc.CallOption.
 func (c *Client) Call(ctx context.Context, service, method string, args any, reply any, opts ...any) error {
-	path := ""
-
-	if service != "" {
-		path += "/" + service
+	var (
+		path    string
+		options = make([]grpc.CallOption, 0, len(opts))
+	)
+	switch {
+	case service != "" && method != "":
+		path = "/" + service + "/" + method
+	case service != "":
+		path = "/" + service
+	case method != "":
+		path = "/" + method
 	}
 
-	if method != "" {
-		path += "/" + method
-	}
-
-	options := make([]grpc.CallOption, 0, len(opts))
 	for _, opt := range opts {
 		if o, ok := opt.(grpc.CallOption); ok {
 			options = append(options, o)

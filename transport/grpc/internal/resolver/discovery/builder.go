@@ -52,69 +52,46 @@ func (b *Builder) Scheme() string {
 // It groups instances by state (work/busy/hang), pushes the most available group first, and
 // attaches the instance weight to the address attributes for weighted load balancing.
 func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
+	b.UpdateParsed(iresolver.ParseInstances(instances))
+}
+
+func (b *Builder) UpdateParsed(instances []iresolver.Instance) {
+	// Select the highest available tier independently per service, retaining
+	// registry order within that tier. A better tier replaces the whole list.
 	var (
-		states     map[string]*resolver.State
-		workStates = make(map[string]*resolver.State, len(instances))
-		busyStates = make(map[string]*resolver.State, len(instances))
-		hangStates = make(map[string]*resolver.State, len(instances))
+		states     = make(map[string]*resolver.State, len(instances))
+		priorities = make(map[string]int, len(instances))
 	)
-
 	for _, instance := range instances {
-		if instance == nil {
-			continue
-		}
-		address, ok := iresolver.InstanceAddress(instance.Endpoint)
-		if !ok {
-			continue
-		}
-
+		var (
+			priority int
+			addr     = resolver.Address{Addr: instance.Address}
+		)
 		switch instance.State {
 		case cluster.Work.String():
-			states = workStates
+			priority = 3
 		case cluster.Busy.String():
-			states = busyStates
+			priority = 2
 		case cluster.Hang.String():
-			states = hangStates
+			priority = 1
 		default:
 			continue
 		}
 
 		for _, service := range instance.Services {
-			addr := resolver.Address{
-				Addr:       address,
-				Attributes: attributes.New(wrr.WeightAttrKey, uint32(max(1, instance.Weight))),
+			if priorities[service] > priority {
+				continue
 			}
-
-			if state, ok := states[service]; ok {
-				state.Addresses = append(state.Addresses, addr)
-			} else {
-				states[service] = &resolver.State{Addresses: []resolver.Address{addr}}
+			if addr.Attributes == nil {
+				// Attributes are immutable and shared by this instance's services.
+				addr.Attributes = attributes.New(wrr.WeightAttrKey, uint32(max(1, instance.Weight)))
 			}
-		}
-	}
-
-	// Collect all business service names that appear in any of the three tiers.
-	services := make(map[string]struct{}, len(workStates)+len(busyStates)+len(hangStates))
-	for service := range workStates {
-		services[service] = struct{}{}
-	}
-	for service := range busyStates {
-		services[service] = struct{}{}
-	}
-	for service := range hangStates {
-		services[service] = struct{}{}
-	}
-
-	// Select the priority independently per service: Work > Busy > Hang.
-	states = make(map[string]*resolver.State, len(services))
-	for service := range services {
-		switch {
-		case workStates[service] != nil:
-			states[service] = workStates[service]
-		case busyStates[service] != nil:
-			states[service] = busyStates[service]
-		case hangStates[service] != nil:
-			states[service] = hangStates[service]
+			if priorities[service] < priority {
+				priorities[service] = priority
+				states[service] = &resolver.State{}
+			}
+			state := states[service]
+			state.Addresses = append(state.Addresses, addr)
 		}
 	}
 

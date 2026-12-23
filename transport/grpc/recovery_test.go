@@ -2,6 +2,7 @@ package grpc_test
 
 import (
 	"context"
+	"net"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -11,7 +12,11 @@ import (
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/registry"
 	grpcapi "google.golang.org/grpc"
+	"google.golang.org/grpc/attributes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/resolver/manual"
 )
 
@@ -96,11 +101,19 @@ func TestLateDiscoveryRetry(t *testing.T) {
 		defer tr.Close()
 		direct := connection(t, tr, "direct://127.0.0.1:8000")
 		tr.SetDefaultDiscovery(d)
-		for range 2 {
-			if _, err := tr.NewClient("discovery://assets"); err != context.DeadlineExceeded {
-				t.Fatalf("retry: %v", err)
-			}
-			d.listErr = nil
+		if _, err := tr.NewClient("discovery://assets"); err != context.DeadlineExceeded {
+			t.Fatal(err)
+		}
+		if d.watcher.stopCalls.Load() != 1 {
+			t.Fatal("failed query retained watcher")
+		}
+		d.listErr = nil
+		d.watcher = newMockWatcher()
+		if direct != connection(t, tr, "direct://127.0.0.1:8000") {
+			t.Fatal("cooldown interrupted direct dial")
+		}
+		if _, err := tr.NewClient("direct://assets-id"); err != context.DeadlineExceeded {
+			t.Fatalf("instance ID skipped discovery: %v", err)
 		}
 		time.Sleep(time.Second)
 		checkConcurrentRetry(t, tr)
@@ -168,7 +181,7 @@ func TestWatcherRecoveryAndCancellation(t *testing.T) {
 			if !duringBackoff {
 				time.Sleep(2 * time.Second)
 				synctest.Wait()
-				if d.watches.Load() != 3 || d.services.Load() != 3 || cc != connection(t, tr, "discovery://health") {
+				if d.watches.Load() != 3 || d.services.Load() != 2 || cc != connection(t, tr, "discovery://health") {
 					t.Fatal("failed to refresh discovery in place")
 				}
 			}
@@ -182,6 +195,199 @@ func TestWatcherRecoveryAndCancellation(t *testing.T) {
 				}
 			} else if d.watches.Load() != 3 || d.replacement.stopCalls.Load() != 1 {
 				t.Fatal("replacement watcher not closed exactly once")
+			}
+		})
+	}
+}
+
+// Only changes occurring after subscription are signaled. The instance
+// becomes available precisely when the watch is established.
+type edgeDiscovery struct {
+	*mockDiscovery
+	addr string
+}
+
+func (d *edgeDiscovery) Services(context.Context, string) ([]*registry.ServiceInstance, error) {
+	if d.watches.Load() == 0 {
+		return nil, nil
+	}
+	return []*registry.ServiceInstance{{ID: "one", Endpoint: "grpc://" + d.addr, State: "work", Services: []string{"health"}}}, nil
+}
+
+func TestSubscriptionBeforeSnapshot(t *testing.T) {
+	s, _ := healthServer(t, health.NewServer())
+	d := &edgeDiscovery{mockDiscovery: &mockDiscovery{watcher: newMockWatcher()}, addr: s.Addr()}
+	tr := grpc.NewTransporter(grpc.WithClientDiscovery(d))
+	defer tr.Close()
+	if err := checkHealth(t, connection(t, tr, "discovery://health")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type failedQuery struct{ *stopDiscovery }
+
+func (*failedQuery) Services(context.Context, string) ([]*registry.ServiceInstance, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestFailedQueryCleanupReentersClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &failedQuery{stopDiscovery: &stopDiscovery{}}
+		tr := grpc.NewTransporter(grpc.WithClientDiscovery(d))
+		defer tr.Close()
+		stopped := false
+		d.stop = func() error {
+			stopped = true
+			if _, err := tr.NewClient("discovery://other"); err != context.DeadlineExceeded {
+				t.Fatal(err)
+			}
+			return nil
+		}
+		if _, err := tr.NewClient("discovery://health"); err != context.DeadlineExceeded || !stopped {
+			t.Fatalf("err=%v stopped=%t", err, stopped)
+		}
+	})
+}
+
+func TestTypedNilWatch(t *testing.T) {
+	tr := grpc.NewTransporter(grpc.WithClientDiscovery(&mockDiscovery{}))
+	defer tr.Close()
+	if _, err := tr.NewClient("discovery://health"); !errors.Is(err, errors.ErrWatcherStopped) {
+		t.Fatalf("invalid watcher: %v", err)
+	}
+}
+
+func TestExplicitResolverPrecedence(t *testing.T) {
+	s, _ := healthServer(t, health.NewServer())
+	for _, scheme := range []string{"discovery", "direct"} {
+		r := manual.NewBuilderWithScheme(scheme)
+		r.InitialState(resolver.State{Addresses: []resolver.Address{{Addr: s.Addr()}}})
+		tr := grpc.NewTransporter(grpc.WithClientDiscovery(&mockDiscovery{watcher: newMockWatcher()}), grpc.WithClientDialOptions(grpcapi.WithResolvers(r), grpcapi.WithNoProxy()))
+		err := checkHealth(t, connection(t, tr, scheme+"://health"))
+		tr.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", scheme, err)
+		}
+	}
+}
+
+func TestNativeEndpointFallback(t *testing.T) {
+	s, _ := healthServer(t, health.NewServer())
+	dial := func(ctx context.Context, addr string) (net.Conn, error) {
+		if addr != s.Addr() {
+			return nil, errors.ErrNotFoundEndpoint
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	for _, mode := range []grpc.Dispatch{grpc.Random, grpc.WeightedRoundRobin, grpc.ConsistentHash} {
+		t.Run(string(mode), func(t *testing.T) {
+			r := manual.NewBuilderWithScheme("manual")
+			r.InitialState(resolver.State{Endpoints: []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: "offline"}, {Addr: s.Addr()}}}}})
+			tr := grpc.NewTransporter(grpc.WithClientDispatch(mode), grpc.WithClientDialOptions(grpcapi.WithResolvers(r), grpcapi.WithContextDialer(dial)))
+			defer tr.Close()
+			if err := checkHealth(t, connection(t, tr, "manual:///health")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDirectAddressDuringDiscoverySetup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const addr = "direct://[::1]:8000"
+		var (
+			d      = &blockingDiscovery{mockDiscovery: mockDiscovery{watcher: newMockWatcher()}, entered: make(chan struct{})}
+			tr     = grpc.NewTransporter()
+			result = make(chan error, 1)
+		)
+		defer tr.Close()
+		direct := connection(t, tr, addr)
+		tr.SetDefaultDiscovery(d)
+		go func() { _, err := tr.NewClient("discovery://health"); result <- err }()
+		<-d.entered
+		start := time.Now()
+		if direct != connection(t, tr, addr) || time.Since(start) != 0 {
+			t.Fatal("direct dial waited on discovery")
+		}
+		if err := tr.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; !errors.Is(err, errors.ErrClientClosed) {
+			t.Fatalf("new client: %v", err)
+		}
+		if d.watcher.stopCalls.Load() != 1 {
+			t.Fatal("late watcher not stopped exactly once")
+		}
+	})
+}
+
+type routingCredentials struct {
+	credentials.TransportCredentials
+	handshakes chan handshake
+}
+
+type handshake struct {
+	raw   net.Conn
+	route any
+}
+
+func (c *routingCredentials) Clone() credentials.TransportCredentials { return c }
+
+func (c *routingCredentials) ClientHandshake(ctx context.Context, authority string, raw net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	select {
+	case c.handshakes <- handshake{raw: raw, route: credentials.ClientHandshakeInfoFromContext(ctx).Attributes.Value("route")}:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	return c.TransportCredentials.ClientHandshake(ctx, authority, raw)
+}
+
+func TestNativeEndpointUpdates(t *testing.T) {
+	a, _ := healthServer(t, health.NewServer())
+	b, _ := healthServer(t, health.NewServer())
+	for _, mode := range []grpc.Dispatch{grpc.Random, grpc.WeightedRoundRobin, grpc.ConsistentHash} {
+		t.Run(string(mode), func(t *testing.T) {
+			var (
+				r     = manual.NewBuilderWithScheme("manual")
+				cred  = &routingCredentials{TransportCredentials: insecure.NewCredentials(), handshakes: make(chan handshake, 1)}
+				tr    = grpc.NewTransporter(grpc.WithClientDispatch(mode), grpc.WithClientDialOptions(grpcapi.WithTransportCredentials(cred), grpcapi.WithResolvers(r), grpcapi.WithNoProxy()))
+				state = func(first, second string, route int) resolver.State {
+					attrs := attributes.New("route", route)
+					return resolver.State{Endpoints: []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: first, Attributes: attrs}, {Addr: second, Attributes: attrs}}}}}
+				}
+				expect = func(addr string, route int) net.Conn {
+					t.Helper()
+					select {
+					case h := <-cred.handshakes:
+						if h.raw.RemoteAddr().String() != addr || h.route != route {
+							t.Fatalf("handshake at %s route %v, want %s route %d", h.raw.RemoteAddr(), h.route, addr, route)
+						}
+						return h.raw
+					case <-time.After(3 * time.Second):
+						t.Fatal("no handshake")
+						return nil
+					}
+				}
+			)
+			defer tr.Close()
+			r.InitialState(state(a.Addr(), b.Addr(), 1))
+			cc := connection(t, tr, "manual:///health")
+			if err := checkHealth(t, cc); err != nil {
+				t.Fatal(err)
+			}
+			raw := expect(a.Addr(), 1)
+			r.UpdateState(state(b.Addr(), a.Addr(), 1))
+			if err := raw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			expect(b.Addr(), 1)
+			if err := checkHealth(t, cc); err != nil {
+				t.Fatal(err)
+			}
+			r.UpdateState(state(b.Addr(), a.Addr(), 2))
+			expect(b.Addr(), 2)
+			if err := checkHealth(t, cc); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

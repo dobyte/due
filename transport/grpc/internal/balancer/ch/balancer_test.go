@@ -160,3 +160,13 @@ func TestGetHashKey(t *testing.T) {
 		t.Errorf("want user-2002, got %q", key)
 	}
 }
+
+func TestVirtualHashesPreserveRingKeys(t *testing.T) {
+	for _, key := range []string{"127.0.0.1:1234", "[2001:db8::42]:12345", "host:1\x00server-a\x00host:2\x00server-b"} {
+		for i, hash := range virtualHashes(key) {
+			if hash != hashKey(key+"#"+strconv.Itoa(i)) {
+				t.Fatalf("changed ring point %q #%d", key, i)
+			}
+		}
+	}
+}

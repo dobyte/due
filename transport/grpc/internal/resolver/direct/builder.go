@@ -54,21 +54,18 @@ func (b *Builder) Scheme() string {
 // It aggregates instance endpoints into address states keyed by instance ID, and pushes an empty
 // state when an instance goes offline.
 func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
+	b.UpdateParsed(iresolver.ParseInstances(instances))
+}
+
+func (b *Builder) UpdateParsed(instances []iresolver.Instance) {
 	states := make(map[string]*resolver.State, len(instances))
 	for _, instance := range instances {
-		if instance == nil {
-			continue
+		state := states[instance.ID]
+		if state == nil {
+			state = &resolver.State{}
+			states[instance.ID] = state
 		}
-		address, ok := iresolver.InstanceAddress(instance.Endpoint)
-		if !ok {
-			continue
-		}
-
-		if state, ok := states[instance.ID]; ok {
-			state.Addresses = append(state.Addresses, resolver.Address{Addr: address})
-		} else {
-			states[instance.ID] = &resolver.State{Addresses: []resolver.Address{{Addr: address}}}
-		}
+		state.Addresses = append(state.Addresses, resolver.Address{Addr: instance.Address})
 	}
 
 	b.rw.Lock()

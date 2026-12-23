@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/dobyte/due/v2/core/endpoint"
-	xnet "github.com/dobyte/due/v2/core/net"
 	"github.com/dobyte/due/v2/errors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -21,7 +20,7 @@ const scheme = "grpc"
 // registration capabilities.
 type Server struct {
 	listenAddr      string
-	exposeAddr      string
+	listener        *listener
 	endpoint        *endpoint.Endpoint
 	server          *grpc.Server
 	shutdownTimeout time.Duration
@@ -30,6 +29,7 @@ type Server struct {
 	stopped         bool
 	stopOnce        sync.Once
 	stopErr         error
+	forceDone       chan struct{}
 }
 
 // Options holds the server options.
@@ -47,13 +47,11 @@ type Options struct {
 // It parses the listen and expose addresses, and enables the TLS certificate and the unified
 // recovery interceptor as needed.
 func NewServer(opts *Options) (*Server, error) {
-	listenAddr, exposeAddr, err := xnet.ParseAddr(opts.Addr, opts.Expose)
-	if err != nil {
-		return nil, err
-	}
-
-	isSecure := false
-	serverOpts := make([]grpc.ServerOption, 0, len(opts.ServerOpts)+4)
+	var (
+		isSecure   bool
+		tracker    *connectionTracker
+		serverOpts = make([]grpc.ServerOption, 0, len(opts.ServerOpts)+5)
+	)
 	serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(recoverInterceptor), grpc.ChainStreamInterceptor(recoverStream))
 	serverOpts = append(serverOpts, opts.ServerOpts...)
 	if opts.ShutdownTimeout > 0 {
@@ -70,13 +68,47 @@ func NewServer(opts *Options) (*Server, error) {
 		isSecure = true
 	}
 
-	s := &Server{shutdownTimeout: opts.ShutdownTimeout}
-	s.listenAddr = listenAddr
-	s.exposeAddr = exposeAddr
-	s.server = grpc.NewServer(serverOpts...)
+	native := grpc.NewServer(serverOpts...)
+	if opts.ShutdownTimeout > 0 && len(opts.ServerOpts) > 0 && !isSecure && !noTransportCredentials(native) {
+		// Opaque options may install credentials that transfer a socket.
+		// No service or listener is attached yet. Stop the unused server
+		// (including any stream workers) before building the tracked one.
+		native.Stop()
+		tracker = &connectionTracker{}
+		serverOpts = slices.Insert(serverOpts, 0, grpc.StatsHandler(tracker))
+		native = grpc.NewServer(serverOpts...)
+	}
+	ln, listenAddr, exposeAddr, err := listen(opts.Addr, opts.Expose)
+	if err != nil {
+		native.Stop()
+		return nil, err
+	}
+	if tracker != nil {
+		ln.handshakes = make(map[*net.TCPAddr]*trackedConn)
+		tracker.listener = ln
+	}
+	s := &Server{
+		server:          native,
+		shutdownTimeout: opts.ShutdownTimeout,
+		listener:        ln,
+		listenAddr:      listenAddr,
+	}
 	s.endpoint = endpoint.NewEndpoint(scheme, exposeAddr, isSecure)
 
 	return s, nil
+}
+
+// grpc-go v1.86.0 has no exported query for the effective credentials of
+// opaque ServerOptions. Inspect only nilness on a fresh, unserved server.
+// Never extract credentials or modify private fields. If the layout changes,
+// retain TagConn tracking rather than risk closing a dispatched connection.
+func noTransportCredentials(s *grpc.Server) bool {
+	opts := reflect.ValueOf(s).Elem().FieldByName("opts")
+	if opts.Kind() != reflect.Struct {
+		return false
+	}
+	creds := opts.FieldByName("creds")
+	return creds.IsValid() && creds.Type() == reflect.TypeFor[credentials.TransportCredentials]() && creds.IsNil()
 }
 
 // Addr returns the server listening address.
@@ -96,30 +128,34 @@ func (s *Server) Endpoint() *endpoint.Endpoint {
 
 // Start starts the server.
 //
-// It resolves the listening address and starts the gRPC service.
+// The socket is already listening when NewServer returns, before registration.
 func (s *Server) Start() error {
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
-		return errors.ErrServerClosed
+		// A scheduled Start may run after the component has stopped.
+		return nil
 	}
 	if s.started {
 		s.mu.Unlock()
 		return errors.ErrServerStarted
 	}
-	listener, err := net.Listen("tcp", s.listenAddr)
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
 	s.started = true
 	s.mu.Unlock()
 
-	if err := s.server.Serve(listener); err != grpc.ErrServerStopped {
-		return err
+	err := s.server.Serve(s.listener)
+	s.mu.Lock()
+	forceDone := s.forceDone
+	s.mu.Unlock()
+	if forceDone != nil {
+		// Join native cleanup here, outside the caller's drain deadline.
+		<-forceDone
 	}
-	// Stop won the race between binding the listener and entering Serve.
-	return nil
+	if err == grpc.ErrServerStopped {
+		// Stop won the race between binding the listener and entering Serve.
+		return nil
+	}
+	return err
 }
 
 // Stop drains RPCs once. A forced shutdown returns context.DeadlineExceeded.
@@ -127,7 +163,13 @@ func (s *Server) Stop() error {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
 		s.stopped = true
+		started := s.started
 		s.mu.Unlock()
+		if !started {
+			_ = s.listener.Close()
+			s.server.Stop()
+			return
+		}
 
 		if s.shutdownTimeout <= 0 {
 			s.server.GracefulStop()
@@ -141,8 +183,18 @@ func (s *Server) Stop() error {
 		select {
 		case <-done:
 		case <-time.After(s.shutdownTimeout):
-			s.server.Stop()
-			// GracefulStop can still be waiting for application handlers.
+			// Both native stop methods wait for in-progress handshakes.
+			// Close the sockets now and let gRPC finish cleanup when any
+			// custom handshake or handler returns.
+			forceDone := make(chan struct{})
+			s.mu.Lock()
+			s.forceDone = forceDone
+			s.mu.Unlock()
+			s.listener.abort()
+			go func() {
+				s.server.Stop()
+				close(forceDone)
+			}()
 			s.stopErr = context.DeadlineExceeded
 		}
 	})
@@ -169,16 +221,21 @@ func (s *Server) RegisterService(desc, service any) error {
 	// Descriptors are often package globals shared by several servers.
 	sd.Methods = slices.Clone(sd.Methods)
 	sd.Streams = slices.Clone(sd.Streams)
+	// gRPC stores both kinds in one map keyed by method name.
+	names := make(map[string]bool, len(sd.Methods)+len(sd.Streams))
 	for i, method := range sd.Methods {
-		if method.Handler == nil || method.MethodName == "" {
+		if method.Handler == nil || method.MethodName == "" || names[method.MethodName] {
 			return errors.ErrInvalidServiceDesc
 		}
+		names[method.MethodName] = true
 		sd.Methods[i].Handler = protectMethod(method.Handler)
 	}
 	for _, stream := range sd.Streams {
-		if stream.Handler == nil || stream.StreamName == "" {
+		if stream.Handler == nil || stream.StreamName == "" || names[stream.StreamName] ||
+			(!stream.ClientStreams && !stream.ServerStreams) {
 			return errors.ErrInvalidServiceDesc
 		}
+		names[stream.StreamName] = true
 	}
 
 	s.mu.Lock()
@@ -198,8 +255,8 @@ func (s *Server) RegisterService(desc, service any) error {
 
 func validService(handlerType, service any) bool {
 	if service == nil {
-		// gRPC permits self-contained legacy handlers without a provider.
-		return true
+		// Legacy self-contained descriptors do not require an implementation.
+		return handlerType == nil
 	}
 	ht := reflect.TypeOf(handlerType)
 	if ht == nil || ht.Kind() != reflect.Pointer || ht.Elem().Kind() != reflect.Interface {

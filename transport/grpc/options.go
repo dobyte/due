@@ -108,7 +108,8 @@ func WithClientDiscovery(discovery registry.Discovery) Option {
 	return func(o *options) { o.client.Discovery = discovery }
 }
 
-// WithClientDialOptions sets the client dial options.
+// WithClientDialOptions sets the client dial options. Local resolvers supplied
+// with grpc.WithResolvers take precedence over Due resolvers of the same scheme.
 func WithClientDialOptions(opts ...grpc.DialOption) Option {
 	return func(o *options) { o.client.DialOpts = opts }
 }

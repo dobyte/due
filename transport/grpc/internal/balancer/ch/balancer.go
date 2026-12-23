@@ -7,10 +7,10 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/backend"
 	"github.com/dobyte/due/v2/errors"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/resolver"
 )
 
 // virtualNodes is the number of virtual nodes per sub-connection on the hash ring.
@@ -25,7 +25,7 @@ var _ balancer.Balancer = &Balancer{}
 type Balancer struct {
 	cc       balancer.ClientConn
 	opts     balancer.BuildOptions
-	subConns map[balancer.SubConn]resolver.Address
+	subConns map[balancer.SubConn]backend.Route
 	scStates map[balancer.SubConn]connectivity.State
 	cse      balancer.ConnectivityStateEvaluator
 	picker   balancer.Picker
@@ -40,51 +40,21 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	addrsSet := make(map[string]struct{})
-	for _, addr := range s.ResolverState.Addresses {
-		addrsSet[addr.Addr] = struct{}{}
-	}
-
-	for sc, addr := range b.subConns {
-		if _, ok := addrsSet[addr.Addr]; !ok {
-			b.cse.RecordTransition(b.scStates[sc], connectivity.Shutdown)
-			sc.Shutdown()
-			delete(b.subConns, sc)
-			delete(b.scStates, sc)
-		}
-	}
-
-	for _, addr := range s.ResolverState.Addresses {
-		exists := false
-		for _, existingAddr := range b.subConns {
-			if existingAddr.Addr == addr.Addr {
-				exists = true
-				break
-			}
-		}
-		if exists {
-			continue
-		}
-
-		sc, err := b.cc.NewSubConn([]resolver.Address{addr}, balancer.NewSubConnOptions{})
-		if err != nil {
-			continue
-		}
-
-		b.subConns[sc] = addr
-		b.scStates[sc] = connectivity.Idle
-		b.cse.RecordTransition(connectivity.Shutdown, connectivity.Idle)
-		sc.Connect()
-	}
-
-	b.updatePicker()
-
-	b.cc.UpdateState(balancer.State{
-		ConnectivityState: b.cse.CurrentState(),
-		Picker:            b.picker,
-	})
+	backend.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
+	b.publishPicker()
 
 	return nil
+}
+
+// Only an unchanged Ready picker may suppress publication. In particular a
+// resolver error must not mask recovery to Connecting or an empty update.
+func (b *Balancer) publishPicker() {
+	previous := b.picker
+	b.updatePicker()
+	if previous == b.picker && b.cse.CurrentState() == connectivity.Ready {
+		return
+	}
+	b.cc.UpdateState(balancer.State{ConnectivityState: b.cse.CurrentState(), Picker: b.picker})
 }
 
 func (b *Balancer) updatePicker() {
@@ -95,25 +65,70 @@ func (b *Balancer) updatePicker() {
 		return
 	}
 
-	readyConns := make([]*hashSubConn, 0, len(b.subConns))
-	for sc, addr := range b.subConns {
-		if b.scStates[sc] == connectivity.Ready {
-			readyConns = append(readyConns, &hashSubConn{sc: sc, key: addr.Addr})
-		}
-	}
-
-	if len(readyConns) == 0 {
+	previous, _ := b.picker.(*Picker)
+	count := backend.ReadyCount(b.scStates)
+	if count == 0 {
 		b.picker = &Picker{err: balancer.ErrNoSubConnAvailable}
 		return
 	}
+	if previous != nil && b.sameReadySet(previous, count) {
+		return
+	}
 
-	b.picker = &Picker{ring: newConsistentRing(readyConns)}
+	b.picker = b.buildPicker(previous, count)
+}
+
+func (b *Balancer) buildPicker(previous *Picker, count int) *Picker {
+	var (
+		ready = make([]*hashSubConn, 0, count)
+		next  = &Picker{members: make(map[balancer.SubConn]*hashSubConn, count)}
+	)
+	for sc, route := range b.subConns {
+		if b.scStates[sc] != connectivity.Ready {
+			continue
+		}
+		var member *hashSubConn
+		if previous != nil {
+			member = previous.members[sc]
+		}
+		if member == nil || member.key != route.Key || (count > 1 && member.hashes == nil) {
+			member = &hashSubConn{sc: sc, key: route.Key}
+			if count > 1 {
+				member.hashes = virtualHashes(route.Key)
+			}
+		}
+		next.members[sc] = member
+		ready = append(ready, member)
+	}
+	if count == 1 {
+		next.single = ready[0].sc
+	} else {
+		next.ring = newConsistentRing(ready)
+	}
+	return next
+}
+
+func (b *Balancer) sameReadySet(p *Picker, count int) bool {
+	if len(p.members) != count {
+		return false
+	}
+	for sc, member := range p.members {
+		if b.scStates[sc] != connectivity.Ready || b.subConns[sc].Key != member.key {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Balancer) ResolverError(err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	// A failed lookup does not withdraw the last usable snapshot. An
+	// explicit empty update still removes all SubConns through Sync.
+	if b.cse.CurrentState() == connectivity.Ready {
+		return
+	}
 	b.picker = &Picker{err: err}
 	b.cc.UpdateState(balancer.State{
 		ConnectivityState: connectivity.TransientFailure,
@@ -125,31 +140,9 @@ func (b *Balancer) UpdateSubConnState(sc balancer.SubConn, state balancer.SubCon
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if _, ok := b.subConns[sc]; !ok {
-		return
+	if backend.Transition(sc, state.ConnectivityState, b.subConns, b.scStates, &b.cse) {
+		b.publishPicker()
 	}
-
-	oldState := b.scStates[sc]
-	b.scStates[sc] = state.ConnectivityState
-
-	switch state.ConnectivityState {
-	case connectivity.Idle:
-		sc.Connect()
-	case connectivity.Shutdown:
-		delete(b.subConns, sc)
-		delete(b.scStates, sc)
-	}
-
-	if oldState != state.ConnectivityState {
-		b.cse.RecordTransition(oldState, state.ConnectivityState)
-	}
-
-	b.updatePicker()
-
-	b.cc.UpdateState(balancer.State{
-		ConnectivityState: b.cse.CurrentState(),
-		Picker:            b.picker,
-	})
 }
 
 func (b *Balancer) Close() {
@@ -172,15 +165,16 @@ func (b *Balancer) ExitIdle() {
 
 	for sc, state := range b.scStates {
 		if state == connectivity.Idle {
-			sc.Connect()
+			backend.Connect(sc, b.subConns)
 		}
 	}
 }
 
 // hashSubConn is a sub-connection to be hashed.
 type hashSubConn struct {
-	sc  balancer.SubConn
-	key string // Hash node identifier (service address)
+	sc     balancer.SubConn
+	key    string // Hash node identifier (service address)
+	hashes *[virtualNodes]uint32
 }
 
 // ringNode is a node on the hash ring.
@@ -196,9 +190,27 @@ type consistentRing struct {
 
 // hashKey computes the hash of a string; FNV-1a offers better distribution.
 func hashKey(key string) uint32 {
+	return hashBytes([]byte(key))
+}
+
+func hashBytes(key []byte) uint32 {
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
+	_, _ = h.Write(key)
 	return h.Sum32()
+}
+
+// Preserve the original FNV-1a hash of "address#index". The immutable
+// table is shared by consecutive pickers while the same member remains ready.
+func virtualHashes(key string) *[virtualNodes]uint32 {
+	var (
+		hashes = new([virtualNodes]uint32)
+		buf    = make([]byte, 0, len(key)+4)
+		prefix = append(append(buf, key...), '#')
+	)
+	for i := range hashes {
+		hashes[i] = hashBytes(strconv.AppendInt(prefix, int64(i), 10))
+	}
+	return hashes
 }
 
 // newConsistentRing builds a hash ring, generating several virtual nodes per sub-connection to
@@ -206,9 +218,12 @@ func hashKey(key string) uint32 {
 func newConsistentRing(subConns []*hashSubConn) *consistentRing {
 	nodes := make([]ringNode, 0, len(subConns)*virtualNodes)
 	for _, sc := range subConns {
-		for i := range virtualNodes {
-			key := sc.key + "#" + strconv.Itoa(i)
-			nodes = append(nodes, ringNode{hash: hashKey(key), sc: sc.sc})
+		hashes := sc.hashes
+		if hashes == nil {
+			hashes = virtualHashes(sc.key)
+		}
+		for _, hash := range hashes {
+			nodes = append(nodes, ringNode{hash: hash, sc: sc.sc})
 		}
 	}
 
@@ -223,7 +238,10 @@ func (r *consistentRing) get(key string) (balancer.SubConn, bool) {
 		return nil, false
 	}
 
-	idx := sort.Search(len(r.nodes), func(i int) bool { return r.nodes[i].hash >= hashKey(key) })
+	var (
+		hash = hashKey(key)
+		idx  = sort.Search(len(r.nodes), func(i int) bool { return r.nodes[i].hash >= hash })
+	)
 	if idx == len(r.nodes) {
 		idx = 0
 	}
@@ -254,8 +272,10 @@ func getHashKey(ctx context.Context) string {
 
 // Picker is the consistent hash picker that selects a target sub-connection based on the hash ring.
 type Picker struct {
-	ring *consistentRing
-	err  error
+	ring    *consistentRing
+	single  balancer.SubConn
+	members map[balancer.SubConn]*hashSubConn
+	err     error
 }
 
 var _ balancer.Picker = &Picker{}
@@ -269,6 +289,9 @@ func (p *Picker) Pick(info balancer.PickInfo) (balancer.PickResult, error) {
 		return balancer.PickResult{}, p.err
 	}
 
+	if p.single != nil {
+		return balancer.PickResult{SubConn: p.single}, nil
+	}
 	key := getHashKey(info.Ctx)
 	if key == "" {
 		key = info.FullMethodName
