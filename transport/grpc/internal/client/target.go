@@ -5,6 +5,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+
+	"google.golang.org/grpc"
 )
 
 // LiteralTarget recognizes an explicit address with a usable TCP port.
@@ -39,7 +42,7 @@ func directHost(target string) (string, bool) {
 }
 
 func targetScheme(target string) (string, bool) {
-	scheme, _, ok := strings.Cut(target, "://")
+	scheme, _, ok := strings.Cut(target, ":")
 	scheme = strings.ToLower(scheme)
 	if !ok || (scheme != "direct" && scheme != "discovery") {
 		return "", true
@@ -49,4 +52,49 @@ func targetScheme(target string) (string, bool) {
 		return scheme, false
 	}
 	return scheme, scheme == "discovery" || LiteralTarget(target) || InstanceTarget(target)
+}
+
+// Built-in resolvers read only the host. Leave other schemes and native
+// overrides alone: their path, query and fragment can affect routing.
+func (b *Builder) cacheTarget(target string) string {
+	scheme, raw, ok := strings.Cut(target, "://")
+	if !ok || (!strings.EqualFold(scheme, "direct") && !strings.EqualFold(scheme, "discovery")) {
+		return target
+	}
+	end := strings.IndexAny(raw, "/?#")
+	if end < 0 && (scheme == "direct" || scheme == "discovery") {
+		return target
+	}
+	name, valid := targetScheme(target)
+	if !valid || (name == "discovery" && !b.discoveryReady.Load()) || b.nativeResolver(name, target) {
+		return target
+	}
+	if end >= 0 {
+		raw = raw[:end]
+	}
+	return name + "://" + raw
+}
+
+// DialOption is opaque. For aliases only, ask gRPC whether the user's
+// options already resolve this scheme without the built-in builders.
+// NewClient stays idle: this neither dials nor starts a resolver.
+func (b *Builder) nativeResolver(scheme, target string) bool {
+	if b.nativeSchemes == nil {
+		return false
+	}
+	probe, ok := b.nativeSchemes.Load(scheme)
+	if !ok {
+		probe, _ = b.nativeSchemes.LoadOrStore(scheme, sync.OnceValue(func() bool {
+			cc, err := grpc.NewClient(target, b.nativeOpts...)
+			if err != nil {
+				// Preserve this target and allow the next call to retry.
+				b.nativeSchemes.Delete(scheme)
+				return true
+			}
+			native := strings.HasPrefix(cc.CanonicalTarget(), scheme+":")
+			_ = cc.Close()
+			return native
+		}))
+	}
+	return probe.(func() bool)()
 }

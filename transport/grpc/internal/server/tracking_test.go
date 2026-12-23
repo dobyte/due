@@ -25,7 +25,14 @@ func TestEffectiveCredentialsTracking(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.Stop()
-			if got := s.listener.handshakes != nil; got != tc.want {
+			cred, err := serverCredentials(s.server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.Endpoint().IsSecure() {
+				t.Fatal("plaintext credentials advertised as secure")
+			}
+			if _, got := cred.(trackingCredentials); got != tc.want {
 				t.Fatalf("connection tracker enabled=%v", got)
 			}
 		})

@@ -44,6 +44,12 @@ func (b *Builder) Build(target resolver.Target, cc resolver.ClientConn, opts res
 	}), nil
 }
 
+// OverrideAuthority supplies the host for Due targets, whose URL path is
+// empty. gRPC gives explicit authority and credential options precedence.
+func (*Builder) OverrideAuthority(target resolver.Target) string {
+	return iresolver.Authority(target)
+}
+
 // Scheme returns the resolver scheme.
 func (b *Builder) Scheme() string {
 	return scheme

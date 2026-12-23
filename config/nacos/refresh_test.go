@@ -132,3 +132,244 @@ func TestDeletionProbesDoNotBlockOrOverwriteUpdates(t *testing.T) {
 		}
 	})
 }
+
+type recreatingClient struct {
+	*changeClient
+}
+
+func (c *recreatingClient) CancelListenConfig(p vo.ConfigParam) error {
+	c.canceled++
+	if c.canceled == 1 {
+		c.current = `{"a":2}`
+		c.searchErr = errors.New("list unavailable")
+		c.listener("", "", p.DataId, c.current)
+	}
+	return nil
+}
+
+func TestRecreateDuringListenerCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const initial = `{"a":1}`
+		var (
+			client = &recreatingClient{&changeClient{
+				stubConfigClient: &stubConfigClient{page: catalog(initial)},
+				current:          initial,
+			}}
+			source = newWatchTestSource(t, WithClient(client), WithFiles("*.json"))
+			cfg    = config.NewConfigurator(config.WithSources(source))
+		)
+		defer cfg.Close()
+		synctest.Wait()
+		client.current = ""
+		client.page = catalog("")
+		source.rescan <- struct{}{}
+		synctest.Wait()
+		if client.canceled != 1 || cfg.Get("app.a").Int() != 2 || len(source.listening) != 1 {
+			t.Fatal("recreation was lost during listener cancellation")
+		}
+		time.Sleep(3 * refreshInterval)
+		client.current = `{"a":3}`
+		client.listener("", "", "app.json", client.current)
+		synctest.Wait()
+		if cfg.Get("app.a").Int() != 3 {
+			t.Fatal("recreated file stopped updating during catalog outage")
+		}
+	})
+}
+
+type catalogDelayClient struct {
+	*changeClient
+	content atomic.Value
+}
+
+func (c *catalogDelayClient) GetConfig(vo.ConfigParam) (string, error) {
+	if content, ok := c.content.Load().(string); ok {
+		return content, nil
+	}
+	return `{"a":1}`, nil
+}
+
+func TestBlockedCatalogDoesNotDelayExactRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			scans  atomic.Int32
+			client = &catalogDelayClient{changeClient: &changeClient{stubConfigClient: &stubConfigClient{}}}
+			source = newWatchTestSource(t, WithClient(client), WithFiles("app.json", "rooms/*.json"))
+			cfg    = config.NewConfigurator(config.WithSources(source))
+		)
+		defer cfg.Close()
+		synctest.Wait()
+		client.searchFunc = func(vo.SearchConfigParam) (*model.ConfigPage, error) {
+			scans.Add(1)
+			time.Sleep(2 * refreshInterval)
+			return nil, errors.New("list timeout")
+		}
+		source.rescan <- struct{}{}
+		synctest.Wait()
+		client.content.Store(`{"a":2}`)
+		client.listener("", "", "app.json", "")
+		synctest.Wait()
+		if cfg.Get("app.a").Int() != 2 {
+			t.Fatal("callback blocked on catalog")
+		}
+		client.content.Store(`{"a":3}`)
+		time.Sleep(refreshInterval)
+		synctest.Wait()
+		if cfg.Get("app.a").Int() != 3 || scans.Load() != 1 {
+			t.Fatal("periodic refresh delayed or overlapping scans started")
+		}
+	})
+}
+
+type slowContentClient struct {
+	*catalogDelayClient
+	started atomic.Int32
+	release chan struct{}
+}
+
+func (c *slowContentClient) GetConfig(p vo.ConfigParam) (string, error) {
+	if p.DataId == "app.json" {
+		return c.catalogDelayClient.GetConfig(p)
+	}
+	c.started.Add(1)
+	<-c.release
+	return `{"a":3}`, nil
+}
+
+func TestWildcardReadsLeaveRoomForExactRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			base   = &changeClient{stubConfigClient: &stubConfigClient{page: catalog("")}}
+			client = &slowContentClient{
+				catalogDelayClient: &catalogDelayClient{changeClient: base},
+				release:            make(chan struct{}),
+			}
+			page   = &model.ConfigPage{TotalCount: loadConcurrency, PageNumber: 1, PagesAvailable: 1}
+			source = newWatchTestSource(t, WithClient(client), WithFiles("app.json", "rooms/*.json"))
+			cfg    = config.NewConfigurator(config.WithSources(source))
+		)
+		defer cfg.Close()
+		defer close(client.release)
+		synctest.Wait()
+		for i := range loadConcurrency {
+			page.PageItems = append(page.PageItems, model.ConfigItem{DataId: fmt.Sprintf("rooms/%d.json", i), Md5: util.Md5(`{"a":3}`)})
+		}
+		client.page = page
+		source.rescan <- struct{}{}
+		synctest.Wait()
+		if n := client.started.Load(); n != loadConcurrency-2 {
+			t.Fatalf("concurrent wildcard reads = %d", n)
+		}
+		client.content.Store(`{"a":2}`)
+		source.onChange("", "", "app.json", "")
+		synctest.Wait()
+		if cfg.Get("app.a").Int() != 2 {
+			t.Fatal("exact callback blocked on wildcard content")
+		}
+		client.content.Store(`{"a":3}`)
+		time.Sleep(refreshInterval)
+		synctest.Wait()
+		if cfg.Get("app.a").Int() != 3 || client.started.Load() != loadConcurrency-2 {
+			t.Fatal("periodic refresh blocked or duplicated wildcard reads")
+		}
+	})
+}
+
+type interruptedReadClient struct {
+	*changeClient
+	interrupt bool
+	failed    bool
+	stale     string
+}
+
+func (c *interruptedReadClient) GetConfig(p vo.ConfigParam) (string, error) {
+	if c.failed {
+		return "", errors.New("point read unavailable")
+	}
+	if c.interrupt {
+		c.interrupt = false
+		c.failed = true
+		c.current = `{"a":2}`
+		c.listener("", "", p.DataId, c.current)
+		return c.stale, nil
+	}
+	return c.current, nil
+}
+
+func TestCallbackInvalidatesInFlightExactRead(t *testing.T) {
+	for _, stale := range []string{"", `{"a":0}`} {
+		synctest.Test(t, func(t *testing.T) {
+			var (
+				client = &interruptedReadClient{changeClient: &changeClient{stubConfigClient: &stubConfigClient{}, current: `{"a":1}`}, stale: stale}
+				source = newWatchTestSource(t, WithClient(client), WithFiles("app.json"))
+				cfg    = config.NewConfigurator(config.WithSources(source))
+			)
+			defer cfg.Close()
+			synctest.Wait()
+			client.interrupt = true
+			source.rescan <- struct{}{}
+			synctest.Wait()
+			if !client.failed || cfg.Get("app.a").Int() != 1 {
+				t.Fatalf("stale result %q replaced the last valid value", stale)
+			}
+			client.failed = false
+			source.rescan <- struct{}{}
+			synctest.Wait()
+			if cfg.Get("app.a").Int() != 2 {
+				t.Fatal("latest value was not recovered")
+			}
+		})
+	}
+}
+
+type rearmClient struct {
+	*recreatingClient
+	tries atomic.Int32
+	value atomic.Value
+}
+
+func (c *rearmClient) ListenConfig(p vo.ConfigParam) error {
+	if c.tries.Add(1) == 2 {
+		return errors.New("temporary listen failure")
+	}
+	return c.changeClient.ListenConfig(p)
+}
+
+func (c *rearmClient) GetConfig(p vo.ConfigParam) (string, error) {
+	if v, ok := c.value.Load().(string); ok {
+		return v, nil
+	}
+	return c.changeClient.GetConfig(p)
+}
+
+func TestRetryListenerDuringCatalogOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const initial = `{"a":1}`
+		var (
+			base   = &changeClient{stubConfigClient: &stubConfigClient{page: catalog(initial)}, current: initial}
+			client = &rearmClient{recreatingClient: &recreatingClient{base}}
+			source = newWatchTestSource(t, WithClient(client), WithFiles("*.json"))
+			cfg    = config.NewConfigurator(config.WithSources(source))
+		)
+		defer cfg.Close()
+		synctest.Wait()
+		client.current = ""
+		client.page = catalog("")
+		source.rescan <- struct{}{}
+		synctest.Wait()
+		if client.tries.Load() != 2 || cfg.Get("app.a").Int() != 2 {
+			t.Fatal("listener registration did not fail as expected")
+		}
+		client.value.Store(`{"a":3}`)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if client.tries.Load() != 3 || len(source.listening) != 1 || cfg.Get("app.a").Int() != 3 {
+			t.Fatal("listener was not retried and reconciled before the next catalog scan")
+		}
+		time.Sleep(2 * refreshInterval)
+		synctest.Wait()
+		if client.tries.Load() != 3 || len(source.refreshState.retries) != 0 {
+			t.Fatal("successful registration kept retrying")
+		}
+	})
+}

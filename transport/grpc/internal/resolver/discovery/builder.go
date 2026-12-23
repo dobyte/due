@@ -42,6 +42,12 @@ func (b *Builder) Build(target resolver.Target, cc resolver.ClientConn, opts res
 	}), nil
 }
 
+// OverrideAuthority supplies the host for Due targets, whose URL path is
+// empty. gRPC gives explicit authority and credential options precedence.
+func (*Builder) OverrideAuthority(target resolver.Target) string {
+	return iresolver.Authority(target)
+}
+
 // Scheme returns the resolver scheme.
 func (b *Builder) Scheme() string {
 	return scheme
@@ -50,7 +56,7 @@ func (b *Builder) Scheme() string {
 // UpdateStates updates the state of service instances and synchronizes it to each resolver.
 //
 // It groups instances by state (work/busy/hang), pushes the most available group first, and
-// attaches the instance weight to the address attributes for weighted load balancing.
+// attaches the instance weight to the balancer attributes for weighted load balancing.
 func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
 	b.UpdateParsed(iresolver.ParseInstances(instances))
 }
@@ -82,9 +88,9 @@ func (b *Builder) UpdateParsed(instances []iresolver.Instance) {
 			if priorities[service] > priority {
 				continue
 			}
-			if addr.Attributes == nil {
+			if addr.BalancerAttributes == nil {
 				// Attributes are immutable and shared by this instance's services.
-				addr.Attributes = attributes.New(wrr.WeightAttrKey, uint32(max(1, instance.Weight)))
+				addr.BalancerAttributes = attributes.New(wrr.WeightAttrKey, uint32(max(1, instance.Weight)))
 			}
 			if priorities[service] < priority {
 				priorities[service] = priority

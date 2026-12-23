@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/registry"
@@ -19,6 +20,12 @@ type Builder interface {
 	// UpdateStates updates the resolver state.
 	UpdateStates(instances []*registry.ServiceInstance)
 	UpdateParsed(instances []Instance)
+}
+
+// Authority escapes the URL host (including IPv6 zones) for HTTP/2.
+func Authority(target resolver.Target) string {
+	u := url.URL{Host: target.URL.Host}
+	return strings.TrimPrefix(u.String(), "//")
 }
 
 // Instance borrows the registry record only for the duration of an update.

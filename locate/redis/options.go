@@ -11,7 +11,6 @@ const (
 	defaultAddr       = "127.0.0.1:6379" // Default connection address
 	defaultDB         = 0                // Default database number
 	defaultMaxRetries = 3                // Default maximum number of retries
-	defaultRetryTimes = 3                // Default reconnect retry count
 	defaultPrefix     = "due:locate"     // Default key prefix
 )
 

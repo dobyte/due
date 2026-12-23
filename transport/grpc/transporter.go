@@ -92,7 +92,11 @@ func (t *Transporter) SetDefaultDiscovery(discovery registry.Discovery) {
 // NewServer binds the listening socket and returns a microservice server.
 // Call Stop even if Start is never called to release the reserved address.
 func (t *Transporter) NewServer() (transport.Server, error) {
-	return server.NewServer(&t.opts.server)
+	s, err := server.NewServer(&t.opts.server)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // NewClient creates a microservice client.
@@ -161,6 +165,9 @@ func (t *Transporter) startRecoveryLocked() {
 
 // Close cancels initialization and closes published connections. A discovery
 // callback can itself call Close, so its caller owns any late result.
+// Concurrent callers wait for channel shutdown. Only the initiating caller
+// joins native callbacks. These waits share a 250 ms deadline, after which
+// native cleanup can finish asynchronously and the initiator reports a timeout.
 func (t *Transporter) Close() error {
 	if t.cancel == nil {
 		return nil
@@ -181,11 +188,11 @@ func (t *Transporter) Close() error {
 	t.cancel()
 	b = t.builder.Swap(nil)
 	t.initMu.Unlock()
-	defer close(r.done)
-	if b != nil {
-		return b.Close()
+	if b == nil {
+		close(r.done)
+		return nil
 	}
-	return nil
+	return b.CloseAndNotify(r.done)
 }
 
 func (t *Transporter) initBuilder() (*client.Builder, error) {
@@ -267,7 +274,7 @@ func (t *Transporter) initBuilder() (*client.Builder, error) {
 			_ = b.Close()
 		}
 		if failed != nil {
-			if stopErr := failed.Stop(); stopErr != nil {
+			if stopErr := client.StopWatcher(failed); stopErr != nil {
 				return nil, fmt.Errorf("%w (stop watcher: %w)", err, stopErr)
 			}
 		}

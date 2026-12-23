@@ -8,6 +8,7 @@ import (
 
 	_ "github.com/dobyte/due/transport/grpc/v2/internal/balancer/ch"
 	_ "github.com/dobyte/due/transport/grpc/v2/internal/balancer/random"
+	_ "github.com/dobyte/due/transport/grpc/v2/internal/balancer/roundrobin"
 	_ "github.com/dobyte/due/transport/grpc/v2/internal/balancer/wrr"
 	iresolver "github.com/dobyte/due/transport/grpc/v2/internal/resolver"
 	"github.com/dobyte/due/transport/grpc/v2/internal/resolver/direct"
@@ -27,8 +28,9 @@ import (
 )
 
 const (
-	defaultTimeout = 10 * time.Second
-	sweepInterval  = time.Minute
+	defaultTimeout         = 10 * time.Second
+	sweepInterval          = time.Minute
+	connectionCloseTimeout = 250 * time.Millisecond
 )
 
 // Options holds the client options.
@@ -46,6 +48,7 @@ type Builder struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	nativeOpts     []grpc.DialOption
+	nativeSchemes  *sync.Map // Due scheme -> lazy resolver selection when dial options are present
 	dialOpts       []grpc.DialOption
 	discoveryOpts  []grpc.DialOption
 	discoveryReady atomic.Bool
@@ -96,12 +99,15 @@ func NewBuilder(ctx context.Context, opts *Options) (*Builder, error) {
 	case def.ConsistentHash:
 		b.dialOpts = append(b.dialOpts, grpc.WithDefaultServiceConfig(`{"loadBalancingConfig": [{"ch":{}}]}`))
 	default:
-		b.dialOpts = append(b.dialOpts, grpc.WithDefaultServiceConfig(`{"loadBalancingConfig": [{"round_robin":{}}]}`))
+		b.dialOpts = append(b.dialOpts, grpc.WithDefaultServiceConfig(`{"loadBalancingConfig": [{"due_round_robin":{}}]}`))
 	}
 
 	// grpc-go selects the first local builder with the requested scheme.
 	b.dialOpts = append(b.dialOpts, opts.DialOpts...)
 	b.nativeOpts = b.dialOpts
+	if len(opts.DialOpts) != 0 {
+		b.nativeSchemes = &sync.Map{}
+	}
 	b.discoveryOpts = append([]grpc.DialOption(nil), b.dialOpts...)
 	b.discoveryOpts = append(b.discoveryOpts, grpc.WithResolvers(b.resolvers...))
 	b.dialOpts = append(b.dialOpts, grpc.WithResolvers(b.resolvers[0]))
@@ -185,7 +191,7 @@ func (b *Builder) watch(d registry.Discovery, w registry.Watcher, snapshot *watc
 		// Take ownership before stopping outside the lock. Close may have
 		// already taken the watcher to unblock Next.
 		if old := b.takeWatcher(); old != nil {
-			if err := old.Stop(); err != nil {
+			if err := StopWatcher(old); err != nil {
 				log.Warnf("stop retired grpc watcher failed: %v", err)
 			}
 		}
@@ -197,7 +203,7 @@ func (b *Builder) watch(d registry.Discovery, w registry.Watcher, snapshot *watc
 			w, snapshot, err = b.subscribe(d)
 			if err != nil {
 				if w != nil {
-					if stopErr := w.Stop(); stopErr != nil {
+					if stopErr := StopWatcher(w); stopErr != nil {
 						log.Warnf("stop grpc watcher after failed query: %v", stopErr)
 					}
 				}
@@ -206,7 +212,7 @@ func (b *Builder) watch(d registry.Discovery, w registry.Watcher, snapshot *watc
 			b.watchMu.Lock()
 			if b.ctx.Err() != nil {
 				b.watchMu.Unlock()
-				_ = w.Stop()
+				_ = StopWatcher(w)
 				return
 			}
 			b.watcher = w
@@ -268,7 +274,7 @@ func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
 	if c := b.cached(target); c != nil {
 		return c, nil
 	}
-
+	target = b.cacheTarget(target)
 	c, err, _ := b.sfg.Do(target, func() (any, error) {
 		if b.closed.Load() || b.ctx.Err() != nil {
 			return nil, errors.ErrClientClosed
@@ -323,7 +329,16 @@ func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
 
 // Close closes the builder and releases all connections and resources. It is idempotent.
 func (b *Builder) Close() error {
+	return b.CloseAndNotify(nil)
+}
+
+// CloseAndNotify releases concurrent callers once channels reach Shutdown
+// or the shared close deadline expires. Only the initiator joins callbacks.
+func (b *Builder) CloseAndNotify(shutdown chan<- struct{}) error {
 	if !b.closed.CompareAndSwap(false, true) {
+		if shutdown != nil {
+			close(shutdown)
+		}
 		return nil
 	}
 
@@ -345,7 +360,7 @@ func (b *Builder) Close() error {
 	b.watchMu.Unlock()
 	if done != nil {
 		if w := b.takeWatcher(); w != nil {
-			firstErr = w.Stop()
+			firstErr = StopWatcher(w)
 		}
 		if firstErr == nil {
 			select {
@@ -356,14 +371,59 @@ func (b *Builder) Close() error {
 		}
 	}
 
-	// Close all connections and clear the cache.
+	if err := b.closeConnections(shutdown); firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// A resolver can initiate Close while gRPC holds its idle transition lock.
+// Start every close independently and bound both waits with one deadline.
+// A late native close can still finish after its callback is released.
+func (b *Builder) closeConnections(shutdown chan<- struct{}) error {
+	var (
+		conns    []*grpc.ClientConn
+		firstErr error
+		finished chan error
+	)
 	b.connections.Range(func(key, value any) bool {
-		if err := value.(*grpc.ClientConn).Close(); err != nil && !errors.Is(err, grpc.ErrClientConnClosing) && firstErr == nil {
-			firstErr = err
-		}
-		b.connections.Delete(key)
+		conns = append(conns, value.(*grpc.ClientConn))
+		b.connections.CompareAndDelete(key, value)
 		return true
 	})
-
+	if len(conns) == 0 {
+		if shutdown != nil {
+			close(shutdown)
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), connectionCloseTimeout)
+	defer cancel()
+	finished = make(chan error, len(conns))
+	for _, cc := range conns {
+		go func() { finished <- cc.Close() }()
+	}
+	// Active closes enter Shutdown before joining native callbacks. Release
+	// reentrant Close calls before waiting for those callbacks to return.
+	for _, cc := range conns {
+		for state := cc.GetState(); state != connectivity.Shutdown; state = cc.GetState() {
+			if !cc.WaitForStateChange(ctx, state) {
+				break
+			}
+		}
+	}
+	if shutdown != nil {
+		close(shutdown)
+	}
+	for range conns {
+		select {
+		case err := <-finished:
+			if err != nil && !errors.Is(err, grpc.ErrClientConnClosing) && firstErr == nil {
+				firstErr = err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	return firstErr
 }

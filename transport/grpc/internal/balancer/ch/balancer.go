@@ -179,8 +179,9 @@ type hashSubConn struct {
 
 // ringNode is a node on the hash ring.
 type ringNode struct {
-	hash uint32
-	sc   balancer.SubConn
+	hash   uint32
+	index  uint32
+	member *hashSubConn
 }
 
 // consistentRing is a consistent hash ring sorted by hash value in ascending order.
@@ -222,12 +223,22 @@ func newConsistentRing(subConns []*hashSubConn) *consistentRing {
 		if hashes == nil {
 			hashes = virtualHashes(sc.key)
 		}
-		for _, hash := range hashes {
-			nodes = append(nodes, ringNode{hash: hash, sc: sc.sc})
+		for index, hash := range hashes {
+			nodes = append(nodes, ringNode{hash: hash, index: uint32(index), member: sc})
 		}
 	}
 
-	sort.Slice(nodes, func(i, j int) bool { return nodes[i].hash < nodes[j].hash })
+	// Map iteration order must not decide which member owns a tied point.
+	sort.Slice(nodes, func(i, j int) bool {
+		a, b := nodes[i], nodes[j]
+		if a.hash != b.hash {
+			return a.hash < b.hash
+		}
+		if a.member.key != b.member.key {
+			return a.member.key < b.member.key
+		}
+		return a.index < b.index
+	})
 
 	return &consistentRing{nodes: nodes}
 }
@@ -246,7 +257,7 @@ func (r *consistentRing) get(key string) (balancer.SubConn, bool) {
 		idx = 0
 	}
 
-	return r.nodes[idx].sc, true
+	return r.nodes[idx].member.sc, true
 }
 
 // hashKeyCtxKey is the context key for the consistent hash key.

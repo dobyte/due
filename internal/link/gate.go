@@ -79,8 +79,9 @@ func (l *GateLinker) AskGate(ctx context.Context, gid string, uid int64) (string
 // A lookup can publish only while its own marker is still in the cache.
 // A bind replaces the marker and an unbind removes it.
 type gateLookup struct {
-	done chan struct{}
-	err  error // Published by closing done, never retained in the cache.
+	reset bool // Released by a subscription gap, not an unbind.
+	done  chan struct{}
+	err   error // Published by closing done, never retained in the cache.
 }
 
 // LocateGate returns the gate where the user is located.
@@ -88,6 +89,7 @@ func (l *GateLinker) LocateGate(ctx context.Context, uid int64) (string, error) 
 	if l.opts.Locator == nil {
 		return "", errors.ErrNotFoundLocator
 	}
+	retried := false
 	for {
 		if value, ok := l.sources.Load(uid); ok {
 			switch current := value.(type) {
@@ -130,6 +132,14 @@ func (l *GateLinker) LocateGate(ctx context.Context, uid int64) (string, error) 
 			}
 			close(lookup.done)
 			return "", err
+		}
+		// Synchronize with the reset that may have removed our marker.
+		l.bindMu.Lock()
+		reset := lookup.reset
+		l.bindMu.Unlock()
+		if reset && !retried && ctx.Err() == nil {
+			retried = true
+			continue
 		}
 		if err != nil {
 			return "", err
@@ -369,10 +379,18 @@ func (l *GateLinker) doDirectIsOnline(ctx context.Context, args *IsOnlineArgs) (
 
 // doIndirectIsOnline locates the user's gate and checks whether the user is online there.
 func (l *GateLinker) doIndirectIsOnline(ctx context.Context, args *IsOnlineArgs) (bool, error) {
+	var offline bool
 	v, err := l.doRPC(ctx, args.Target, func(_ string, client *gate.Client, index, total int) (bool, any, error) {
 		isOnline, err := client.IsOnline(ctx, args.Kind, args.Target)
+		if err == nil && !isOnline && index < total {
+			offline = true
+			return true, false, nil
+		}
 		return sessionResult(index, total, isOnline, err)
 	})
+	if offline && errors.Is(err, errors.ErrNotFoundUserLocation) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -915,7 +933,11 @@ func (l *GateLinker) WatchUserLocate() {
 	}
 
 	startWatch(l.watches, func(ctx context.Context) (locate.Watcher, error) {
-		return l.opts.Locator.Watch(ctx, cluster.Gate.String())
+		w, err := l.opts.Locator.Watch(ctx, cluster.Gate.String())
+		if err != nil {
+			return nil, err
+		}
+		return locationWatch{Watcher: w, reset: l.resetLocations}, nil
 	}, func(events []*locate.Event) {
 		for _, event := range events {
 			switch event.Type {

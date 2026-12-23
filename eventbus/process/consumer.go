@@ -1,8 +1,10 @@
 package process
 
 import (
+	"bytes"
 	"sync"
 
+	"github.com/dobyte/due/v2/core/value"
 	"github.com/dobyte/due/v2/eventbus"
 	"github.com/dobyte/due/v2/task"
 	"github.com/dobyte/due/v2/utils/xrand"
@@ -45,30 +47,24 @@ func (c *consumer) delSubscription(sub *subscription) (found bool, empty bool) {
 
 // dispatch dispatches an event.
 func (c *consumer) dispatch(event *eventbus.Event) {
+	// Removal replaces the slice; append never changes existing elements.
 	c.rw.RLock()
-	defer c.rw.RUnlock()
-
-	if c.balance {
-		if len(c.subscriptions) == 0 {
-			return
-		}
-
-		sub := c.subscriptions[xrand.IntR(0, len(c.subscriptions)-1)]
-
+	subs := c.subscriptions
+	c.rw.RUnlock()
+	if c.balance && len(subs) > 0 {
+		i := xrand.IntR(0, len(subs)-1)
+		subs = subs[i : i+1]
+	}
+	for _, sub := range subs {
 		if sub.handler == nil {
-			return
+			continue
 		}
-
-		task.Add(func() { sub.handler(event) })
-	} else {
-		for _, sub := range c.subscriptions {
-			handler := sub.handler
-
-			if handler == nil {
-				continue
+		copyEvent := *event
+		if event.Payload != nil {
+			if buf, ok := event.Payload.Value().([]byte); ok {
+				copyEvent.Payload = value.NewValue(bytes.Clone(buf))
 			}
-
-			task.Add(func() { handler(event) })
 		}
+		task.Add(func() { sub.handler(&copyEvent) })
 	}
 }

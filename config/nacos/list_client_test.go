@@ -880,19 +880,19 @@ func TestSearchFailureLogging(t *testing.T) {
 		ctx:  ctx,
 	}
 
-	source.search()
+	source.applyCatalog(<-source.startScan(), nil)
 	if !source.searchFailed {
 		t.Fatal("expect the failure state to be recorded")
 	}
 
 	// A second failure keeps the state, so the warning is not repeated.
-	source.search()
+	source.applyCatalog(<-source.startScan(), nil)
 	if !source.searchFailed {
 		t.Fatal("expect the failure state to survive consecutive failures")
 	}
 
 	stub.searchErr = nil
-	source.search()
+	source.applyCatalog(<-source.startScan(), nil)
 	if source.searchFailed {
 		t.Fatal("expect the failure state to be cleared after a successful search")
 	}

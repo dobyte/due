@@ -35,12 +35,12 @@ func stateAddrs(state *resolver.State) []string {
 	return addrs
 }
 
-// addrWeight reads the weight from the address attributes.
+// addrWeight reads the weight from the balancer attributes.
 func addrWeight(addr resolver.Address) uint32 {
-	if addr.Attributes == nil {
+	if addr.BalancerAttributes == nil {
 		return 0
 	}
-	v, _ := addr.Attributes.Value(wrr.WeightAttrKey).(uint32)
+	v, _ := addr.BalancerAttributes.Value(wrr.WeightAttrKey).(uint32)
 	return v
 }
 
@@ -216,6 +216,9 @@ func TestUpdateStates_WeightPreserved(t *testing.T) {
 			}
 			if len(state.Addresses) != 1 {
 				t.Fatalf("expected 1 address, got %d", len(state.Addresses))
+			}
+			if state.Addresses[0].Attributes != nil {
+				t.Fatal("weight leaked into transport attributes")
 			}
 			if w := addrWeight(state.Addresses[0]); w != tt.wantWeight {
 				t.Errorf("weight mismatch: got %d, want %d", w, tt.wantWeight)

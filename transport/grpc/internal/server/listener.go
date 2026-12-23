@@ -1,14 +1,12 @@
 package server
 
 import (
-	"context"
 	"net"
 	"strconv"
 	"sync"
-	"time"
 
 	xnet "github.com/dobyte/due/v2/core/net"
-	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/credentials"
 )
 
 // listener keeps ownership of accepted sockets even before gRPC finishes a
@@ -17,14 +15,11 @@ type listener struct {
 	net.Listener
 	mu     sync.Mutex
 	active map[*trackedConn]struct{}
-	// Only needed when native ServerOptions may install dispatching credentials.
-	handshakes map[*net.TCPAddr]*trackedConn
 }
 
 type trackedConn struct {
 	*net.TCPConn
-	owner       *listener
-	established bool
+	owner *listener
 }
 
 // Bind once, then derive the advertised endpoint from the assigned port.
@@ -63,70 +58,38 @@ func (l *listener) Accept() (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 	l.active[conn] = struct{}{}
-	if l.handshakes != nil {
-		l.handshakes[conn.RemoteAddr().(*net.TCPAddr)] = conn
-	}
 	l.mu.Unlock()
 	return conn, nil
 }
 
-// grpc-go clears the handshake deadline after newHTTP2Transport returns,
-// including when credentials return ErrConnDispatched. Only TagConn confirms
-// that gRPC actually owns a transport. Do not abort an unclaimed socket.
-func (c *trackedConn) SetDeadline(t time.Time) error {
-	if t.IsZero() {
-		c.owner.mu.Lock()
-		if c.owner.handshakes != nil && !c.established {
-			delete(c.owner.active, c)
-		}
-		c.owner.mu.Unlock()
-	}
-	return c.TCPConn.SetDeadline(t)
+// Track the raw socket, regardless of the wrapper or peer address returned
+// by the credentials. Only an explicit dispatch transfers ownership.
+type trackingCredentials struct {
+	credentials.TransportCredentials
 }
 
-// connectionTracker observes successful gRPC handshakes without inspecting
-// opaque grpc.ServerOptions or changing credentials supplied by the caller.
-type connectionTracker struct {
-	listener *listener
+func (c trackingCredentials) Clone() credentials.TransportCredentials {
+	return trackingCredentials{c.TransportCredentials.Clone()}
 }
 
-func (h *connectionTracker) TagConn(ctx context.Context, info *stats.ConnTagInfo) context.Context {
-	remote, ok := info.RemoteAddr.(*net.TCPAddr)
-	if !ok {
-		return ctx
-	}
-	var (
-		c *trackedConn
-		l = h.listener
-	)
-	l.mu.Lock()
-	c = l.handshakes[remote]
-	if c != nil {
-		delete(l.handshakes, remote)
-		c.established = true
-		if l.active != nil {
-			l.active[c] = struct{}{}
-			c = nil
+func (c trackingCredentials) ServerHandshake(raw net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	conn, info, err := c.TransportCredentials.ServerHandshake(raw)
+	if err == credentials.ErrConnDispatched {
+		if tracked, ok := raw.(*trackedConn); ok {
+			tracked.release()
 		}
 	}
-	l.mu.Unlock()
-	if c != nil {
-		_ = c.Close()
-	}
-	return ctx
+	return conn, info, err
 }
 
-func (*connectionTracker) HandleConn(context.Context, stats.ConnStats) {}
-func (*connectionTracker) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
-	return ctx
-}
-func (*connectionTracker) HandleRPC(context.Context, stats.RPCStats) {}
-
-func (c *trackedConn) Close() error {
+func (c *trackedConn) release() {
 	c.owner.mu.Lock()
 	delete(c.owner.active, c)
-	delete(c.owner.handshakes, c.RemoteAddr().(*net.TCPAddr))
 	c.owner.mu.Unlock()
+}
+
+func (c *trackedConn) Close() error {
+	c.release()
 	return c.TCPConn.Close()
 }
 

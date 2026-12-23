@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/attributes"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/resolver"
 )
 
@@ -46,6 +47,7 @@ func TestEndpointUpdates(t *testing.T) {
 		t.Run(builder.Name(), func(t *testing.T) {
 			var (
 				multi *subConn
+				md    = metadata.Pairs("region", "west")
 				cc    = &channel{}
 				b     = builder.Build(cc, balancer.BuildOptions{})
 				state = resolver.State{Endpoints: []resolver.Endpoint{
@@ -105,6 +107,11 @@ func TestEndpointUpdates(t *testing.T) {
 					t.Fatalf("multi-address instance received %d picks, want 75", count)
 				}
 			}
+			state.Endpoints[0].Addresses[0].Metadata = &md
+			update(state)
+			if multi.addresses[0].Metadata != &md {
+				t.Fatal("metadata change did not reach the active SubConn")
+			}
 			update(resolver.State{})
 			if _, err := cc.state.Picker.Pick(balancer.PickInfo{}); err == nil || !multi.closed {
 				t.Fatal("retained explicitly removed backend")
@@ -162,5 +169,39 @@ func TestAddressWeightIndependentOfOrder(t *testing.T) {
 		if count != tt.want {
 			t.Fatalf("picked %d, want %d", count, tt.want)
 		}
+	}
+}
+
+func TestNonComparableMetadata(t *testing.T) {
+	for _, builder := range []balancer.Builder{&random.Builder{}, &wrr.Builder{}, &ch.Builder{}} {
+		t.Run(builder.Name(), func(t *testing.T) {
+			var (
+				cc    = &channel{}
+				b     = builder.Build(cc, balancer.BuildOptions{})
+				md    = metadata.Pairs("region", "east")
+				state = resolver.State{Endpoints: []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: "a"}}}}}
+			)
+			defer b.Close()
+			for _, value := range []any{(*metadata.MD)(nil), md, md, &md, []int{1}, []int{2}, struct{ Data any }{Data: md}} {
+				state.Endpoints[0].Addresses[0].Metadata = value
+				if err := b.UpdateClientConnState(balancer.ClientConnState{ResolverState: state}); err != nil {
+					t.Fatal(err)
+				}
+				if len(cc.created) != 1 {
+					t.Fatal("replaced subchannel")
+				}
+				if state.Endpoints[0].Addresses[0].Metadata == nil {
+					t.Fatal("mutated resolver data")
+				}
+				got := cc.created[0].addresses[0].Metadata
+				if ptr, ok := value.(*metadata.MD); ok && ptr != nil {
+					if got != &md {
+						t.Fatal("lost transport metadata")
+					}
+				} else if got != nil {
+					t.Fatalf("passed %T to grpc-go", got)
+				}
+			}
+		})
 	}
 }

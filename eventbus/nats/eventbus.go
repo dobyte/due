@@ -3,140 +3,221 @@ package nats
 import (
 	"context"
 	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
 
-	"github.com/dobyte/due/v2/core/value"
-	"github.com/dobyte/due/v2/encoding/json"
+	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/eventbus"
-	"github.com/dobyte/due/v2/log"
-	"github.com/dobyte/due/v2/utils/xconv"
-	"github.com/dobyte/due/v2/utils/xtime"
+	"github.com/dobyte/due/v2/eventbus/driver"
 	"github.com/dobyte/due/v2/utils/xuuid"
 	"github.com/nats-io/nats.go"
 )
 
+// Eventbus delivers events through NATS.
 type Eventbus struct {
-	err     error
-	opts    *options
-	builtin bool
-	pool    *sync.Pool
+	opts     *options
+	life     *driver.Lifetime
+	current  atomic.Pointer[nats.Conn]
+	restored atomic.Pointer[nats.Conn] // all active subscriptions are on this connection
+	dial     chan struct{}
+	setup    chan struct{}
+	mu       sync.Mutex
+	active   map[*subscription]*nats.Conn
+	changed  chan struct{}
+	// Only the dial owner changes the cooldown and the last error.
+	retry   time.Time
+	dialErr error
 }
 
+// NewEventbus creates a NATS event bus.
 func NewEventbus(opts ...Option) *Eventbus {
-	o := defaultOptions()
+	var (
+		b *Eventbus
+		o = defaultOptions()
+	)
 	for _, opt := range opts {
 		opt(o)
 	}
-
-	eb := &Eventbus{}
-	eb.opts = o
-	eb.pool = &sync.Pool{New: func() any { return &data{} }}
-
-	if o.conn == nil {
-		o.conn, eb.err = nats.Connect(o.url, nats.Timeout(o.timeout))
-		eb.builtin = true
+	b = &Eventbus{
+		opts: o, life: driver.NewLifetime(context.Background()),
+		dial: make(chan struct{}, 1), setup: make(chan struct{}, 1),
+		active: make(map[*subscription]*nats.Conn), changed: make(chan struct{}),
 	}
-
-	return eb
+	_, _ = b.connection(b.life.Context())
+	return b
 }
 
-// Publish publishes an event.
-func (eb *Eventbus) Publish(ctx context.Context, topic string, payload any) error {
-	if eb.err != nil {
-		return eb.err
-	}
-
-	buf, err := eb.serialize(topic, payload)
-	if err != nil {
-		return err
-	}
-
-	return eb.opts.conn.Publish(eb.doMakeChannel(topic), buf)
-}
-
-// Subscribe subscribes to an event.
-func (eb *Eventbus) Subscribe(ctx context.Context, topic string, handler eventbus.EventHandler, balance ...bool) (eventbus.Subscription, error) {
-	if eb.err != nil {
-		return nil, eb.err
-	}
-
-	var (
-		err     error
-		sub     *nats.Subscription
-		channel = eb.doMakeChannel(topic)
-	)
-
-	if len(balance) > 0 && balance[0] {
-		sub, err = eb.opts.conn.QueueSubscribe(channel, "queue", eb.subscribeHandler(handler))
-	} else {
-		sub, err = eb.opts.conn.Subscribe(channel, eb.subscribeHandler(handler))
-	}
-	if err != nil {
+// Let nats.go handle RECONNECTING. Only a terminally CLOSED owned
+// connection needs replacement. Borrowed connections are never replaced.
+func (b *Eventbus) connection(ctx context.Context) (*nats.Conn, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	return &subscription{sub: sub}, nil
-}
-
-// subscribeHandler returns the handler that handles subscribed events.
-func (eb *Eventbus) subscribeHandler(handler eventbus.EventHandler) func(msg *nats.Msg) {
-	return func(msg *nats.Msg) {
-		event, err := eb.deserialize(msg.Data)
-		if err != nil {
-			log.Errorf("invalid event data: %v", err)
-			return
+	if b.opts.conn != nil {
+		if b.opts.conn.IsClosed() {
+			return nil, nats.ErrConnectionClosed
 		}
-
-		handler(event)
+		return b.opts.conn, nil
 	}
+	if conn := b.current.Load(); conn != nil && !conn.IsClosed() {
+		return conn, nil
+	}
+	select {
+	case b.dial <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-b.life.Context().Done():
+		return nil, errors.ErrIllegalOperation
+	}
+	defer func() { <-b.dial }()
+	if conn := b.current.Load(); conn != nil && !conn.IsClosed() {
+		return conn, nil
+	}
+	if b.dialErr != nil && time.Now().Before(b.retry) {
+		return nil, b.dialErr
+	}
+	conn, err := nats.Connect(b.opts.url, nats.Timeout(b.opts.timeout), nats.MaxReconnects(-1), nats.PermissionErrOnSubscribe(true))
+	b.dialErr = err
+	if err != nil {
+		b.retry = time.Now().Add(time.Second)
+		return nil, err
+	}
+	b.current.Store(conn)
+	return conn, nil
 }
 
-// Close stops listening.
-func (eb *Eventbus) Close() error {
-	if eb.err != nil {
-		return eb.err
+// Record the binding only after the server has processed SUB. Keep the old
+// binding during recovery so a publisher cannot race ahead on a new socket.
+func (b *Eventbus) bind(s *subscription, conn *nats.Conn) {
+	if b.opts.conn != nil {
+		return
 	}
-
-	if eb.builtin {
-		eb.opts.conn.Close()
+	b.mu.Lock()
+	if conn == nil {
+		delete(b.active, s)
+	} else {
+		b.active[s] = conn
+		if b.restored.Load() != conn {
+			b.restored.Store(nil)
+		}
 	}
+	close(b.changed)
+	b.changed = make(chan struct{})
+	b.mu.Unlock()
+}
 
+func (b *Eventbus) restoring(conn *nats.Conn, channel string) <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	all := true
+	for sub, bound := range b.active {
+		if bound != conn && sub.ctx.Err() == nil {
+			if sub.matches(channel) {
+				return b.changed
+			}
+			all = false
+		}
+	}
+	if all {
+		b.restored.Store(conn)
+	}
 	return nil
 }
 
-func (eb *Eventbus) doMakeChannel(topic string) string {
-	if eb.opts.prefix == "" {
-		return topic
-	} else {
-		return eb.opts.prefix + ":" + topic
+func (b *Eventbus) waitRestored(ctx context.Context, conn *nats.Conn, channel string) error {
+	if b.opts.conn != nil || b.restored.Load() == conn {
+		return nil
 	}
+	changed := b.restoring(conn, channel)
+	if changed == nil {
+		return nil
+	}
+	wait, cancel := context.WithTimeout(ctx, b.opts.timeout)
+	defer cancel()
+	for changed != nil {
+		select {
+		case <-b.life.Context().Done():
+			return errors.ErrIllegalOperation
+		case <-wait.Done():
+			return wait.Err()
+		case <-changed:
+			if conn.IsClosed() {
+				return nats.ErrConnectionClosed
+			}
+			changed = b.restoring(conn, channel)
+		}
+	}
+	return nil
 }
 
-// serialize serializes an event.
-func (eb *Eventbus) serialize(topic string, payload any) ([]byte, error) {
-	d := eb.pool.Get().(*data)
-	defer eb.pool.Put(d)
-
-	d.ID = xuuid.UUID()
-	d.Topic = topic
-	d.Payload = xconv.String(payload)
-	d.Timestamp = xtime.Now().UnixNano()
-
-	return json.Marshal(d)
+// Publish creates a new ID for each publish attempt.
+func (b *Eventbus) Publish(ctx context.Context, topic string, payload any) error {
+	return b.PublishWithID(ctx, topic, xuuid.UUID(), payload)
 }
 
-// deserialize deserializes an event.
-func (eb *Eventbus) deserialize(v []byte) (*eventbus.Event, error) {
-	d := eb.pool.Get().(*data)
-	defer eb.pool.Put(d)
+// PublishWithID preserves the supplied ID without deduplicating messages.
+func (b *Eventbus) PublishWithID(ctx context.Context, topic, id string, payload any) error {
+	if err := b.life.Begin(ctx); err != nil {
+		return err
+	}
+	defer b.life.End()
+	raw, err := driver.Encode(topic, id, payload, time.Now())
+	if err != nil {
+		return err
+	}
+	conn, err := b.connection(ctx)
+	if err != nil {
+		return err
+	}
+	channel := b.doMakeChannel(topic)
+	if err = b.waitRestored(ctx, conn, channel); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	return conn.Publish(channel, raw)
+}
 
-	if err := json.Unmarshal(v, d); err != nil {
+// Subscribe waits for the server to process the subscription.
+func (b *Eventbus) Subscribe(ctx context.Context, topic string, handler eventbus.EventHandler, balance ...bool) (eventbus.Subscription, error) {
+	if handler == nil || topic == "" || !utf8.ValidString(topic) {
+		return nil, errors.ErrInvalidArgument
+	}
+	if err := b.life.Begin(ctx); err != nil {
 		return nil, err
 	}
+	defer b.life.End()
+	lifetime, cancel := context.WithCancel(b.life.Context())
+	s := &subscription{
+		eb: b, ctx: lifetime, cancel: cancel, done: make(chan struct{}),
+		channel: b.doMakeChannel(topic), balance: len(balance) > 0 && balance[0],
+		handler: driver.Adapt(handler),
+	}
+	sub, first, err := s.open(ctx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	b.life.Go(func() { s.run(sub, first) })
+	return s, nil
+}
 
-	return &eventbus.Event{
-		ID:        d.ID,
-		Topic:     d.Topic,
-		Payload:   value.NewValue(d.Payload),
-		Timestamp: xtime.UnixNano(d.Timestamp),
-	}, nil
+// Close stops subscriptions and releases resources owned by the bus.
+func (b *Eventbus) Close() error {
+	return b.life.Close(func() error {
+		b.restored.Store(nil)
+		if conn := b.current.Swap(nil); conn != nil {
+			conn.Close()
+		}
+		return nil
+	})
+}
+
+func (b *Eventbus) doMakeChannel(topic string) string {
+	if b.opts.prefix == "" {
+		return topic
+	}
+	return b.opts.prefix + ":" + topic
 }

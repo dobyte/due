@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"net"
 	"reflect"
 	"slices"
 	"sync"
@@ -10,6 +9,8 @@ import (
 
 	"github.com/dobyte/due/v2/core/endpoint"
 	"github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/log"
+	"github.com/dobyte/due/v2/utils/xreflect"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -49,7 +50,6 @@ type Options struct {
 func NewServer(opts *Options) (*Server, error) {
 	var (
 		isSecure   bool
-		tracker    *connectionTracker
 		serverOpts = make([]grpc.ServerOption, 0, len(opts.ServerOpts)+5)
 	)
 	serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(recoverInterceptor), grpc.ChainStreamInterceptor(recoverStream))
@@ -69,23 +69,30 @@ func NewServer(opts *Options) (*Server, error) {
 	}
 
 	native := grpc.NewServer(serverOpts...)
-	if opts.ShutdownTimeout > 0 && len(opts.ServerOpts) > 0 && !isSecure && !noTransportCredentials(native) {
-		// Opaque options may install credentials that transfer a socket.
-		// No service or listener is attached yet. Stop the unused server
-		// (including any stream workers) before building the tracked one.
-		native.Stop()
-		tracker = &connectionTracker{}
-		serverOpts = slices.Insert(serverOpts, 0, grpc.StatsHandler(tracker))
-		native = grpc.NewServer(serverOpts...)
+	if len(opts.ServerOpts) > 0 && !isSecure {
+		cred, err := serverCredentials(native)
+		if err != nil {
+			native.Stop()
+			return nil, err
+		}
+		if cred != nil {
+			if xreflect.IsNil(cred) {
+				native.Stop()
+				return nil, errors.ErrInvalidArgument
+			}
+			isSecure = advertisesTLS(cred)
+		}
+		if cred != nil && opts.ShutdownTimeout > 0 {
+			// Reapply the options with a decorator on the effective credentials.
+			// Stop any stream workers on the unused server before rebuilding.
+			native.Stop()
+			native = grpc.NewServer(append(serverOpts, grpc.Creds(trackingCredentials{cred}))...)
+		}
 	}
 	ln, listenAddr, exposeAddr, err := listen(opts.Addr, opts.Expose)
 	if err != nil {
 		native.Stop()
 		return nil, err
-	}
-	if tracker != nil {
-		ln.handshakes = make(map[*net.TCPAddr]*trackedConn)
-		tracker.listener = ln
 	}
 	s := &Server{
 		server:          native,
@@ -98,17 +105,37 @@ func NewServer(opts *Options) (*Server, error) {
 	return s, nil
 }
 
-// grpc-go v1.86.0 has no exported query for the effective credentials of
-// opaque ServerOptions. Inspect only nilness on a fresh, unserved server.
-// Never extract credentials or modify private fields. If the layout changes,
-// retain TagConn tracking rather than risk closing a dispatched connection.
-func noTransportCredentials(s *grpc.Server) bool {
+// Some server-only implementations embed a nil TransportCredentials and
+// supply just ServerHandshake. Preserve their previous endpoint flag when
+// Info is unavailable, without replacing or bypassing the actual handshake.
+func advertisesTLS(cred credentials.TransportCredentials) (secure bool) {
+	defer func() {
+		if recover() != nil {
+			log.Warn("grpc server credentials Info failed, retaining is_secure=false")
+		}
+	}()
+	return cred.Info().SecurityProtocol == "tls"
+}
+
+// grpc-go v1.86.0 exposes neither a getter for the effective credentials
+// nor a handshake-result hook. Read only the checked interface on a fresh,
+// unserved server. Never write private fields or guess offsets. Fail setup
+// on layout drift rather than silently closing another protocol's sockets.
+func serverCredentials(s *grpc.Server) (credentials.TransportCredentials, error) {
 	opts := reflect.ValueOf(s).Elem().FieldByName("opts")
-	if opts.Kind() != reflect.Struct {
-		return false
+	if opts.Kind() == reflect.Struct {
+		field := opts.FieldByName("creds")
+		if field.CanAddr() && field.Type() == reflect.TypeFor[credentials.TransportCredentials]() {
+			if field.IsNil() {
+				return nil, nil
+			}
+			value := reflect.NewAt(field.Type(), field.Addr().UnsafePointer()).Elem()
+			if cred, ok := value.Interface().(credentials.TransportCredentials); ok {
+				return cred, nil
+			}
+		}
 	}
-	creds := opts.FieldByName("creds")
-	return creds.IsValid() && creds.Type() == reflect.TypeFor[credentials.TransportCredentials]() && creds.IsNil()
+	return nil, errors.New("unsupported grpc server credentials layout")
 }
 
 // Addr returns the server listening address.

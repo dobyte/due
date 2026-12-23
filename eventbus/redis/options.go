@@ -71,9 +71,9 @@ type options struct {
 	// Key prefix, defaults to due:eventbus.
 	prefix string
 
-	// Message retention duration.
-	// Unconsumed messages older than this are dropped automatically. Defaults to 0, which keeps no
-	// messages and drops unconsumed messages immediately.
+	// A positive duration filters expired group events and sets the stream
+	// retention window. Zero protects unread entries of an existing group.
+	// Pending entries are protected regardless of the retention window.
 	staleDuration time.Duration
 }
 

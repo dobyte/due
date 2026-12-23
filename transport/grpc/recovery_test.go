@@ -9,6 +9,7 @@ import (
 	"time"
 
 	grpc "github.com/dobyte/due/transport/grpc/v2"
+	"github.com/dobyte/due/transport/grpc/v2/internal/resolver/discovery"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/registry"
 	grpcapi "google.golang.org/grpc"
@@ -388,6 +389,34 @@ func TestNativeEndpointUpdates(t *testing.T) {
 			expect(b.Addr(), 2)
 			if err := checkHealth(t, cc); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestWeightChangesReuseTransport(t *testing.T) {
+	s, _ := healthServer(t, health.NewServer())
+	for _, mode := range []grpc.Dispatch{grpc.RoundRobin, grpc.WeightedRoundRobin} {
+		t.Run(string(mode), func(t *testing.T) {
+			var (
+				r        = discovery.NewBuilder()
+				observer = &rpcObserver{}
+				tr       = grpc.NewTransporter(grpc.WithClientDispatch(mode), grpc.WithClientDialOptions(
+					grpcapi.WithResolvers(r), grpcapi.WithNoProxy(), grpcapi.WithStatsHandler(observer),
+				))
+				cc = connection(t, tr, "discovery://health")
+			)
+			defer tr.Close()
+			for weight := range 4 {
+				r.UpdateStates([]*registry.ServiceInstance{{
+					ID: "one", State: "work", Endpoint: "grpc://" + s.Addr(), Services: []string{"health"}, Weight: weight + 1,
+				}})
+				if err := checkHealth(t, cc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := observer.connections.Load(); got != 1 {
+				t.Fatalf("got %d connections for weight-only changes", got)
 			}
 		})
 	}

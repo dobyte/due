@@ -62,6 +62,7 @@ type Source struct {
 	rescan       chan struct{}
 	dirtyMu      sync.Mutex
 	dirty        map[string]struct{}
+	refreshState refreshState          // Owned exclusively by refresh.
 	baseline     map[string]string     // Last full load for direct Watch calls, guarded by cacheMu.
 	listening    map[string]struct{}   // dataIds whose listener is registered; refresh goroutine only
 	searchFailed bool                  // Whether a search failure was logged; refresh goroutine only
@@ -106,6 +107,7 @@ func NewSource(opts ...Option) config.Source {
 	s.wake = make(chan struct{}, 1)
 	s.rescan = make(chan struct{}, 1)
 	s.dirty = make(map[string]struct{})
+	s.refreshState = newRefreshState(len(s.fixedItems()) > 0)
 	s.cache = make(map[string]cachedItem)
 
 	if o.client == nil {

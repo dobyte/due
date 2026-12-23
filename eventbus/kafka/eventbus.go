@@ -4,362 +4,288 @@ import (
 	"context"
 	"strings"
 	"sync"
-	"sync/atomic"
+	"time"
+	"unicode/utf8"
 
 	"github.com/IBM/sarama"
-	"github.com/dobyte/due/v2/core/value"
-	"github.com/dobyte/due/v2/encoding/json"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/eventbus"
-	"github.com/dobyte/due/v2/log"
-	"github.com/dobyte/due/v2/utils/xconv"
-	"github.com/dobyte/due/v2/utils/xtime"
+	"github.com/dobyte/due/v2/eventbus/driver"
 	"github.com/dobyte/due/v2/utils/xuuid"
 )
 
-// Eventbus is a Kafka eventbus.
+// Eventbus delivers events through Kafka.
 type Eventbus struct {
-	ctx          context.Context
-	cancel       context.CancelFunc
-	opts         *options
-	err          error
-	consumer     sarama.Consumer
-	producer     sarama.SyncProducer
-	clusterAdmin sarama.ClusterAdmin
-	builtin      bool
-	pool         *sync.Pool
-	rw           sync.RWMutex
-	consumers    map[string]*consumer
-	closed       atomic.Bool
+	opts           *options
+	life           *driver.Lifetime
+	connector      driver.Connector
+	adminConnector driver.Connector
+	deadConnector  driver.Connector
+	deadProducer   sarama.SyncProducer
+	client         sarama.Client
+	consumer       sarama.Consumer
+	producer       sarama.SyncProducer
+	clusterAdmin   sarama.ClusterAdmin
+	mu             sync.Mutex
+	consumers      map[string]*consumer
 }
 
-// NewEventbus returns a new eventbus.
+// Sarama's admin closes the supplied client, unlike its producer and consumer.
+type borrowedClient struct{ sarama.Client }
+
+func (borrowedClient) Close() error { return nil }
+
+// NewEventbus creates a Kafka event bus.
 func NewEventbus(opts ...Option) *Eventbus {
-	o := defaultOptions()
+	var (
+		b *Eventbus
+		o = defaultOptions()
+	)
 	for _, opt := range opts {
 		opt(o)
 	}
-
-	eb := &Eventbus{}
-	eb.opts = o
-	eb.pool = &sync.Pool{New: func() any { return &data{} }}
-	eb.consumers = make(map[string]*consumer)
-	eb.ctx, eb.cancel = context.WithCancel(o.ctx)
-
-	if o.client == nil {
-		config := sarama.NewConfig()
-		config.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRoundRobin()}
-		config.Consumer.Offsets.Initial = sarama.OffsetNewest
-		config.Consumer.Return.Errors = true
-		config.Producer.Partitioner = sarama.NewHashPartitioner
-		config.Producer.RequiredAcks = sarama.WaitForAll
-		config.Producer.Return.Successes = true
-		config.Producer.Return.Errors = true
-
-		if o.version != "" {
-			config.Version, eb.err = sarama.ParseKafkaVersion(o.version)
-		}
-
-		if eb.err != nil {
-			return eb
-		}
-
-		o.client, eb.err = sarama.NewClient(o.addrs, config)
-
-		if eb.err != nil {
-			return eb
-		}
-
-		eb.builtin = true
-	}
-
-	eb.consumer, eb.err = sarama.NewConsumerFromClient(o.client)
-	if eb.err != nil {
-		if eb.builtin {
-			_ = o.client.Close()
-		}
-		return eb
-	}
-
-	eb.producer, eb.err = sarama.NewSyncProducerFromClient(o.client)
-	if eb.err != nil {
-		_ = eb.consumer.Close()
-		if eb.builtin {
-			_ = o.client.Close()
-		}
-		return eb
-	}
-
-	if o.autoCreateTopic {
-		if clusterAdmin, err := sarama.NewClusterAdminFromClient(o.client); err != nil {
-			log.Warnf("create cluster admin failed: %v", err)
-			o.autoCreateTopic = false
-		} else {
-			eb.clusterAdmin = clusterAdmin
-		}
-	}
-
-	return eb
+	b = &Eventbus{opts: o, life: driver.NewLifetime(o.ctx), consumers: make(map[string]*consumer)}
+	_ = b.open(o.ctx)
+	return b
 }
 
-// Publish publishes an event.
-func (eb *Eventbus) Publish(ctx context.Context, topic string, payload any) error {
-	if eb.err != nil {
-		return eb.err
-	}
+func (b *Eventbus) open(ctx context.Context) error {
+	return b.connector.Open(ctx, b.life.Context(), b.connect)
+}
 
-	if eb.closed.Load() {
-		return errors.ErrIllegalOperation
+func (b *Eventbus) connect() (err error) {
+	var (
+		reader   sarama.Consumer
+		producer sarama.SyncProducer
+		o        = b.opts
+		client   = o.client
+	)
+	if client == nil {
+		cfg := sarama.NewConfig()
+		cfg.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRoundRobin()}
+		cfg.Consumer.Offsets.Initial = sarama.OffsetNewest
+		cfg.Consumer.Return.Errors = true
+		cfg.Producer.Partitioner = sarama.NewHashPartitioner
+		cfg.Producer.RequiredAcks = sarama.WaitForAll
+		cfg.Producer.Return.Successes = true
+		cfg.Producer.Return.Errors = true
+		if o.version != "" {
+			cfg.Version, err = sarama.ParseKafkaVersion(o.version)
+			if err != nil {
+				return err
+			}
+		}
+		client, err = sarama.NewClient(o.addrs, cfg)
+		if err != nil {
+			return err
+		}
 	}
+	defer func() {
+		if err != nil {
+			if producer != nil {
+				_ = producer.Close()
+			}
+			if reader != nil {
+				_ = reader.Close()
+			}
+			if o.client == nil {
+				_ = client.Close()
+			}
+		}
+	}()
+	if reader, err = sarama.NewConsumerFromClient(client); err != nil {
+		return err
+	}
+	if producer, err = sarama.NewSyncProducerFromClient(client); err != nil {
+		return err
+	}
+	b.client, b.consumer, b.producer = client, reader, producer
+	return nil
+}
 
-	buf, err := eb.serialize(topic, payload)
+// Publish creates a new ID for each publish attempt.
+func (b *Eventbus) Publish(ctx context.Context, topic string, payload any) error {
+	return b.PublishWithID(ctx, topic, xuuid.UUID(), payload)
+}
+
+// PublishWithID preserves the supplied ID without deduplicating messages.
+func (b *Eventbus) PublishWithID(ctx context.Context, topic, id string, payload any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	raw, err := driver.Encode(topic, id, payload, time.Now())
 	if err != nil {
 		return err
 	}
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-		_, _, err = eb.producer.SendMessage(&sarama.ProducerMessage{
-			Topic: eb.doMakeChannel(topic),
-			Value: sarama.ByteEncoder(buf),
-		})
+	if err = b.life.Begin(ctx); err != nil {
 		return err
 	}
+	defer b.life.End()
+	if err = b.open(ctx); err != nil {
+		return err
+	}
+	return send(b.producer, b.doMakeChannel(topic), raw)
 }
 
-// Subscribe subscribes to an event.
-func (eb *Eventbus) Subscribe(ctx context.Context, topic string, handler eventbus.EventHandler, balance ...bool) (eventbus.Subscription, error) {
-	if eb.err != nil {
-		return nil, eb.err
-	}
-
-	if eb.closed.Load() {
-		return nil, errors.ErrIllegalOperation
-	}
-
-	channel := eb.doMakeChannel(topic)
-	lb := len(balance) > 0 && balance[0]
-
-	// Fast path: reuse the existing consumer, holding the lock to avoid racing with unsubscribe and close.
-	eb.rw.Lock()
-	if c, ok := eb.consumers[channel]; ok {
-		if c.balance != lb {
-			eb.rw.Unlock()
-			return nil, errors.ErrInvalidArgument
-		}
-
-		sub := c.addSubscription(handler)
-		sub.eb = eb
-		sub.topic = channel
-
-		eb.rw.Unlock()
-
-		return sub, nil
-	}
-	eb.rw.Unlock()
-
-	// Slow path: perform the network I/O outside the lock to avoid holding it for a long time.
-	if eb.opts.autoCreateTopic && eb.clusterAdmin != nil {
-		if err := eb.clusterAdmin.CreateTopic(channel, &sarama.TopicDetail{
-			NumPartitions:     eb.opts.partitions,
-			ReplicationFactor: eb.opts.replicationFactor,
-		}, true); err != nil {
-			if e, ok := err.(*sarama.TopicError); ok && e.Err == sarama.ErrTopicAlreadyExists {
-				// ignore
-			} else {
-				return nil, err
-			}
-		}
-	}
-
-	c := newConsumer(eb, lb)
-
-	var partitions []int32
-	if lb {
-		groupID := eb.doMakeGroupID(topic)
-		group, err := sarama.NewConsumerGroupFromClient(groupID, eb.opts.client)
-		if err != nil {
-			return nil, err
-		}
-		c.group = group
-	} else {
-		var err error
-		if partitions, err = eb.consumer.Partitions(channel); err != nil {
-			return nil, err
-		}
-	}
-
-	// Acquire the lock to finish registration and startup, avoiding concurrent duplicate consumer creation.
-	eb.rw.Lock()
-
-	if eb.closed.Load() {
-		eb.rw.Unlock()
-
-		if c.group != nil {
-			_ = c.group.Close()
-		}
-		return nil, errors.ErrIllegalOperation
-	}
-
-	if existing, ok := eb.consumers[channel]; ok {
-		if existing.balance != lb {
-			eb.rw.Unlock()
-
-			if c.group != nil {
-				_ = c.group.Close()
-			}
-			return nil, errors.ErrInvalidArgument
-		}
-
-		sub := existing.addSubscription(handler)
-		sub.eb = eb
-		sub.topic = channel
-
-		eb.rw.Unlock()
-
-		if c.group != nil {
-			_ = c.group.Close()
-		}
-
-		return sub, nil
-	}
-
-	// Add the first subscription before starting consumption, so that messages are not dropped once
-	// consumption starts without a handler.
-	sub := c.addSubscription(handler)
-	sub.eb = eb
-	sub.topic = channel
-
-	eb.consumers[channel] = c
-
-	if lb {
-		c.startGroupConsumer(c.group, channel)
-	} else {
-		c.startBroadcastConsumer(eb.consumer, partitions, channel)
-	}
-
-	eb.rw.Unlock()
-
-	return sub, nil
+func send(producer sarama.SyncProducer, channel string, raw []byte) error {
+	_, _, err := producer.SendMessage(&sarama.ProducerMessage{Topic: channel, Value: sarama.ByteEncoder(raw)})
+	return err
 }
 
-// Close stops listening.
-func (eb *Eventbus) Close() error {
-	if eb.err != nil {
-		return eb.err
-	}
+// Keep legacy fire-and-forget publishing separate from confirmed dead letters.
+func (b *Eventbus) openDeadProducer(ctx context.Context) error {
+	return b.deadConnector.Open(ctx, b.life.Context(), func() error {
+		cfg := *b.client.Config()
+		cfg.Producer.RequiredAcks = sarama.WaitForAll
+		producer, err := sarama.NewSyncProducerFromClient(&configuredClient{Client: b.client, cfg: cfg})
+		if err == nil {
+			b.deadProducer = producer
+		}
+		return err
+	})
+}
 
-	if !eb.closed.CompareAndSwap(false, true) {
+// Controller availability must not block publishing to existing topics.
+func (b *Eventbus) openAdmin(ctx context.Context) error {
+	return b.adminConnector.Open(ctx, b.life.Context(), func() error {
+		admin, err := sarama.NewClusterAdminFromClient(borrowedClient{b.client})
+		if err == nil {
+			b.clusterAdmin = admin
+		}
+		return err
+	})
+}
+
+func (b *Eventbus) createTopic(ctx context.Context, channel string) error {
+	if !b.opts.autoCreateTopic {
 		return nil
 	}
-
-	eb.cancel()
-
-	eb.rw.Lock()
-	consumers := make([]*consumer, 0, len(eb.consumers))
-	for _, c := range eb.consumers {
-		consumers = append(consumers, c)
+	if err := b.openAdmin(ctx); err != nil {
+		return err
 	}
-	eb.consumers = make(map[string]*consumer)
-	eb.rw.Unlock()
-
-	for _, c := range consumers {
-		c.stop()
-		if c.group != nil {
-			_ = c.group.Close()
-		}
-	}
-
-	_ = eb.producer.Close()
-	_ = eb.consumer.Close()
-
-	if eb.clusterAdmin != nil {
-		_ = eb.clusterAdmin.Close()
-	}
-
-	if !eb.builtin {
+	err := b.clusterAdmin.CreateTopic(channel, &sarama.TopicDetail{
+		NumPartitions: b.opts.partitions, ReplicationFactor: b.opts.replicationFactor,
+	}, false)
+	if errors.Is(err, sarama.ErrTopicAlreadyExists) {
 		return nil
 	}
-
-	return eb.opts.client.Close()
+	return err
 }
 
-// unsubscribe cancels a subscription.
-func (eb *Eventbus) unsubscribe(sub *subscription) {
-	eb.rw.Lock()
-
-	c, ok := eb.consumers[sub.topic]
-	if !ok {
-		eb.rw.Unlock()
-		return
+// Subscribe registers a broadcast or balanced handler and waits for readiness.
+func (b *Eventbus) Subscribe(ctx context.Context, topic string, handler eventbus.EventHandler, balance ...bool) (eventbus.Subscription, error) {
+	if handler == nil {
+		return nil, errors.ErrInvalidArgument
 	}
+	return b.subscribe(ctx, topic, driver.Adapt(handler), driver.LegacyMode(balance))
+}
 
-	_, empty := c.delSubscription(sub)
-	if empty {
-		delete(eb.consumers, sub.topic)
-		eb.rw.Unlock()
+// SubscribeReliable consumes retained messages in a group and retries failed deliveries.
+func (b *Eventbus) SubscribeReliable(ctx context.Context, topic string, handler eventbus.ReliableEventHandler) (eventbus.Subscription, error) {
+	return b.subscribe(ctx, topic, handler, driver.Reliable)
+}
 
-		c.stop()
-		if c.group != nil {
-			_ = c.group.Close()
-		}
-	} else {
-		eb.rw.Unlock()
+func (b *Eventbus) subscribe(ctx context.Context, topic string, handler eventbus.ReliableEventHandler, mode driver.Mode) (eventbus.Subscription, error) {
+	if handler == nil || topic == "" || !utf8.ValidString(topic) {
+		return nil, errors.ErrInvalidArgument
 	}
-}
-
-func (eb *Eventbus) doMakeChannel(topic string) string {
-	if eb.opts.prefix == "" {
-		return topic
-	} else {
-		return strings.ReplaceAll(eb.opts.prefix, ":", ".") + "." + topic
+	if err := b.life.Begin(ctx); err != nil {
+		return nil, err
 	}
-}
-
-func (eb *Eventbus) doMakeGroupID(topic string) string {
-	if eb.opts.prefix == "" {
-		return "due:eventbus:queue:" + topic
-	} else {
-		return strings.ReplaceAll(eb.opts.prefix, ":", ".") + ".queue." + topic
-	}
-}
-
-func (eb *Eventbus) serialize(topic string, payload any) ([]byte, error) {
-	d := eb.pool.Get().(*data)
-
-	d.ID = xuuid.UUID()
-	d.Topic = topic
-	d.Payload = xconv.String(payload)
-	d.Timestamp = xtime.Now().UnixNano()
-
-	buf, err := json.Marshal(d)
-	eb.pool.Put(d)
-
-	return buf, err
-}
-
-func (eb *Eventbus) deserialize(v []byte) (*eventbus.Event, error) {
-	d := eb.pool.Get().(*data)
-
-	if err := json.Unmarshal(v, d); err != nil {
-		eb.pool.Put(d)
+	defer b.life.End()
+	if err := b.open(ctx); err != nil {
 		return nil, err
 	}
 
-	event := &eventbus.Event{
-		ID:        d.ID,
-		Topic:     d.Topic,
-		Payload:   value.NewValue(d.Payload),
-		Timestamp: xtime.UnixNano(d.Timestamp),
+	if mode != driver.Broadcast && b.client.Config().Producer.RequiredAcks == sarama.NoResponse {
+		if mode == driver.Reliable {
+			return nil, errors.ErrInvalidArgument
+		}
+		if err := b.openDeadProducer(ctx); err != nil {
+			return nil, err
+		}
 	}
+	var (
+		c       *consumer
+		sub     *subscription
+		channel = b.doMakeChannel(topic)
+	)
+	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		b.mu.Lock()
+		c = b.consumers[channel]
+		if c == nil {
+			c = newConsumer(b, channel, mode)
+			b.consumers[channel] = c
+			b.life.Go(func() { c.run(b.doMakeGroupID(topic)) })
+		} else if c.ctx.Err() != nil {
+			// A just-canceled reader still owns its partitions until teardown.
+			b.mu.Unlock()
+			select {
+			case <-c.done:
+				continue
+			case <-wait.Done():
+				return nil, wait.Err()
+			case <-b.life.Context().Done():
+				return nil, errors.ErrIllegalOperation
+			}
+		} else if c.mode != mode {
+			b.mu.Unlock()
+			return nil, errors.ErrInvalidArgument
+		}
+		break
+	}
+	sub = newSubscription(c, handler)
+	c.subs = append(c.subs, sub)
+	b.mu.Unlock()
 
-	d.ID = ""
-	d.Topic = ""
-	d.Payload = ""
-	d.Timestamp = 0
-	eb.pool.Put(d)
+	if err := c.waitReady(wait); err != nil {
+		_ = sub.Unsubscribe(ctx)
+		return nil, err
+	}
+	return sub, nil
+}
 
-	return event, nil
+// Close stops subscriptions and releases resources owned by the bus.
+func (b *Eventbus) Close() error {
+	return b.life.Close(func() error {
+		if b.client == nil {
+			return nil
+		}
+		err := b.producer.Close()
+		if b.deadProducer != nil {
+			if e := b.deadProducer.Close(); err == nil {
+				err = e
+			}
+		}
+		if e := b.consumer.Close(); err == nil {
+			err = e
+		}
+		if b.clusterAdmin != nil {
+			if e := b.clusterAdmin.Close(); err == nil {
+				err = e
+			}
+		}
+		if b.opts.client == nil {
+			if e := b.client.Close(); err == nil {
+				err = e
+			}
+		}
+		return err
+	})
+}
+
+func (b *Eventbus) doMakeChannel(topic string) string {
+	if b.opts.prefix == "" {
+		return topic
+	}
+	return strings.ReplaceAll(b.opts.prefix, ":", ".") + "." + topic
+}
+
+func (b *Eventbus) doMakeGroupID(topic string) string {
+	if b.opts.prefix == "" {
+		return "due:eventbus:queue:" + topic
+	}
+	return strings.ReplaceAll(b.opts.prefix, ":", ".") + ".queue." + topic
 }

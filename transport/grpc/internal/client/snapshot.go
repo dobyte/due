@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"time"
 
@@ -28,35 +29,65 @@ type watchSnapshot struct {
 	synced    bool
 }
 
-func (b *Builder) subscribe(d registry.Discovery) (registry.Watcher, *watchSnapshot, error) {
+// Keep the acquired watcher in the return values even when the initial
+// query panics. Its owner must publish the failure before invoking Stop.
+func (b *Builder) subscribe(d registry.Discovery) (w registry.Watcher, snapshot *watchSnapshot, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("grpc discovery subscription panic: %v", v)
+		}
+	}()
 	// A changes-only watcher cannot cover a gap between listing and subscribing.
-	ctx, cancel := context.WithTimeout(b.ctx, defaultTimeout)
-	w, err := d.Watch(ctx, cluster.Mesh.String())
-	cancel()
-	if err != nil {
+	w, err = b.openWatcher(d)
+	if xreflect.IsNil(w) {
+		if err == nil {
+			err = errors.ErrWatcherStopped
+		}
 		return nil, nil, err
 	}
-	if xreflect.IsNil(w) {
-		return nil, nil, errors.ErrWatcherStopped
+	// A partially established subscription still needs a matching Stop.
+	if err != nil {
+		return w, nil, err
 	}
 	if err = b.ctx.Err(); err != nil {
 		return w, nil, err
 	}
 
-	ctx, cancel = context.WithTimeout(b.ctx, defaultTimeout)
-	defer cancel()
-	s := &watchSnapshot{}
+	snapshot = &watchSnapshot{}
 	reader, ok := d.(revisionDiscovery)
 	if watch, hasRevision := w.(revisionWatcher); ok && hasRevision {
-		s.versioned = watch
-		s.instances, s.revision, err = reader.ServicesWithRevision(ctx, cluster.Mesh.String())
+		ctx, cancel := context.WithTimeout(b.ctx, defaultTimeout)
+		defer cancel()
+		snapshot.versioned = watch
+		snapshot.instances, snapshot.revision, err = reader.ServicesWithRevision(ctx, cluster.Mesh.String())
 	} else {
-		s.instances, err = d.Services(ctx, cluster.Mesh.String())
+		snapshot.instances, err = b.list(d)
 	}
-	return w, s, err
+	return w, snapshot, err
 }
 
-func (s *watchSnapshot) next(b *Builder, d registry.Discovery, w registry.Watcher) ([]*registry.ServiceInstance, error) {
+func (b *Builder) openWatcher(d registry.Discovery) (registry.Watcher, error) {
+	ctx, cancel := context.WithTimeout(b.ctx, defaultTimeout)
+	defer cancel()
+	return d.Watch(ctx, cluster.Mesh.String())
+}
+
+// StopWatcher isolates user callbacks during both failed setup and shutdown.
+func StopWatcher(w registry.Watcher) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("grpc watcher stop panic: %v", v)
+		}
+	}()
+	return w.Stop()
+}
+
+func (s *watchSnapshot) next(b *Builder, d registry.Discovery, w registry.Watcher) (instances []*registry.ServiceInstance, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("%w: grpc watcher panic: %v", errors.ErrWatcherStopped, v)
+		}
+	}()
 	if s.versioned != nil {
 		s.instances = nil
 		for b.ctx.Err() == nil {
@@ -82,10 +113,13 @@ func (s *watchSnapshot) next(b *Builder, d registry.Discovery, w registry.Watche
 		s.instances = nil
 		return event, nil
 	}
-	for b.ctx.Err() == nil {
-		ctx, cancel := context.WithTimeout(b.ctx, defaultTimeout)
-		latest, err := d.Services(ctx, cluster.Mesh.String())
-		cancel()
+	// Allow a transient list failure, then replace the subscription. Waiting
+	// indefinitely here would also prevent observing a stopped watcher.
+	for attempt := range 2 {
+		if b.ctx.Err() != nil {
+			return nil, b.ctx.Err()
+		}
+		latest, err := b.list(d)
 		if err == nil {
 			s.synced = reflect.DeepEqual(event, latest)
 			if s.synced {
@@ -95,9 +129,15 @@ func (s *watchSnapshot) next(b *Builder, d registry.Discovery, w registry.Watche
 			}
 			return latest, nil
 		}
-		if !b.wait(time.Second) {
-			break
+		if attempt == 0 && !b.wait(time.Second) {
+			return nil, b.ctx.Err()
 		}
 	}
-	return nil, b.ctx.Err()
+	return nil, errors.ErrWatcherStopped
+}
+
+func (b *Builder) list(d registry.Discovery) ([]*registry.ServiceInstance, error) {
+	ctx, cancel := context.WithTimeout(b.ctx, defaultTimeout)
+	defer cancel()
+	return d.Services(ctx, cluster.Mesh.String())
 }

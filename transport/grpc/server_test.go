@@ -225,7 +225,10 @@ func TestForcedStopDoesNotWaitForUncooperativeHandler(t *testing.T) {
 }
 
 func TestListenerReservedUntilStop(t *testing.T) {
-	tr := grpc.NewTransporter(grpc.WithServerAddr("127.0.0.1:0"))
+	var (
+		duplicate *grpc.Transporter
+		tr        = grpc.NewTransporter(grpc.WithServerAddr("127.0.0.1:0"))
+	)
 	defer tr.Close()
 	s, err := tr.NewServer()
 	if err != nil {
@@ -238,6 +241,11 @@ func TestListenerReservedUntilStop(t *testing.T) {
 	if other, err := net.Listen("tcp", s.Addr()); err == nil {
 		other.Close()
 		t.Fatal("port was not reserved")
+	}
+	duplicate = grpc.NewTransporter(grpc.WithServerAddr(s.Addr()))
+	defer duplicate.Close()
+	if other, err := duplicate.NewServer(); err == nil || other != nil {
+		t.Fatalf("occupied port: server=%T err=%v", other, err)
 	}
 	if err := s.Stop(); err != nil {
 		t.Fatal(err)
@@ -258,7 +266,9 @@ type blockedHandshake struct {
 	release chan struct{}
 }
 
-func (c *blockedHandshake) ServerHandshake(net.Conn) (net.Conn, credentials.AuthInfo, error) {
+func (c *blockedHandshake) ServerHandshake(raw net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	// A credential may manage its own deadline before it finishes.
+	_ = raw.SetDeadline(time.Time{})
 	close(c.entered)
 	<-c.release
 	return nil, nil, context.Canceled
@@ -320,6 +330,13 @@ func TestConcurrentStartStop(t *testing.T) {
 	}
 }
 
+type copiedPeerConn struct{ net.Conn }
+
+func (c copiedPeerConn) RemoteAddr() net.Addr {
+	addr := *c.Conn.RemoteAddr().(*net.TCPAddr)
+	return &addr
+}
+
 // The first socket belongs to another protocol, the second serves a real RPC,
 // and the third keeps native GracefulStop and Stop waiting in a handshake.
 type dispatchCredentials struct {
@@ -336,7 +353,7 @@ func (c *dispatchCredentials) ServerHandshake(conn net.Conn) (net.Conn, credenti
 		c.dispatched <- conn
 		return nil, nil, credentials.ErrConnDispatched
 	case 2:
-		return c.TransportCredentials.ServerHandshake(conn)
+		return c.TransportCredentials.ServerHandshake(copiedPeerConn{conn})
 	default:
 		close(c.entered)
 		<-c.release
@@ -393,5 +410,38 @@ func TestForcedStopPreservesDispatchedConnection(t *testing.T) {
 	}
 	if _, err := io.ReadFull(other, buf); err != nil || string(buf) != "ok" {
 		t.Fatalf("dispatched connection: %q, %v", buf, err)
+	}
+}
+
+// Some native server credentials only override the server handshake.
+type handshakeOnlyCredentials struct {
+	credentials.TransportCredentials
+	calls atomic.Int32
+}
+
+func (c *handshakeOnlyCredentials) ServerHandshake(raw net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	c.calls.Add(1)
+	return raw, nil, nil
+}
+
+func TestHandshakeOnlyCredentials(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Second} {
+		cred := &handshakeOnlyCredentials{}
+		s, tr := healthServer(t, health.NewServer(), grpc.WithServerShutdownTimeout(timeout), grpc.WithServerOptions(grpcapi.Creds(cred)))
+		if err := checkHealth(t, connection(t, tr, "direct://"+s.Addr())); err != nil {
+			t.Fatal(err)
+		}
+		if s.Endpoint().IsSecure() || cred.calls.Load() != 1 {
+			t.Fatalf("endpoint=%s handshakes=%d", s.Endpoint(), cred.calls.Load())
+		}
+	}
+}
+
+func TestTypedNilServerCredentials(t *testing.T) {
+	tr := grpc.NewTransporter(grpc.WithServerOptions(grpcapi.Creds((*handshakeOnlyCredentials)(nil))))
+	defer tr.Close()
+	s, err := tr.NewServer()
+	if s != nil || !errors.Is(err, errors.ErrInvalidArgument) {
+		t.Fatalf("server=%T, err=%v", s, err)
 	}
 }

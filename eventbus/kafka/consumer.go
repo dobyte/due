@@ -2,259 +2,505 @@ package kafka
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/IBM/sarama"
-	"github.com/dobyte/due/v2/eventbus"
+	"github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/eventbus/driver"
 	"github.com/dobyte/due/v2/log"
-	"github.com/dobyte/due/v2/utils/xcall"
-	"github.com/dobyte/due/v2/utils/xtime"
 )
 
-// consumer is an event consumer.
 type consumer struct {
-	eb            *Eventbus
-	ctx           context.Context
-	cancel        context.CancelFunc
-	rw            sync.RWMutex
-	subscriptions []*subscription
-	balance       bool
-	idx           uint64
-	consumer      sarama.Consumer
-	group         sarama.ConsumerGroup
-	wg            sync.WaitGroup
+	eb          *Eventbus
+	ctx         context.Context
+	cancel      context.CancelFunc
+	channel     string
+	mode        driver.Mode
+	ready       chan struct{}
+	done        chan struct{}
+	started     bool
+	session     context.Context // guarded by eb.mu along with ready, started and startErr
+	startErr    error
+	unavailable map[int32]struct{} // missing broadcast partitions, guarded by eb.mu
+	claims      atomic.Int32
+	assigned    chan struct{}   // replaced in Setup after the previous session has drained
+	subs        []*subscription // guarded by eb.mu
+	idx         uint64
 }
 
-// newConsumer returns a new event consumer.
-func newConsumer(eb *Eventbus, balance bool) *consumer {
-	c := &consumer{eb: eb, balance: balance, subscriptions: make([]*subscription, 0, 1)}
-	c.ctx, c.cancel = context.WithCancel(eb.ctx)
-	return c
+func newConsumer(b *Eventbus, channel string, mode driver.Mode) *consumer {
+	ctx, cancel := context.WithCancel(b.life.Context())
+	return &consumer{eb: b, ctx: ctx, cancel: cancel, channel: channel, mode: mode, ready: make(chan struct{}), done: make(chan struct{})}
 }
 
-// addSubscription adds a subscription.
-func (c *consumer) addSubscription(handler eventbus.EventHandler) *subscription {
-	sub := &subscription{consumer: c, handler: handler}
-
-	c.rw.Lock()
-	c.subscriptions = append(c.subscriptions, sub)
-	c.rw.Unlock()
-
-	return sub
+func (c *consumer) signal(err error) {
+	c.eb.mu.Lock()
+	defer c.eb.mu.Unlock()
+	c.startErr = err
+	c.started = err == nil
+	close(c.ready)
 }
 
-// delSubscription removes a subscription.
-func (c *consumer) delSubscription(sub *subscription) (found bool, empty bool) {
-	c.rw.Lock()
-	defer c.rw.Unlock()
+// Keep an open channel across incomplete assignments so existing waiters
+// can still observe the next successful session.
+func (c *consumer) resetReadyLocked() {
+	select {
+	case <-c.ready:
+		c.ready = make(chan struct{})
+	default:
+	}
+}
 
-	subs := make([]*subscription, 0, len(c.subscriptions))
-	for _, s := range c.subscriptions {
-		if s == sub {
-			found = true
+func (c *consumer) waitReady(ctx context.Context) error {
+	c.eb.mu.Lock()
+	defer c.eb.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.startErr != nil {
+			return c.startErr
+		}
+		if c.ctx.Err() != nil {
+			return errors.ErrIllegalOperation
+		}
+		if c.session != nil && c.session.Err() != nil {
+			c.resetReadyLocked()
+		}
+		ready := c.ready
+		select {
+		case <-ready:
+			return nil
+		default:
+		}
+		c.eb.mu.Unlock()
+		select {
+		case <-ready:
+		case <-c.ctx.Done():
+		case <-ctx.Done():
+		}
+		c.eb.mu.Lock()
+	}
+}
+
+func (c *consumer) run(groupID string) {
+	defer func() {
+		c.cancel()
+		c.eb.mu.Lock()
+		delete(c.eb.consumers, c.channel)
+		close(c.done)
+		c.eb.mu.Unlock()
+	}()
+	if err := c.eb.createTopic(c.ctx, c.channel); err != nil {
+		c.signal(err)
+		return
+	}
+	if c.mode != driver.Broadcast {
+		c.runGroup(groupID)
+	} else {
+		c.runBroadcast()
+	}
+}
+
+func (c *consumer) runBroadcast() {
+	partitions, err := c.eb.consumer.Partitions(c.channel)
+	if err != nil {
+		c.signal(err)
+		return
+	}
+	if len(partitions) == 0 {
+		c.signal(errors.ErrInvalidArgument)
+		return
+	}
+	var (
+		wg      sync.WaitGroup
+		ticker  *time.Ticker
+		readers = make(map[int32]sarama.PartitionConsumer, len(partitions))
+	)
+	for _, p := range partitions {
+		if c.ctx.Err() != nil {
+			err = c.ctx.Err()
 		} else {
-			subs = append(subs, s)
+			readers[p], err = c.eb.consumer.ConsumePartition(c.channel, p, sarama.OffsetNewest)
+		}
+		if err != nil {
+			c.signal(err)
+			for _, pc := range readers {
+				if pc != nil {
+					_ = pc.Close()
+				}
+			}
+			return
 		}
 	}
-	c.subscriptions = subs
-
-	return found, len(c.subscriptions) == 0
-}
-
-// startBroadcastConsumer starts consuming in broadcast mode.
-func (c *consumer) startBroadcastConsumer(consumer sarama.Consumer, partitions []int32, topic string) {
-	c.consumer = consumer
-
-	for _, partition := range partitions {
-		c.wg.Add(1)
-		go c.runPartitionConsumer(topic, partition)
+	c.signal(nil)
+	for p, pc := range readers {
+		wg.Go(func() { c.watchPartition(p, pc, sarama.OffsetNewest) })
 	}
-}
-
-// runPartitionConsumer runs the consume loop of a single partition with retries.
-func (c *consumer) runPartitionConsumer(topic string, partition int32) {
-	defer c.wg.Done()
-
-	backoff := time.Millisecond * 100
-	maxBackoff := time.Second * 10
-
+	defer wg.Wait()
+	ticker = time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
-		default:
-			pc, err := c.consumer.ConsumePartition(topic, partition, sarama.OffsetNewest)
+		case <-ticker.C:
+			c.refreshPartitions(readers, &wg)
+		}
+	}
+}
+
+// New partitions start at the oldest retained offset to cover the interval
+// between expansion and metadata refresh. Existing readers are never restarted.
+func (c *consumer) refreshPartitions(readers map[int32]sarama.PartitionConsumer, wg *sync.WaitGroup) {
+	if err := c.eb.client.RefreshMetadata(c.channel); err != nil {
+		log.Warnf("refresh Kafka metadata for %s: %v", c.channel, err)
+		return
+	}
+	partitions, err := c.eb.consumer.Partitions(c.channel)
+	if err != nil {
+		log.Warnf("list Kafka partitions for %s: %v", c.channel, err)
+		return
+	}
+	// Invalidate the entire newly discovered set before opening its first
+	// reader. A fast open must not briefly signal readiness between opens.
+	for _, p := range partitions {
+		if _, ok := readers[p]; !ok {
+			c.partitionState(p, false)
+		}
+	}
+	for _, p := range partitions {
+		if c.ctx.Err() != nil {
+			return
+		}
+		if _, ok := readers[p]; ok {
+			continue
+		}
+		pc, err := c.eb.consumer.ConsumePartition(c.channel, p, sarama.OffsetOldest)
+		if err != nil {
+			log.Warnf("open Kafka partition %s/%d: %v", c.channel, p, err)
+			continue
+		}
+		readers[p] = pc
+		c.partitionState(p, true)
+		wg.Go(func() { c.watchPartition(p, pc, sarama.OffsetOldest) })
+	}
+}
+
+// All known broadcast partitions must have readers before new subscribers
+// can rely on the readiness signal. A single reopened reader is insufficient.
+func (c *consumer) partitionState(p int32, available bool) {
+	c.eb.mu.Lock()
+	defer c.eb.mu.Unlock()
+	if !available {
+		if c.unavailable == nil {
+			c.unavailable = make(map[int32]struct{})
+		}
+		c.unavailable[p] = struct{}{}
+		c.resetReadyLocked()
+		return
+	}
+	if _, missing := c.unavailable[p]; missing {
+		delete(c.unavailable, p)
+		if len(c.unavailable) == 0 && c.started {
+			close(c.ready)
+		}
+	}
+}
+
+// Retention may advance the beginning of the log. Truncation may move its
+// end backwards. Use concrete offsets to keep events arriving during backoff.
+func (c *consumer) recoverOffset(p int32, next int64) (int64, error) {
+	first, err := c.eb.client.GetOffset(c.channel, p, sarama.OffsetOldest)
+	if err != nil {
+		return next, err
+	}
+	if next < first {
+		return first, nil
+	}
+	end, err := c.eb.client.GetOffset(c.channel, p, sarama.OffsetNewest)
+	if err != nil {
+		return next, err
+	}
+	return min(next, end), nil
+}
+
+// A closed error channel can race buffered messages. Drain Messages until
+// its own EOF and keep the next offset for this partition across retries.
+func (c *consumer) watchPartition(p int32, pc sarama.PartitionConsumer, next int64) {
+	var (
+		errs  <-chan *sarama.ConsumerError
+		delay = 100 * time.Millisecond
+	)
+	if pc != nil {
+		errs = pc.Errors()
+	}
+	for c.ctx.Err() == nil {
+		if pc == nil {
+			if !driver.Wait(c.ctx, delay) {
+				return
+			}
+			reader, err := c.eb.consumer.ConsumePartition(c.channel, p, next)
 			if err != nil {
-				log.Errorf("kafka partition consumer create error, partition: %d, error: %v", partition, err)
-
-				select {
-				case <-c.ctx.Done():
-					return
-				case <-time.After(backoff):
+				log.Errorf("open Kafka partition %s/%d: %v", c.channel, p, err)
+				if next >= 0 && errors.Is(err, sarama.ErrOffsetOutOfRange) {
+					next, err = c.recoverOffset(p, next)
+					if err != nil {
+						log.Warnf("resolve Kafka offsets for %s/%d: %v", c.channel, p, err)
+					}
 				}
-
-				backoff *= 2
-				if backoff > maxBackoff {
-					backoff = maxBackoff
-				}
-
+				delay = min(2*delay, 10*time.Second)
 				continue
 			}
-
-		LOOP:
-			for {
-				select {
-				case <-c.ctx.Done():
-					pc.AsyncClose()
-					return
-				case msg, ok := <-pc.Messages():
-					if !ok {
-						pc.AsyncClose()
-						break LOOP
-					}
-
-					backoff = time.Millisecond * 100
-					c.dispatch(msg.Value)
-				case err, ok := <-pc.Errors():
-					if !ok {
-						pc.AsyncClose()
-						break LOOP
-					}
-
-					log.Errorf("kafka partition consumer error, partition: %d, error: %v", partition, err)
-					pc.AsyncClose()
-
-					select {
-					case <-c.ctx.Done():
-						return
-					case <-time.After(backoff):
-					}
-
-					backoff *= 2
-					if backoff > maxBackoff {
-						backoff = maxBackoff
-					}
-
-					break LOOP
-				}
-			}
+			pc = reader
+			errs = pc.Errors()
+			c.partitionState(p, true)
+			delay = 100 * time.Millisecond
 		}
+		select {
+		case <-c.ctx.Done():
+			continue
+		case msg, ok := <-pc.Messages():
+			if !ok {
+				c.partitionState(p, false)
+				_ = pc.Close()
+				pc = nil
+				continue
+			}
+			next = msg.Offset + 1
+			c.dispatch(c.ctx, msg.Value)
+		case err, ok := <-errs:
+			if !ok {
+				c.partitionState(p, false)
+				errs = nil
+				continue
+			}
+			log.Errorf("Kafka partition %s/%d: %v", c.channel, p, err)
+		}
+	}
+	if pc != nil {
+		_ = pc.Close()
 	}
 }
 
-// startGroupConsumer starts consuming in consumer group mode.
-func (c *consumer) startGroupConsumer(group sarama.ConsumerGroup, topic string) {
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-
-		backoff := time.Millisecond * 100
-		maxBackoff := time.Second * 10
-
-		for {
-			select {
-			case <-c.ctx.Done():
-				return
-			default:
-				if err := group.Consume(c.ctx, []string{topic}, c); err != nil {
-					if err == sarama.ErrClosedConsumerGroup {
-						return
-					}
-					log.Errorf("kafka consumer group consume error: %v", err)
-
-					select {
-					case <-c.ctx.Done():
-						return
-					case <-time.After(backoff):
-					}
-
-					backoff *= 2
-					if backoff > maxBackoff {
-						backoff = maxBackoff
-					}
-				} else {
-					backoff = time.Millisecond * 100
-				}
-			}
-		}
-	}()
+// A new reliable group needs a replayable starting point even if it crashes
+// before its first commit. Never mutate the shared client's configuration.
+type configuredClient struct {
+	sarama.Client
+	cfg sarama.Config
 }
 
-// Setup implements sarama.ConsumerGroupHandler.
-func (c *consumer) Setup(sarama.ConsumerGroupSession) error {
-	return nil
-}
+func (g *configuredClient) Config() *sarama.Config { return &g.cfg }
 
-// Cleanup implements sarama.ConsumerGroupHandler.
-func (c *consumer) Cleanup(sarama.ConsumerGroupSession) error {
-	return nil
-}
-
-// ConsumeClaim implements sarama.ConsumerGroupHandler.
-func (c *consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
-	for msg := range claim.Messages() {
-		c.dispatch(msg.Value)
-
-		session.MarkMessage(msg, "")
+func (c *consumer) groupClient() sarama.Client {
+	if c.mode != driver.Reliable {
+		return c.eb.client
 	}
-	return nil
+	cfg := *c.eb.client.Config()
+	cfg.Consumer.Offsets.Initial = sarama.OffsetOldest
+	cfg.Consumer.Offsets.AutoCommit.Enable = true
+	if cfg.Consumer.Offsets.AutoCommit.Interval <= 0 {
+		cfg.Consumer.Offsets.AutoCommit.Interval = time.Second
+	}
+	return &configuredClient{Client: c.eb.client, cfg: cfg}
 }
 
-// stop stops consuming.
-func (c *consumer) stop() {
-	c.cancel()
-	c.wg.Wait()
-}
-
-// dispatch dispatches event data.
-func (c *consumer) dispatch(data []byte) {
-	event, err := c.eb.deserialize(data)
+func (c *consumer) runGroup(groupID string) {
+	group, err := sarama.NewConsumerGroupFromClient(groupID, c.groupClient())
 	if err != nil {
-		log.Errorf("invalid event data: %v", err)
+		c.signal(err)
 		return
 	}
-
-	if c.eb.opts.staleDuration > 0 && xtime.Now().Sub(event.Timestamp) > c.eb.opts.staleDuration {
-		log.Debugf("skip stale event, id: %s, topic: %s, timestamp: %v", event.ID, event.Topic, event.Timestamp)
-		return
-	}
-
-	for _, handler := range c.loadHandlers() {
-		xcall.Call(func() {
-			handler(event)
-		})
+	var (
+		wg    sync.WaitGroup
+		delay = 100 * time.Millisecond
+	)
+	wg.Go(func() {
+		for err := range group.Errors() {
+			log.Errorf("Kafka group %s: %v", groupID, err)
+		}
+	})
+	defer func() {
+		_ = group.Close()
+		wg.Wait()
+	}()
+	for c.ctx.Err() == nil {
+		err = group.Consume(c.ctx, []string{c.channel}, c)
+		if err == nil {
+			delay = 100 * time.Millisecond
+			continue
+		}
+		c.eb.mu.Lock()
+		started := c.started
+		c.eb.mu.Unlock()
+		if !started {
+			c.signal(err)
+			return
+		}
+		if errors.Is(err, sarama.ErrClosedConsumerGroup) {
+			return
+		}
+		log.Errorf("Kafka group %s: %v", groupID, err)
+		if !driver.Wait(c.ctx, delay) {
+			return
+		}
+		delay = min(2*delay, 10*time.Second)
 	}
 }
 
-// loadHandlers loads the event handlers of the subscriptions.
-func (c *consumer) loadHandlers() []eventbus.EventHandler {
-	c.rw.RLock()
-	defer c.rw.RUnlock()
-
-	if len(c.subscriptions) == 0 {
-		return nil
+func (c *consumer) Setup(s sarama.ConsumerGroupSession) error {
+	c.eb.mu.Lock()
+	c.resetReadyLocked()
+	c.session = s.Context()
+	c.eb.mu.Unlock()
+	n := len(s.Claims()[c.channel])
+	c.assigned = make(chan struct{})
+	c.claims.Store(int32(n))
+	if n == 0 {
+		close(c.assigned)
+		c.signal(nil)
 	}
+	return nil
+}
 
-	if c.balance {
-		idx := atomic.AddUint64(&c.idx, 1) % uint64(len(c.subscriptions))
-		handler := c.subscriptions[idx].handler
+func (c *consumer) Cleanup(sarama.ConsumerGroupSession) error {
+	c.eb.mu.Lock()
+	c.resetReadyLocked()
+	c.session = nil
+	c.eb.mu.Unlock()
+	return nil
+}
 
-		if handler == nil {
+func (c *consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	ctx := session.Context()
+	if c.claims.Add(-1) == 0 {
+		if ctx.Err() != nil || c.ctx.Err() != nil {
 			return nil
 		}
-
-		return []eventbus.EventHandler{handler}
-	} else {
-		handlers := make([]eventbus.EventHandler, 0, len(c.subscriptions))
-
-		for _, sub := range c.subscriptions {
-			if sub.handler != nil {
-				handlers = append(handlers, sub.handler)
-			}
-		}
-
-		return handlers
+		c.signal(nil)
+		close(c.assigned)
 	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-c.ctx.Done():
+		return nil
+	case <-c.assigned:
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-claim.Messages():
+			if !ok {
+				return nil
+			}
+			if !c.dispatch(ctx, msg.Value) || ctx.Err() != nil {
+				return nil
+			}
+			session.MarkMessage(msg, "")
+		}
+	}
+}
+
+func (c *consumer) subscriptions() []*subscription {
+	c.eb.mu.Lock()
+	defer c.eb.mu.Unlock()
+	if len(c.subs) == 0 {
+		return nil
+	}
+	if c.mode != driver.Broadcast {
+		sub := c.subs[c.idx%uint64(len(c.subs))]
+		c.idx++
+		return []*subscription{sub}
+	}
+	return append([]*subscription(nil), c.subs...)
+}
+
+func (c *consumer) dispatch(ctx context.Context, raw []byte) bool {
+	event, err := driver.Decode(raw)
+	if err == nil && c.eb.doMakeChannel(event.Topic) != c.channel {
+		err = errors.ErrInvalidMessage
+	}
+	if err != nil {
+		log.Errorf("invalid Kafka event on %s: %v", c.channel, err)
+		return c.mode != driver.Broadcast && c.deadLetter(ctx, raw)
+	}
+	if ttl := c.eb.opts.staleDuration; ttl > 0 && time.Since(event.Timestamp) > ttl {
+		// After a rebalance we cannot distinguish a first delivery from
+		// a failed DLQ write. Preserve the original bytes in reliable mode.
+		if c.mode == driver.Reliable {
+			return c.deadLetter(ctx, raw)
+		}
+		return true
+	}
+	subs := c.subscriptions()
+	if len(subs) == 0 {
+		return false
+	}
+	for _, sub := range subs {
+		if c.mode == driver.Broadcast {
+			_ = driver.Deliver(sub.ctx, sub.handler, event, 1)
+			continue
+		}
+		// Rebalance and unsubscribe independently end a delivery.
+		delivery, cancel := context.WithCancel(sub.ctx)
+		stop := context.AfterFunc(ctx, cancel)
+		if ctx.Err() == nil && sub.ctx.Err() == nil {
+			err = driver.Deliver(delivery, sub.handler, event, 3)
+		}
+		stop()
+		cancel()
+		if ctx.Err() != nil || sub.ctx.Err() != nil {
+			return false
+		}
+		if err != nil {
+			log.Errorf("Kafka event %s/%s failed: %v", event.Topic, event.ID, err)
+			return c.deadLetter(ctx, raw)
+		}
+	}
+	return ctx.Err() == nil
+}
+
+// Keep ordinary topics ending in ".dead" independent of the dead letter stream.
+func deadTopic(channel string) string {
+	const prefix = "due-dlq."
+	if len(prefix)+len(channel) > 249 {
+		return fmt.Sprintf("%s%x", prefix, sha256.Sum256([]byte(channel)))
+	}
+	return prefix + channel
+}
+
+// A failed DLQ write must not be skipped by committing a later partition offset.
+func (c *consumer) deadLetter(ctx context.Context, raw []byte) bool {
+	producer := c.eb.producer
+	if c.eb.client.Config().Producer.RequiredAcks == sarama.NoResponse {
+		producer = c.eb.deadProducer
+		if producer == nil {
+			return false
+		}
+	}
+	var (
+		channel = deadTopic(c.channel)
+		delay   = time.Second
+	)
+	for ctx.Err() == nil {
+		err := c.eb.createTopic(ctx, channel)
+		if err == nil {
+			err = send(producer, channel, raw)
+		}
+		if err == nil {
+			return true
+		}
+		log.Errorf("write Kafka dead letter %s: %v", channel, err)
+		if !driver.Wait(ctx, delay) {
+			break
+		}
+		delay = min(2*delay, 30*time.Second)
+	}
+	return false
 }

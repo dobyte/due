@@ -62,7 +62,8 @@ type options struct {
 	replicationFactor int16
 
 	// Stale duration.
-	// Messages older than this are dropped. Defaults to 0, which keeps stale messages.
+	// Expired events skip business delivery. Reliable groups send them to
+	// the dead letter topic. Zero disables age filtering.
 	staleDuration time.Duration
 }
 

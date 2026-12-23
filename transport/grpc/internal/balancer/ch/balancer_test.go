@@ -170,3 +170,21 @@ func TestVirtualHashesPreserveRingKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestTiedRingPointsIgnoreInputOrder(t *testing.T) {
+	var (
+		points [virtualNodes]uint32
+		a      = &hashSubConn{sc: &mockSubConn{}, key: "a", hashes: &points}
+		b      = &hashSubConn{sc: &mockSubConn{}, key: "b", hashes: &points}
+	)
+	// Simulate equal points to exercise both tie breakers without relying
+	// on a particular hash function or Go's map iteration order.
+	for _, members := range [][]*hashSubConn{{a, b}, {b, a}} {
+		ring := newConsistentRing(members)
+		for i, node := range ring.nodes {
+			if node.member.key != []string{"a", "b"}[i/virtualNodes] || node.index != uint32(i%virtualNodes) {
+				t.Fatalf("unstable tie at %d: %v#%d", i, node.member.key, node.index)
+			}
+		}
+	}
+}

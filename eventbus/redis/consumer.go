@@ -1,68 +1,194 @@
 package redis
 
 import (
+	"context"
 	"sync"
+	"time"
 
-	"github.com/dobyte/due/v2/eventbus"
+	"github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/eventbus/driver"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/task"
+	"github.com/redis/go-redis/v9"
 )
 
 type consumer struct {
-	eb   *Eventbus
-	rw   sync.RWMutex
-	subs []*subscription
+	eb     *Eventbus
+	key    topicKey
+	mode   driver.Mode
+	ctx    context.Context
+	cancel context.CancelFunc
+	// All subscription and readiness changes are protected by eb.mu.
+	subs      []*subscription
+	ready     chan struct{}
+	startErr  error
+	connected bool
+	available bool
+	index     uint64
 }
 
-func newConsumer(eb *Eventbus) *consumer {
-	return &consumer{eb: eb, subs: make([]*subscription, 0, 1)}
+func newConsumer(b *Eventbus, key topicKey) *consumer {
+	ctx, cancel := context.WithCancel(b.life.Context())
+	return &consumer{eb: b, key: key, ctx: ctx, cancel: cancel, ready: make(chan struct{})}
 }
 
-// addSubscription adds a subscription.
-func (c *consumer) addSubscription(handler eventbus.EventHandler) *subscription {
-	sub := &subscription{consumer: c, handler: handler}
-
-	c.rw.Lock()
-	c.subs = append(c.subs, sub)
-	c.rw.Unlock()
-
-	return sub
-}
-
-// delSubscription removes a subscription.
-func (c *consumer) delSubscription(sub *subscription) (found bool, empty bool) {
-	c.rw.Lock()
-	defer c.rw.Unlock()
-
-	subs := make([]*subscription, 0, len(c.subs))
-	for _, s := range c.subs {
-		if s == sub {
-			found = true
-		} else {
-			subs = append(subs, s)
-		}
-	}
-	c.subs = subs
-
-	return found, len(c.subs) == 0
-}
-
-// dispatch dispatches event data.
-func (c *consumer) dispatch(data []byte) {
-	event, err := c.eb.deserialize(data)
-	if err != nil {
-		log.Errorf("invalid event data: %v", err)
+func (c *consumer) run() {
+	defer c.cancel()
+	if c.key.balance {
+		c.watchGroup()
 		return
 	}
-
-	c.rw.RLock()
-	defer c.rw.RUnlock()
-
-	for _, sub := range c.subs {
-		handler := sub.handler
-		if handler == nil {
-			continue
+	delay := 100 * time.Millisecond
+	for c.ctx.Err() == nil {
+		connected, err := c.listen()
+		if c.ctx.Err() != nil {
+			return
 		}
-		task.AddTask(func() { handler(event) })
+		if !connected && c.failInitial(err) {
+			return
+		}
+		if connected {
+			delay = 100 * time.Millisecond
+		}
+		log.Warnf("Redis subscription %s interrupted, retrying in %v: %v", c.key.topic, delay, err)
+		if !driver.Wait(c.ctx, delay) {
+			return
+		}
+		delay = min(2*delay, 10*time.Second)
+	}
+}
+
+func (c *consumer) signalReady() {
+	c.eb.mu.Lock()
+	if !c.available {
+		c.connected = true
+		c.available = true
+		close(c.ready)
+	}
+	c.eb.mu.Unlock()
+}
+
+func (c *consumer) markUnavailable() {
+	c.eb.mu.Lock()
+	if c.available {
+		c.available = false
+		c.ready = make(chan struct{})
+	}
+	c.eb.mu.Unlock()
+}
+
+func (c *consumer) waitReady(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.eb.mu.Lock()
+		ready, available, err := c.ready, c.available, c.startErr
+		c.eb.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if c.ctx.Err() != nil {
+			return errors.ErrIllegalOperation
+		}
+		if available {
+			return nil
+		}
+		select {
+		case <-ready:
+		case <-c.ctx.Done():
+		case <-ctx.Done():
+		}
+	}
+}
+
+func (c *consumer) failInitial(err error) bool {
+	c.eb.mu.Lock()
+	defer c.eb.mu.Unlock()
+	if c.connected {
+		return false
+	}
+	c.startErr = err
+	if c.eb.consumers[c.key] == c {
+		delete(c.eb.consumers, c.key)
+	}
+	close(c.ready)
+	return true
+}
+
+// One connection per broadcast topic keeps overlapping subscribe/unsubscribe
+// generations independent. Receive must be interrupted by closing the socket.
+func (c *consumer) listen() (bool, error) {
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	defer cancel()
+	var (
+		channel  = c.eb.doMakeChannel(c.key.topic)
+		sub      = c.eb.opts.client.Subscribe(ctx)
+		closeSub = sync.OnceFunc(func() { _ = sub.Close() })
+		detach   = context.AfterFunc(ctx, closeSub)
+	)
+	defer closeSub()
+	defer detach()
+	if err := sub.Subscribe(ctx, channel); err != nil {
+		return false, err
+	}
+	for {
+		reply, err := sub.Receive(ctx)
+		if err != nil {
+			return false, err
+		}
+		ack, ok := reply.(*redis.Subscription)
+		if ok && ack.Kind == "subscribe" && ack.Channel == channel {
+			break
+		}
+	}
+	if !detach() {
+		return false, ctx.Err()
+	}
+	cancel()
+	defer context.AfterFunc(c.ctx, closeSub)()
+	c.signalReady()
+	for {
+		reply, err := sub.Receive(c.ctx)
+		if err != nil {
+			c.markUnavailable()
+			return true, err
+		}
+		if msg, ok := reply.(*redis.Message); ok {
+			c.dispatch([]byte(msg.Payload))
+		}
+	}
+}
+
+func (c *consumer) dispatch(raw []byte) {
+	event, err := driver.Decode(raw)
+	if err == nil && event.Topic != c.key.topic {
+		log.Errorf("Redis event topic %q does not match subscription %q", event.Topic, c.key.topic)
+		return
+	}
+	if err != nil {
+		log.Errorf("invalid Redis event: %v", err)
+		return
+	}
+	c.eb.mu.Lock()
+	var (
+		subs      = append([]*subscription(nil), c.subs...)
+		submitted = make(chan struct{})
+	)
+	c.eb.mu.Unlock()
+	// A blocking task pool may be waiting on a callback that calls Close.
+	// Keep at most one batch of submissions outstanding per reader.
+	go func() {
+		defer close(submitted)
+		for _, sub := range subs {
+			if c.ctx.Err() != nil {
+				return
+			}
+			task.Add(func() { _ = driver.Invoke(sub.ctx, sub.handler, event) })
+		}
+	}()
+	select {
+	case <-submitted:
+	case <-c.ctx.Done():
 	}
 }

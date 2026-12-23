@@ -2,11 +2,13 @@
 package backend
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/resolver"
 )
 
@@ -69,6 +71,7 @@ func Sync(
 	states map[balancer.SubConn]connectivity.State,
 	cse *balancer.ConnectivityStateEvaluator,
 ) {
+	state = TransportState(state)
 	pending := make(map[string]resolver.Endpoint, max(len(state.Endpoints), len(state.Addresses)))
 	add := func(ep resolver.Endpoint) {
 		if len(ep.Addresses) == 0 {
@@ -160,10 +163,53 @@ func sameSet(old, next []resolver.Address) bool {
 	return len(remaining) == 0
 }
 
+// TransportState drops metadata that grpc-go cannot compare or safely
+// dereference. Never modify the resolver's snapshot or promote map values
+// to outgoing headers. The normal path shares the original slices.
+func TransportState(state resolver.State) resolver.State {
+	var copied bool
+	state.Addresses, _ = cleanAddresses(state.Addresses)
+	for i, ep := range state.Endpoints {
+		addrs, changed := cleanAddresses(ep.Addresses)
+		if !changed {
+			continue
+		}
+		if !copied {
+			state.Endpoints = slices.Clone(state.Endpoints)
+			copied = true
+		}
+		state.Endpoints[i].Addresses = addrs
+	}
+	return state
+}
+
+func cleanAddresses(addrs []resolver.Address) ([]resolver.Address, bool) {
+	var copied bool
+	for i, addr := range addrs {
+		if addr.Metadata == nil {
+			continue
+		}
+		// grpc-go type-asserts *metadata.MD and immediately dereferences it.
+		if md, ok := addr.Metadata.(*metadata.MD); ok {
+			if md != nil {
+				continue
+			}
+		} else if reflect.ValueOf(addr.Metadata).Comparable() {
+			continue
+		}
+		if !copied {
+			addrs = slices.Clone(addrs)
+			copied = true
+		}
+		addrs[i].Metadata = nil
+	}
+	return addrs, copied
+}
+
 // Legacy Due resolvers put the weight in Attributes. Ignore just that
 // field when comparing transport data, retaining all other handshake inputs.
 func sameTransport(a, b resolver.Address) bool {
-	if a.Addr != b.Addr || a.ServerName != b.ServerName {
+	if a.Addr != b.Addr || a.ServerName != b.ServerName || a.Metadata != b.Metadata {
 		return false
 	}
 	if a.Attributes.Equal(b.Attributes) {
