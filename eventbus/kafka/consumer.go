@@ -20,6 +20,7 @@ type consumer struct {
 	cancel      context.CancelFunc
 	channel     string
 	mode        driver.Mode
+	pending     []*subscription // waiting for activation, guarded by eb.mu
 	ready       chan struct{}
 	done        chan struct{}
 	started     bool
@@ -42,7 +43,13 @@ func (c *consumer) signal(err error) {
 	defer c.eb.mu.Unlock()
 	c.startErr = err
 	c.started = err == nil
-	close(c.ready)
+	if err != nil {
+		close(c.ready)
+		return
+	}
+	if c.session == nil || c.session.Err() == nil {
+		c.activateLocked()
+	}
 }
 
 // Keep an open channel across incomplete assignments so existing waiters
@@ -55,36 +62,60 @@ func (c *consumer) resetReadyLocked() {
 	}
 }
 
-func (c *consumer) waitReady(ctx context.Context) error {
-	c.eb.mu.Lock()
-	defer c.eb.mu.Unlock()
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
+// Activate before the first dispatch, while holding eb.mu. A timeout
+// after this point cannot turn an already delivered subscription into an error.
+func (c *consumer) activateLocked() {
+	for _, sub := range c.pending {
+		if sub.wait.Err() == nil && c.ctx.Err() == nil {
+			sub.wait = nil
+			c.subs = append(c.subs, sub)
 		}
-		if c.startErr != nil {
-			return c.startErr
-		}
-		if c.ctx.Err() != nil {
-			return errors.ErrIllegalOperation
-		}
-		if c.session != nil && c.session.Err() != nil {
-			c.resetReadyLocked()
-		}
-		ready := c.ready
-		select {
-		case <-ready:
-			return nil
-		default:
-		}
-		c.eb.mu.Unlock()
-		select {
-		case <-ready:
-		case <-c.ctx.Done():
-		case <-ctx.Done():
-		}
-		c.eb.mu.Lock()
 	}
+	c.pending = nil
+	close(c.ready)
+}
+
+// Caller holds eb.mu. Pending subscriptions keep the reader alive but
+// cannot receive messages from other partitions or reclaimed entries.
+func (c *consumer) subscribeLocked(ctx context.Context, sub *subscription) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.startErr != nil {
+		return c.startErr
+	}
+	if c.ctx.Err() != nil {
+		return errors.ErrIllegalOperation
+	}
+	if c.session != nil && c.session.Err() != nil {
+		c.resetReadyLocked()
+	}
+	ready := c.ready
+	select {
+	case <-ready:
+		c.subs = append(c.subs, sub)
+		return nil
+	default:
+	}
+	sub.wait = ctx
+	c.pending = append(c.pending, sub)
+	c.eb.mu.Unlock()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+	case <-c.ctx.Done():
+	}
+	c.eb.mu.Lock()
+	if sub.wait == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.startErr != nil {
+		return c.startErr
+	}
+	return errors.ErrIllegalOperation
 }
 
 func (c *consumer) run(groupID string) {
@@ -207,7 +238,7 @@ func (c *consumer) partitionState(p int32, available bool) {
 	if _, missing := c.unavailable[p]; missing {
 		delete(c.unavailable, p)
 		if len(c.unavailable) == 0 && c.started {
-			close(c.ready)
+			c.activateLocked()
 		}
 	}
 }

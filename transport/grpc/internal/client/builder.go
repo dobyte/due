@@ -351,30 +351,38 @@ func (b *Builder) CloseAndNotify(shutdown chan<- struct{}) error {
 		<-b.sweepDone
 	}
 
-	// A failed Stop may leave Next blocked. Never hold up connection cleanup on it.
+	// A third-party watcher can block even in Stop. Start it independently
+	// so both connection shutdown and reentrant Close can make progress.
 	b.watchMu.Lock()
-	var (
-		firstErr error
-		done     = b.watchDone
-	)
+	done := b.watchDone
 	b.watchMu.Unlock()
-	if done != nil {
-		if w := b.takeWatcher(); w != nil {
-			firstErr = StopWatcher(w)
-		}
-		if firstErr == nil {
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				firstErr = context.DeadlineExceeded
+	if done == nil {
+		return b.closeConnections(shutdown)
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	var stopped chan error
+	if w := b.takeWatcher(); w != nil {
+		stopped = make(chan error, 1)
+		go func() { stopped <- StopWatcher(w) }()
+	}
+	connErr := b.closeConnections(shutdown)
+	if stopped != nil {
+		select {
+		case err := <-stopped:
+			if err != nil {
+				return err
 			}
+		case <-timer.C:
+			return context.DeadlineExceeded
 		}
 	}
-
-	if err := b.closeConnections(shutdown); firstErr == nil {
-		firstErr = err
+	select {
+	case <-done:
+		return connErr
+	case <-timer.C:
+		return context.DeadlineExceeded
 	}
-	return firstErr
 }
 
 // A resolver can initiate Close while gRPC holds its idle transition lock.

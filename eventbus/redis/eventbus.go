@@ -220,6 +220,8 @@ func (b *Eventbus) subscribe(ctx context.Context, topic string, h eventbus.Relia
 		return nil, err
 	}
 	defer b.life.End()
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var (
 		c   *consumer
 		sub *subscription
@@ -237,11 +239,9 @@ func (b *Eventbus) subscribe(ctx context.Context, topic string, h eventbus.Relia
 		return nil, errors.ErrInvalidArgument
 	}
 	sub = newSubscription(c, h)
-	c.subs = append(c.subs, sub)
+	err := c.subscribeLocked(wait, sub)
 	b.mu.Unlock()
-	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := c.waitReady(wait); err != nil {
+	if err != nil {
 		_ = sub.Unsubscribe(ctx)
 		return nil, err
 	}

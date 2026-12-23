@@ -208,16 +208,7 @@ func (s *Source) reconcileItem(item model.ConfigItem, watchers []*watcher, prior
 		if item.Md5 != "" && strings.EqualFold(w.known[file], item.Md5) {
 			continue
 		}
-		if s.exactFile(file) {
-			content, err := s.fetchContent(s.ctx, file)
-			if err != nil {
-				log.Warnf("refresh config %s failed: %v", file, err)
-				return
-			}
-			s.publishItem(item, content, watchers)
-		} else {
-			s.queueRead(refreshRead{item: item, priority: priority})
-		}
+		s.queueRead(refreshRead{item: item, priority: priority, exact: s.exactFile(file)})
 		return
 	}
 }

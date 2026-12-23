@@ -373,3 +373,113 @@ func TestRetryListenerDuringCatalogOutage(t *testing.T) {
 		}
 	})
 }
+
+type delayedFileClient struct {
+	*stubConfigClient
+	blocked string
+	release chan struct{}
+}
+
+func (c *delayedFileClient) GetConfig(p vo.ConfigParam) (string, error) {
+	content := c.getContent
+	if p.DataId == c.blocked {
+		<-c.release
+	}
+	return content, nil
+}
+
+func TestNewWatcherSkipsOlderRead(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			var (
+				content = "old"
+				initial = []*config.Configuration{{FullPath: "app.json", Content: []byte("new")}}
+				ctx     = t.Context()
+			)
+			if missing {
+				content = ""
+			}
+			client := &delayedFileClient{stubConfigClient: &stubConfigClient{getContent: content, page: catalog(content)}, blocked: "app.json", release: make(chan struct{})}
+			s := newWatchTestSource(t, WithClient(client))
+			defer s.Close()
+			if missing {
+				ctx = s.WithWatchSnapshot(ctx, initial)
+			}
+			first, err := s.Watch(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			active := s.refreshState.active["app.json"]
+			client.searchErr = errors.New("list unavailable")
+			second, err := s.Watch(s.WithWatchSnapshot(t.Context(), initial))
+			synctest.Wait()
+			close(client.release)
+			synctest.Wait()
+			if err != nil || active == nil || active.missing != missing {
+				t.Fatal("missing in-flight read", err)
+			}
+			if changes := second.(*watcher).takePending(); len(changes) != 0 {
+				t.Fatal("late result overwrote startup snapshot", changes)
+			}
+			if !missing && len(first.(*watcher).takePending()) != 1 {
+				t.Fatal("existing watcher missed its update")
+			}
+		})
+	}
+}
+
+func TestSlowExactReadDoesNotBlockCallbacks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			client = &delayedFileClient{stubConfigClient: &stubConfigClient{getContent: "old", page: catalog("old")}, blocked: "exact.json", release: make(chan struct{})}
+			s      = newWatchTestSource(t, WithClient(client), WithFiles("exact.json", "a*.json"))
+		)
+		defer s.Close()
+		defer close(client.release)
+		w, err := s.Watch(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if s.refreshState.active["exact.json"] == nil {
+			t.Fatal("exact read not started")
+		}
+		w.(*watcher).takePending()
+		client.getContent = "new"
+		s.onChange("", "", "app.json", "new")
+		synctest.Wait()
+		changes := w.(*watcher).takePending()
+		if len(changes) != 1 || string(changes[0].Content) != "new" {
+			t.Fatal("callback blocked by exact read", changes)
+		}
+	})
+}
+
+func TestNewExactWatcherGetsFreshReadAfterJoining(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			client = &delayedFileClient{stubConfigClient: &stubConfigClient{getContent: "old"}, blocked: "app.json", release: make(chan struct{})}
+			s      = newWatchTestSource(t, WithClient(client), WithFiles("app.json"))
+		)
+		defer s.Close()
+		if _, err := s.Watch(t.Context()); err != nil {
+			close(client.release)
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		client.getContent = "new"
+		ctx := s.WithWatchSnapshot(t.Context(), []*config.Configuration{{FullPath: "app.json", Content: []byte("old")}})
+		w, err := s.Watch(ctx)
+		synctest.Wait()
+		close(client.release)
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		changes := w.(*watcher).takePending()
+		if len(changes) != 1 || string(changes[0].Content) != "new" {
+			t.Fatal("late watcher missed its calibration", changes)
+		}
+	})
+}

@@ -2,6 +2,7 @@ package nats
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -158,14 +159,21 @@ func (b *Eventbus) Publish(ctx context.Context, topic string, payload any) error
 
 // PublishWithID preserves the supplied ID without deduplicating messages.
 func (b *Eventbus) PublishWithID(ctx context.Context, topic, id string, payload any) error {
-	if err := b.life.Begin(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	defer b.life.End()
+	if b.life.Context().Err() != nil {
+		return errors.ErrIllegalOperation
+	}
+	// Payload marshaling may call Close. Admit only the SDK operation.
 	raw, err := driver.Encode(topic, id, payload, time.Now())
 	if err != nil {
 		return err
 	}
+	if err = b.life.Begin(ctx); err != nil {
+		return err
+	}
+	defer b.life.End()
 	conn, err := b.connection(ctx)
 	if err != nil {
 		return err
@@ -182,7 +190,10 @@ func (b *Eventbus) PublishWithID(ctx context.Context, topic, id string, payload 
 
 // Subscribe waits for the server to process the subscription.
 func (b *Eventbus) Subscribe(ctx context.Context, topic string, handler eventbus.EventHandler, balance ...bool) (eventbus.Subscription, error) {
-	if handler == nil || topic == "" || !utf8.ValidString(topic) {
+	// The legacy colon separator joins the first topic token to the prefix.
+	// NATS wildcards must occupy an entire dot-delimited token.
+	token, _, _ := strings.Cut(topic, ".")
+	if handler == nil || topic == "" || !utf8.ValidString(topic) || (b.opts.prefix != "" && (token == "*" || token == ">")) {
 		return nil, errors.ErrInvalidArgument
 	}
 	if err := b.life.Begin(ctx); err != nil {

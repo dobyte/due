@@ -237,10 +237,10 @@ func (b *Eventbus) subscribe(ctx context.Context, topic string, handler eventbus
 		break
 	}
 	sub = newSubscription(c, handler)
-	c.subs = append(c.subs, sub)
+	err := c.subscribeLocked(wait, sub)
 	b.mu.Unlock()
 
-	if err := c.waitReady(wait); err != nil {
+	if err != nil {
 		_ = sub.Unsubscribe(ctx)
 		return nil, err
 	}

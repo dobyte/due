@@ -136,19 +136,20 @@ func TestConcurrentCloseWaitsForConnectionCleanup(t *testing.T) {
 		go func() { first <- tr.Close() }()
 		<-stopping
 		go func() { second <- tr.Close() }()
-		synctest.Wait()
+		// The second caller still waits for Shutdown, but a stalled Stop
+		// must no longer hold the connection open.
+		if err := <-second; err != nil || cc.GetState() != connectivity.Shutdown {
+			t.Errorf("Close: %v, state=%v", err, cc.GetState())
+		}
 		select {
-		case <-second:
+		case <-first:
 			close(d.release)
-			t.Fatal("second Close returned during cleanup")
+			t.Fatal("initiator returned before watcher cleanup")
 		default:
 		}
 		close(d.release)
 		if err := <-first; err != nil {
 			t.Fatal(err)
-		}
-		if err := <-second; err != nil || cc.GetState() != connectivity.Shutdown {
-			t.Fatalf("Close: %v, state=%v", err, cc.GetState())
 		}
 	})
 }
@@ -537,6 +538,31 @@ func TestPartialWatchFailure(t *testing.T) {
 		}
 		if err := tr.Close(); err != nil || replacement.stopCalls.Load() != 1 {
 			t.Fatalf("close=%v replacement stops=%d", err, replacement.stopCalls.Load())
+		}
+	})
+}
+
+func TestBlockedWatcherStopDoesNotDelayChannelShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			d       = &stopDiscovery{entered: make(chan struct{}), release: make(chan struct{})}
+			tr      = grpc.NewTransporter(grpc.WithClientDiscovery(d))
+			cc      = connection(t, tr, "direct://127.0.0.1:8011")
+			started = make(chan struct{})
+			result  = make(chan error, 1)
+		)
+		<-d.entered
+		d.stop = func() error { close(started); <-d.release; return nil }
+		defer close(d.release)
+		start := time.Now()
+		go func() { result <- tr.Close() }()
+		<-started
+		synctest.Wait()
+		if cc.GetState() != connectivity.Shutdown {
+			t.Fatal("blocked watcher held connection open")
+		}
+		if err := <-result; err != context.DeadlineExceeded || time.Since(start) != time.Second {
+			t.Fatal(err, time.Since(start))
 		}
 	})
 }

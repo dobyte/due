@@ -397,3 +397,58 @@ func TestLowerSubscriptionLimitDoesNotProduceFalseSuccess(t *testing.T) {
 		t.Fatal("interrupted another subscription")
 	}
 }
+
+type closeOnMarshal struct{ bus *Eventbus }
+
+func (v closeOnMarshal) MarshalJSON() ([]byte, error) {
+	return []byte("1"), v.bus.Close()
+}
+
+func TestCloseDuringPayloadMarshal(t *testing.T) {
+	var (
+		b    = NewEventbus(WithUrl("nats://" + startPeer(t, "127.0.0.1:0")))
+		done = make(chan error, 1)
+	)
+	go func() { done <- b.Publish(t.Context(), "a", closeOnMarshal{bus: b}) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errors.ErrIllegalOperation) {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close waited on its own encoder")
+	}
+}
+
+func TestLeadingWildcardWithPrefix(t *testing.T) {
+	for _, prefix := range []string{defaultPrefix, ""} {
+		for _, pattern := range []string{"*.paid", ">"} {
+			var (
+				b   = NewEventbus(WithUrl("nats://"+startPeer(t, "127.0.0.1:0")), WithPrefix(prefix))
+				got = make(chan string, 1)
+			)
+			defer b.Close()
+			sub, err := b.Subscribe(t.Context(), pattern, func(e *eventbus.Event) { got <- e.Topic })
+			if prefix != "" {
+				if sub != nil || !errors.Is(err, errors.ErrInvalidArgument) {
+					t.Fatal(pattern, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = b.Publish(t.Context(), "room.paid", 1); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case topic := <-got:
+				if topic != "room.paid" {
+					t.Fatal(topic)
+				}
+			case <-time.After(time.Second):
+				t.Fatal(pattern)
+			}
+		}
+	}
+}

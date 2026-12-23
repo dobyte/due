@@ -383,3 +383,33 @@ func TestGateLookupLeaderCanceled(t *testing.T) {
 		}
 	})
 }
+
+func TestGateLookupDuringMigration(t *testing.T) {
+	for _, miss := range []bool{false, true} {
+		var (
+			linker *GateLinker
+			opts   = baseLinkOptions()
+			reads  int
+		)
+		opts.Locator = &locatorStub{locateGateFn: func(_ context.Context, uid int64) (string, error) {
+			reads++
+			if miss {
+				linker.rememberGate(uid, "new")
+				return "", errors.ErrNotFoundUserLocation
+			}
+			linker.forgetGate(uid, "old")
+			linker.forgetGate(uid, "older")
+			return "new", nil
+		}}
+		linker = NewGateLinker(t.Context(), opts)
+		for range 2 {
+			if gid, err := linker.LocateGate(t.Context(), 7); err != nil || gid != "new" {
+				t.Fatal(miss, gid, err)
+			}
+		}
+		if reads != 1 {
+			t.Fatal("unnecessary location reads", reads)
+		}
+		_ = linker.Close()
+	}
+}

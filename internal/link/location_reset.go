@@ -34,7 +34,7 @@ func (l *GateLinker) resetLocations() {
 		value, _ := l.sources.LoadAndDelete(key)
 		if pending, ok := value.(*gateLookup); ok {
 			pending.reset = true
-			close(pending.done)
+			pending.finish(nil)
 		}
 		return true
 	})

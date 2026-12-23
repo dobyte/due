@@ -166,8 +166,9 @@ func (t *Transporter) startRecoveryLocked() {
 // Close cancels initialization and closes published connections. A discovery
 // callback can itself call Close, so its caller owns any late result.
 // Concurrent callers wait for channel shutdown. Only the initiating caller
-// joins native callbacks. These waits share a 250 ms deadline, after which
-// native cleanup can finish asynchronously and the initiator reports a timeout.
+// joins native callbacks. Channel cleanup has a 250 ms budget. Stopping
+// discovery runs in parallel with a separate one-second budget. Late SDK
+// cleanup can finish asynchronously after the initiator reports a timeout.
 func (t *Transporter) Close() error {
 	if t.cancel == nil {
 		return nil

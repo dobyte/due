@@ -77,11 +77,22 @@ func (l *GateLinker) AskGate(ctx context.Context, gid string, uid int64) (string
 }
 
 // A lookup can publish only while its own marker is still in the cache.
-// A bind replaces the marker and an unbind removes it.
+// A bind replaces the marker. A conditional unbind invalidates only its own GID.
 type gateLookup struct {
-	reset bool // Released by a subscription gap, not an unbind.
-	done  chan struct{}
-	err   error // Published by closing done, never retained in the cache.
+	reset   bool                // Released by a subscription gap, not an unbind.
+	removed map[string]struct{} // conditional unbinds, guarded by bindMu
+	done    chan struct{}
+	err     error // Published by closing done, never retained in the cache.
+}
+
+// The first conditional unbind wakes waiters without discarding a
+// possible result for a different gate. A waiter may take over the lookup.
+// All completions and unbind notifications are serialized by bindMu.
+func (g *gateLookup) finish(err error) {
+	if g.removed == nil {
+		g.err = err
+		close(g.done)
+	}
 }
 
 // LocateGate returns the gate where the user is located.
@@ -107,6 +118,8 @@ func (l *GateLinker) LocateGate(ctx context.Context, uid int64) (string, error) 
 					if current.err != nil {
 						return "", current.err
 					}
+					// Only a conditional unbind can leave a completed marker.
+					l.sources.CompareAndDelete(uid, current)
 				case <-ctx.Done():
 					return "", ctx.Err()
 				}
@@ -118,30 +131,34 @@ func (l *GateLinker) LocateGate(ctx context.Context, uid int64) (string, error) 
 			continue
 		}
 		gid, err := l.opts.Locator.LocateGate(ctx, uid)
-		if err == nil && gid != "" && l.sources.CompareAndSwap(uid, lookup, gid) {
-			close(lookup.done)
+		l.bindMu.Lock()
+		_, removed := lookup.removed[gid]
+		if err == nil && gid != "" && !removed && l.sources.CompareAndSwap(uid, lookup, gid) {
+			lookup.finish(nil)
+			l.bindMu.Unlock()
 			return gid, nil
 		}
 		if l.sources.CompareAndDelete(uid, lookup) {
 			if err == nil {
 				err = errors.ErrNotFoundUserLocation
 			}
-			// A canceled leader cannot decide the outcome for live waiters.
 			if ctx.Err() == nil {
-				lookup.err = err
+				lookup.finish(err)
+			} else {
+				lookup.finish(nil)
 			}
-			close(lookup.done)
+			l.bindMu.Unlock()
 			return "", err
 		}
-		// Synchronize with the reset that may have removed our marker.
-		l.bindMu.Lock()
-		reset := lookup.reset
+		// A reset or a waiter taking over after an unrelated unbind
+		// requires a fresh lookup. Never publish a displaced result.
+		retry := lookup.reset || (lookup.removed != nil && !removed && err == nil && gid != "")
 		l.bindMu.Unlock()
-		if reset && !retried && ctx.Err() == nil {
+		if retry && !retried && ctx.Err() == nil {
 			retried = true
 			continue
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, errors.ErrNotFoundUserLocation) {
 			return "", err
 		}
 		if value, ok := l.sources.Load(uid); ok {
@@ -170,7 +187,7 @@ func (l *GateLinker) rememberGate(uid int64, gid string) {
 func (l *GateLinker) publishGate(uid int64, gid string) {
 	previous, _ := l.sources.Swap(uid, gid)
 	if lookup, ok := previous.(*gateLookup); ok {
-		close(lookup.done)
+		lookup.finish(nil)
 	}
 }
 
@@ -188,9 +205,17 @@ func (l *GateLinker) forgetGate(uid int64, gid string) {
 		if current, known := value.(string); known && gid != "" && current != gid {
 			return
 		}
+		if lookup, ok := value.(*gateLookup); ok && gid != "" {
+			if lookup.removed == nil {
+				lookup.removed = make(map[string]struct{})
+				close(lookup.done)
+			}
+			lookup.removed[gid] = struct{}{}
+			return
+		}
 		if l.sources.CompareAndDelete(uid, value) {
 			if lookup, ok := value.(*gateLookup); ok {
-				close(lookup.done)
+				lookup.finish(nil)
 			}
 			return
 		}

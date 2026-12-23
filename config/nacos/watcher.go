@@ -35,14 +35,15 @@ type pendingChange struct {
 
 // watcher watches configuration changes.
 type watcher struct {
-	ctx      context.Context          // Context
-	cancel   context.CancelFunc       // Cancel function
-	source   *Source                  // Config source
-	chWatch  chan struct{}            // Config change notification signal
-	mu       sync.Mutex               // Mutex guarding the pending configurations
-	known    map[string]string        // Digests, owned by the source refresh worker
-	progress *watchProgress           // Optional configurator progress across reopens
-	pending  map[string]pendingChange // Latest change per full path
+	generation uint64
+	ctx        context.Context          // Context
+	cancel     context.CancelFunc       // Cancel function
+	source     *Source                  // Config source
+	chWatch    chan struct{}            // Config change notification signal
+	mu         sync.Mutex               // Mutex guarding the pending configurations
+	known      map[string]string        // Digests, owned by the source refresh worker
+	progress   *watchProgress           // Optional configurator progress across reopens
+	pending    map[string]pendingChange // Latest change per full path
 }
 
 // newWatcher creates a watcher.

@@ -9,6 +9,7 @@ import (
 
 type subscription struct {
 	consumer *consumer
+	wait     context.Context // non-nil until a pending subscription is activated
 	ctx      context.Context
 	cancel   context.CancelFunc
 	handler  eventbus.ReliableEventHandler
@@ -23,8 +24,11 @@ func (s *subscription) Unsubscribe(_ context.Context) error {
 	c := s.consumer
 	c.eb.mu.Lock()
 	s.cancel()
+	if s.wait != nil {
+		c.pending = slices.DeleteFunc(c.pending, func(other *subscription) bool { return s == other })
+	}
 	c.subs = slices.DeleteFunc(c.subs, func(other *subscription) bool { return s == other })
-	if len(c.subs) == 0 {
+	if len(c.subs) == 0 && len(c.pending) == 0 {
 		c.cancel()
 	}
 	c.eb.mu.Unlock()

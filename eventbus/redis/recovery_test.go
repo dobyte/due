@@ -951,3 +951,61 @@ func TestGroupReadinessTracksFailedReadsAndCleansUp(t *testing.T) {
 		})
 	}
 }
+
+func TestPendingSubscriptionCannotConsumeReclaimedEntries(t *testing.T) {
+	b, cl, _ := testBus(t)
+	var (
+		ctx             = t.Context()
+		key             = topicKey{topic: "a", balance: true}
+		c               = newConsumer(b, key)
+		reader          = &groupReader{consumer: c, stream: b.doMakeStream("a"), group: b.doMakeGroupID("a"), name: "reader", cursor: "0-0"}
+		existing, added atomic.Int32
+		done            = make(chan error, 1)
+	)
+	defer c.cancel()
+	c.mode = driver.Reliable
+	b.consumers[key] = c
+	c.signalReady()
+	sub, err := b.SubscribeReliable(ctx, "a", func(context.Context, *eventbus.Event) error { existing.Add(1); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = reader.create("0"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if err = b.Publish(ctx, "a", i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = cl.XReadGroup(ctx, &redis.XReadGroupArgs{Group: reader.group, Consumer: "other", Streams: []string{reader.stream, ">"}, Count: 2, Block: -1}).Result(); err != nil {
+		t.Fatal(err)
+	}
+	c.markUnavailable()
+	wait, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		_, err := b.SubscribeReliable(wait, "a", func(context.Context, *eventbus.Event) error { added.Add(1); return nil })
+		done <- err
+	}()
+	eventually(t, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return len(c.pending) == 1 })
+	// Reclaim without sleeping for the production idle interval.
+	messages, _, err := cl.XAutoClaim(ctx, &redis.XAutoClaimArgs{Stream: reader.stream, Group: reader.group, Consumer: reader.name, Start: "0-0", Count: 2}).Result()
+	if err != nil || len(messages) != 2 {
+		t.Fatal(messages, err)
+	}
+	reader.processBatch(messages, nil)
+	cancel()
+	if err = <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if existing.Load() != 2 || added.Load() != 0 || len(c.pending) != 0 {
+		t.Fatal(existing.Load(), added.Load(), len(c.pending))
+	}
+	if p, err := cl.XPending(ctx, reader.stream, reader.group).Result(); err != nil || p.Count != 0 {
+		t.Fatal(p, err)
+	}
+	if err = sub.Unsubscribe(ctx); err != nil {
+		t.Fatal(err)
+	}
+}

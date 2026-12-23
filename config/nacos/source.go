@@ -67,6 +67,7 @@ type Source struct {
 	listening    map[string]struct{}   // dataIds whose listener is registered; refresh goroutine only
 	searchFailed bool                  // Whether a search failure was logged; refresh goroutine only
 	patternMode  bool                  // Whether the file list contains "*" patterns
+	watchSeq     atomic.Uint64         // monotonically increasing watcher registration generation
 	watchers     sync.Map              // Watcher set
 	once         sync.Once             // Ensures the shutdown runs only once
 	closed       atomic.Bool           // Whether the source has been closed
@@ -627,6 +628,8 @@ func (s *Source) Watch(ctx context.Context) (config.Watcher, error) {
 		return nil, err
 	}
 	w := newWatcher(ctx, s)
+	// Snapshot the baseline before admitting results from background reads.
+	w.generation = s.watchSeq.Add(1)
 	s.watchers.Store(w, struct{}{})
 
 	// The source may have been closed between the context check above and the registration, in

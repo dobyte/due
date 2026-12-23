@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -753,4 +754,53 @@ func TestPartitionRecoveryDrainsAndWaitsForAllReaders(t *testing.T) {
 	if next, err := c.recoverOffset(0, 175); err != nil || next != 175 {
 		t.Fatal("valid offset changed", next, err)
 	}
+}
+
+func TestBroadcastActivatesOnlyAfterAllPartitionsRecover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			b               = testBus(t)
+			c               = newConsumer(b, "a", driver.Broadcast)
+			existing, added atomic.Int32
+			done            = make(chan error, 1)
+		)
+		defer c.cancel()
+		b.consumers["a"] = c
+		c.subs = []*subscription{newSubscription(c, func(context.Context, *eventbus.Event) error { existing.Add(1); return nil })}
+		c.signal(nil)
+		raw, err := driver.Encode("a", "id", 1, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, recoverReader := range []bool{false, true} {
+			c.partitionState(1, false)
+			ctx, cancel := context.WithCancel(t.Context())
+			go func() { _, err := b.Subscribe(ctx, "a", func(*eventbus.Event) { added.Add(1) }); done <- err }()
+			synctest.Wait()
+			if len(c.pending) != 1 {
+				t.Fatal("new subscriber did not wait")
+			}
+			c.dispatch(c.ctx, raw)
+			if added.Load() != 0 {
+				t.Fatal("pending subscriber received broadcast")
+			}
+			if recoverReader {
+				c.partitionState(1, true)
+				// A cancellation after activation cannot make the subscription fail.
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				c.dispatch(c.ctx, raw)
+			} else {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+			}
+		}
+		if existing.Load() != 3 || added.Load() != 1 || len(c.pending) != 0 {
+			t.Fatal(existing.Load(), added.Load(), len(c.pending))
+		}
+	})
 }

@@ -500,7 +500,7 @@ gRPC 和 RPCX 都在首次 `NewClient` 时初始化同一 `Transporter` 共享�
 
 gRPC 的 `SetDefaultDiscovery` 仅在未配置 Discovery 时生效。先直连再注入时，已有构建器仍可处理 `direct://host:port`。如已创建 `direct://实例ID` 客户端，注入后会在后台补建订阅，失败时与前台调用共用 1 至 30 秒的退避，原客户端可原地恢复。只创建过地址直连时，等下一次非地址目标调用 `NewClient` 再初始化。初始化和重试冷却均不阻塞地址直连。内置直连地址要求主机非空且端口为 1 至 65535，非法目标返回 `ErrInvalidArgument`，显式原生 Resolver 可处理自己的格式。没有可用解析器的 `discovery://` 目标返回 `ErrMissingDiscovery`。原生 `ClientConn` 由传输器共享管理，业务关闭它会影响所有持有者。再次调用 `NewClient` 会替换已进入 Shutdown 的连接。构建器每分钟清理一次已关闭的缓存项，保留空闲或暂时断线的连接。
 
-gRPC 在初始化锁外调用 `Watch` 和 `Services`。同一协程从初始化回调再次请求依赖本次初始化的客户端会立即收到错误，其他并发调用共享当次结果。回调不能同步等待其他协程完成同一次初始化。关闭开始后所有目标均拒绝新客户端。停止订阅后，首次 `Close` 并发关闭已发布连接，等待连接进入 `Shutdown` 和原生回调退出的总时限为 250 毫秒。同一协程重入关闭直接返回，其他并发关闭等到连接进入 `Shutdown` 或上述时限届满。若空闲回收中的解析器同步发起关闭，超时后发起方收到 `context.DeadlineExceeded`（已有订阅停止错误优先），原生清理在回调返回后继续。尚未返回的初始化调用负责释放迟到的订阅。
+gRPC 在初始化锁外调用 `Watch` 和 `Services`。同一协程从初始化回调再次请求依赖本次初始化的客户端会立即收到错误，其他并发调用共享当次结果。回调不能同步等待其他协程完成同一次初始化。关闭开始后所有目标均拒绝新客户端。首次 `Close` 并行停止订阅和关闭已发布连接。停止订阅与等待监听退出共用 1 秒，等待连接进入 `Shutdown` 和原生回调退出共用 250 毫秒。同一协程重入关闭直接返回，其他并发关闭等到连接进入 `Shutdown` 或连接关闭时限届满。自定义 `Watcher.Stop` 仍需及时返回。超时后，首次关闭返回 `context.DeadlineExceeded`，未完成的清理可在后台继续。若空闲回收中的解析器同步发起关闭，超时后发起方收到 `context.DeadlineExceeded`（已有订阅停止错误优先），原生清理在回调返回后继续。尚未返回的初始化调用负责释放迟到的订阅。
 
 gRPC 首次订阅和重建订阅时，若推送与初始列表有差异，会重新调用 `Services` 校准。校准查询失败后间隔 1 秒再试一次，连续两次失败则保留最后有效快照，停止旧订阅并按退避策略重建。未提供版本的实现应让 `Services` 返回最新完整列表，并按序推送。Discovery 和 Watcher 也可分别提供 `ServicesWithRevision(context.Context, string)` 和 `NextWithRevision()`，均返回 `([]*registry.ServiceInstance, uint64, error)`。两个方法同时存在时，以同一订阅内单调递增的版本为准，忽略重复及过期事件。
 
@@ -600,7 +600,7 @@ Redis 在同一 Lua 脚本内更新定位并发布 Pub/Sub 事件，避免并发
 
 Redis Watch 等待所有频道的订阅确认，最长等待 5 秒，调用方可提前取消。首次订阅失败会返回错误。已建立的订阅断开后持续重试，退避从 100 毫秒增加到最多 3 秒。重订阅成功或队列溢出时，配套版本的 Due 核心和 Redis 定位模块通过可选的 NextWithReset 通知 GateLinker、NodeLinker 清除旧位置缓存。NodeLinker 在后台重新核对本机等待中的用户，查询失败时退避重试。普通 Next 仅返回定位事件。断线期间缓存可能过期，Redis Pub/Sub 不补放历史消息。
 
-GateLinker 合并同一 UID 的并发位置查询。同一批等待者共享未命中和查询错误，后续请求可重新查询。发起查询的上下文取消时，仍有效的等待者可接手查询。绑定和解绑通知会使在途查询失效，并唤醒等待者。收到新绑定通知、匹配的解绑或发起后续绑定后，旧绑定响应不能再写回缓存。带 GID 的解绑通知和成功的解绑 RPC 只清理匹配的缓存。相同 GID 上的新旧会话仍需业务版本号区分。
+GateLinker 合并同一 UID 的并发位置查询。同一批等待者共享未命中和查询错误，后续请求可重新查询。发起查询的上下文取消时，仍有效的等待者可接手查询。绑定通知可覆盖在途查询的旧结果和未命中错误。条件解绑会唤醒等待者，并按 GID 排除已解绑的查询结果。收到新绑定通知、匹配的解绑或发起后续绑定后，旧绑定响应不能再写回缓存。带 GID 的解绑通知和成功的解绑 RPC 只清理匹配的缓存。相同 GID 上的新旧会话仍需业务版本号区分。
 
 GateLinker 和 NodeLinker 在父上下文取消或关闭时主动停止定位及实例监听。关闭时最多等待监听退出 3 秒。Redis 最后一个监听器停止或定位器关闭时会主动断开当前订阅，等待接收协程退出。重连后的连接也遵循这一规则，外部注入的客户端仍由调用方管理。自定义监听器应确保 `Stop` 能唤醒阻塞的 `Next`。
 
@@ -625,7 +625,7 @@ NodeLinker 按 UID 和服务组跟踪在途查询和绑定变更，收到新绑�
 - Set 修改内存；Store 才尝试写源，仍受读写模式限制。
 - 配置内容支持 JSON/XML/YAML/TOML；它与消息 codec 的支持列表不同。
 - 未显式标记删除时，文件缺失、空内容或解码失败会保留旧值。Nacos 对列表中消失的文件按 dataId 回查，回查失败时保留旧值。回查或精确条目读取成功且内容为空时发送 `Configuration.Deleted`，仅当来源和路径仍匹配时删除当前值。
-- Nacos 可读源的 Watch 在后台单独扫描通配列表，每个源同时最多一次扫描。通配内容读取和删除回查共用受限并发任务，精确条目在扫描和批量读取期间仍可校准。刷新协程统一校验并发布读取结果，收到同一 dataId 的变更后会丢弃过期内容或删除结果。监听注册失败时按 dataId 独立退避重试，不依赖目录扫描恢复。内置 SDK 默认禁止远程失败时回退磁盘快照，兼容开关见 [Nacos 配置说明](../../config/nacos/README-ZH.md)。
+- Nacos 可读源的 Watch 在后台单独扫描通配列表，每个源同时最多一次扫描。精确读取、通配内容读取和删除回查都由异步任务执行，每个源最多同时读取 8 个文件。读取结果只向该次读取开始前已注册的 Watcher 发布。刷新协程统一校验并发布读取结果，收到同一 dataId 的变更后会丢弃过期内容或删除结果。监听注册失败时按 dataId 独立退避重试，不依赖目录扫描恢复。内置 SDK 默认禁止远程失败时回退磁盘快照，兼容开关见 [Nacos 配置说明](../../config/nacos/README-ZH.md)。
 - 配置器通过可选的 `WithWatchSnapshot` 为每个 Nacos 监听保留启动快照摘要，重开时沿用 `Next` 已交付的进度。`Configurator.Load` 只查询，不推进该进度。直接调用 `Source.Watch` 默认仍以最近一次成功的全量加载为准。
 - 日志默认值：`core/config` 不内置 logger，未通过 `core/config.WithLogger` 注入时丢弃日志；`config` 门面默认注入 Due logger（`log` 包未初始化时回退标准库）；`etc` 在 `etc/logger.go` 自行实现标准库 logger 并显式注入。
 
@@ -676,13 +676,13 @@ Memcache 实现采用 Add、CAS 和秒级到期；部分底层 API 不透传 ctx
 | 实现 | 已实现投递方式 | 可靠性边界 |
 | --- | --- | --- |
 | Process | 进程内异步任务，可指定默认均衡模式 | 无持久化，无订阅者也可成功返回 |
-| NATS | 按实际 Subject 校验事件主题，内置连接重建后，本实例发布前等待匹配的订阅恢复 | 订阅限额状态不明或等待超时返回错误，无持久业务 ACK 或离线补发 |
+| NATS | 有前缀时拒绝首段通配符。按实际 Subject 校验事件主题，内置连接重建后，本实例发布前等待匹配的订阅恢复 | 订阅限额状态不明或等待超时返回错误，无持久业务 ACK 或离线补发 |
 | Redis 广播 | 写 Stream 后 Pub/Sub 通知 | 普通订阅不回读 Stream，离线广播仍会丢 |
 | Redis 消费组 | 启动失败时检查新建组能否回滚，默认保护已有组未读消息，处理期间续租，读失败后重新等待就绪 | 不删除有待确认记录的消费者，显式保留期允许裁剪过期未读消息，过期回收或已标记失败的消息转入死信 |
 | Kafka 广播 | 初始分区从最新位置消费，每 30 秒发现新增分区并从最早保留位置读取，新增订阅等待已知分区就绪 | 中断时处理已缓冲的消息，按日志保留范围恢复偏移量，不保证历史重放 |
 | Kafka 消费组 | 订阅和消费等待当前会话分区就绪，可靠组过期消息写入死信后再 MarkMessage | 普通组仍跳过过期消息，标记与实际提交存在时间差，重平衡可能重复投递 |
 
-两种消费组每次投递最多尝试处理三次，解码失败直接进入死信流程。事件 ID 不自动去重，确认与业务事务相互独立。奖励、支付和结算建议使用事务发件箱，在业务事务中按事件 ID 幂等处理，并监控积压和死信。
+Redis 和 Kafka 在读者就绪后才激活新增订阅，等待期间不向新处理器投递。等待失败不影响已激活的订阅。两种消费组每次投递最多尝试处理三次，解码失败直接进入死信流程。事件 ID 不自动去重，确认与业务事务相互独立。奖励、支付和结算建议使用事务发件箱，在业务事务中按事件 ID 幂等处理，并监控积压和死信。
 
 源码：[cache/cache.go](../../cache/cache.go)、[cache/redis/cache.go](../../cache/redis/cache.go)、[cache/memcache/cache.go](../../cache/memcache/cache.go)、[lock/redis/locker.go](../../lock/redis/locker.go)、[lock/redis/script.go](../../lock/redis/script.go)、[lock/memcache/maker.go](../../lock/memcache/maker.go)、[eventbus/eventbus.go](../../eventbus/eventbus.go)、[eventbus/redis/eventbus.go](../../eventbus/redis/eventbus.go)、[eventbus/redis/consumer.go](../../eventbus/redis/consumer.go)、[eventbus/kafka/consumer.go](../../eventbus/kafka/consumer.go)。
 

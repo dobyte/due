@@ -20,6 +20,7 @@ type consumer struct {
 	cancel context.CancelFunc
 	// All subscription and readiness changes are protected by eb.mu.
 	subs      []*subscription
+	pending   []*subscription // waiting for activation, guarded by eb.mu
 	ready     chan struct{}
 	startErr  error
 	connected bool
@@ -63,7 +64,7 @@ func (c *consumer) signalReady() {
 	if !c.available {
 		c.connected = true
 		c.available = true
-		close(c.ready)
+		c.activateLocked()
 	}
 	c.eb.mu.Unlock()
 }
@@ -77,29 +78,57 @@ func (c *consumer) markUnavailable() {
 	c.eb.mu.Unlock()
 }
 
-func (c *consumer) waitReady(ctx context.Context) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		c.eb.mu.Lock()
-		ready, available, err := c.ready, c.available, c.startErr
-		c.eb.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		if c.ctx.Err() != nil {
-			return errors.ErrIllegalOperation
-		}
-		if available {
-			return nil
-		}
-		select {
-		case <-ready:
-		case <-c.ctx.Done():
-		case <-ctx.Done():
+// Activate before the first dispatch, while holding eb.mu. A timeout
+// after this point cannot turn an already delivered subscription into an error.
+func (c *consumer) activateLocked() {
+	for _, sub := range c.pending {
+		if sub.wait.Err() == nil && c.ctx.Err() == nil {
+			sub.wait = nil
+			c.subs = append(c.subs, sub)
 		}
 	}
+	c.pending = nil
+	close(c.ready)
+}
+
+// Caller holds eb.mu. Pending subscriptions keep the reader alive but
+// cannot receive messages from other partitions or reclaimed entries.
+func (c *consumer) subscribeLocked(ctx context.Context, sub *subscription) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.startErr != nil {
+		return c.startErr
+	}
+	if c.ctx.Err() != nil {
+		return errors.ErrIllegalOperation
+	}
+	ready := c.ready
+	select {
+	case <-ready:
+		c.subs = append(c.subs, sub)
+		return nil
+	default:
+	}
+	sub.wait = ctx
+	c.pending = append(c.pending, sub)
+	c.eb.mu.Unlock()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+	case <-c.ctx.Done():
+	}
+	c.eb.mu.Lock()
+	if sub.wait == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.startErr != nil {
+		return c.startErr
+	}
+	return errors.ErrIllegalOperation
 }
 
 func (c *consumer) failInitial(err error) bool {
