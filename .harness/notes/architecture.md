@@ -532,6 +532,16 @@ RPCX 传输器关闭后，已取得的 Due 客户端再调用 `Call` 会返回 `
 
 gRPC 随机、加权轮询和一致性哈希在地址为空或所有连接均失败时，默认返回 `Unavailable`。显式启用 `WaitForReady` 的调用仍等待恢复或上下文结束。
 
+gRPC 客户端的以下三个选项仅作用于一元调用，默认值均为零，非正值关闭对应功能。配置项前缀为 `etc.transport.grpc.client.`。
+
+| 选项 | 配置项 | 行为 |
+| --- | --- | --- |
+| `WithClientEmptySnapshotWait` | `emptySnapshotWait` | 内置解析器曾为服务名或实例 ID 解析出地址，随后整个 Mesh 快照变空时立即撤销旧地址。从撤销时开始计时，处于 `TransientFailure` 的调用可在剩余窗口内等待状态变化。重复空快照不续期。 |
+| `WithClientConcurrencyLimit` | `concurrencyLimit` | 同一 Transporter 下所有目标和连接共享一元调用名额。等待空快照恢复的额外时间不占名额。流式 RPC 不占名额。 |
+| `WithClientQueueTimeout` | `queueTimeout` | 仅限制等待名额的时间，超时返回 `DeadlineExceeded`。取得名额后沿用原调用上下文。未设置并发上限时无效。 |
+
+Nacos 重启与最后一个实例正常下线都可能产生空快照。启用等待可能推迟下线报错。初次为空、非空快照中某个目标消失、直连主机端口和用户自定义解析器均不触发该窗口。每次调用显式传入的 `grpc.WaitForReady(true)` 或 `grpc.WaitForReady(false)` 优先。窗口结束后交由 gRPC 处理，框架不重发业务请求。调用方应设置覆盖路由等待、排队和执行的总截止时间。排队期间取消返回 `Canceled`，关闭 Transporter 会唤醒排队者并返回 `Unavailable`。只设并发上限时，无截止时间的调用可能长期排队，建议同时设置排队超时。
+
 gRPC 的 `WithClientDialOptions` 传入的本地 Resolver 优先于 Due 同名解析器，并保留原始目标参数。内置解析器按协议和主机部分复用连接，忽略末尾的单个斜杠、查询参数和片段。内置地址须使用 `direct://` 或 `discovery://`，不接受省略斜杠的格式。默认 HTTP/2 `:authority` 取目标主机部分，保留显式设置的 authority 和凭证中的 ServerName。
 
 随机、加权轮询和一致性哈希支持 `Addresses` 与 `Endpoints`，同一 Endpoint 的多个地址按顺序尝试，只计一次权重。单纯重排地址时，已就绪的连接在下一次拨号前应用新顺序。传输属性或可比较的原生 `Address.Metadata` 变化时立即更新 SubConn。Due 四种内置策略均保留非空的 `*metadata.MD`，在交给底层连接之前过滤不可比较的元数据及类型为 `*metadata.MD` 的空指针。默认轮询经 `due_round_robin` 过滤后仍由 grpc-go 原生轮询策略调度。显式指定其他原生策略时由该策略处理元数据。Due 解析器通过 `BalancerAttributes` 传递权重，默认轮询只改权重时复用连接。优先使用 Endpoint 权重，未指定时取地址中的最大有效权重，缺省为 1。临时解析错误保留已就绪的连接，明确推送空列表仍会移除所有地址。

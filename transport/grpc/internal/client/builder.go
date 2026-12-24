@@ -2,8 +2,10 @@ package client
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/dobyte/due/transport/grpc/v2/internal/balancer/ch"
@@ -18,7 +20,6 @@ import (
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/registry"
 	"github.com/dobyte/due/v2/utils/xreflect"
-	"go.uber.org/atomic"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
@@ -35,11 +36,14 @@ const (
 
 // Options holds the client options.
 type Options struct {
-	CAFile     string
-	ServerName string
-	Dispatch   def.Dispatch
-	Discovery  registry.Discovery
-	DialOpts   []grpc.DialOption
+	CAFile            string
+	ServerName        string
+	Dispatch          def.Dispatch
+	Discovery         registry.Discovery
+	DialOpts          []grpc.DialOption
+	EmptySnapshotWait time.Duration
+	ConcurrencyLimit  int
+	QueueTimeout      time.Duration
 }
 
 // Builder is the client connection builder that creates gRPC connections and manages their
@@ -58,6 +62,10 @@ type Builder struct {
 	connections    sync.Map
 	sweepDone      chan struct{}
 	closed         atomic.Bool
+
+	emptyWait     time.Duration
+	emptySnapshot atomic.Bool
+	limiter       *unaryLimiter
 
 	watchMu   sync.Mutex
 	watcher   registry.Watcher
@@ -88,6 +96,14 @@ func NewBuilder(ctx context.Context, opts *Options) (*Builder, error) {
 	}
 
 	b.ctx, b.cancel = context.WithCancel(ctx)
+	b.emptyWait = opts.EmptySnapshotWait
+	if opts.ConcurrencyLimit > 0 {
+		b.limiter = &unaryLimiter{
+			lifetime: b.ctx,
+			slots:    make(chan struct{}, opts.ConcurrencyLimit),
+			timeout:  opts.QueueTimeout,
+		}
+	}
 	b.resolvers = []resolver.Builder{direct.NewBuilder(), discovery.NewBuilder()}
 	b.dialOpts = make([]grpc.DialOption, 0, len(opts.DialOpts)+3)
 	b.dialOpts = append(b.dialOpts, grpc.WithTransportCredentials(cred))
@@ -243,6 +259,9 @@ func (b *Builder) takeWatcher() registry.Watcher {
 
 // updateInstances updates the service instances.
 func (b *Builder) updateInstances(instances []*registry.ServiceInstance) {
+	if b.emptyWait > 0 {
+		b.emptySnapshot.Store(len(instances) == 0)
+	}
 	parsed, changes := b.routes.Update(instances)
 	for _, r := range b.resolvers {
 		r.(iresolver.Builder).UpdateParsed(parsed, changes)
@@ -296,7 +315,8 @@ func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
 		}
 
 		opts := b.dialOpts
-		if b.discoveryReady.Load() {
+		ready := b.discoveryReady.Load()
+		if ready {
 			opts = b.discoveryOpts
 		}
 		// Invalid Due syntax may still belong to an explicit native resolver.
@@ -304,6 +324,17 @@ func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
 		scheme, valid := targetScheme(target)
 		if !valid {
 			opts = b.nativeOpts
+		}
+		if b.emptyWait > 0 && valid && (scheme == "discovery" && ready || InstanceTarget(target)) {
+			r := &recoveryResolver{Builder: b.resolvers[0], empty: &b.emptySnapshot, wait: b.emptyWait}
+			if scheme == "discovery" {
+				r.Builder = b.resolvers[1]
+			}
+			// User resolvers stay first. Only the selected builder sees updates.
+			opts = append(slices.Clip(b.nativeOpts), grpc.WithResolvers(r), grpc.WithChainUnaryInterceptor(r.intercept))
+		}
+		if b.limiter != nil {
+			opts = append(slices.Clip(opts), grpc.WithChainUnaryInterceptor(b.limiter.intercept))
 		}
 		cc, err := grpc.NewClient(target, opts...)
 		if err != nil {

@@ -20,14 +20,17 @@ const (
 )
 
 const (
-	defaultServerShutdownTimeoutKey = "etc.transport.grpc.server.shutdownTimeout"
-	defaultServerAddrKey            = "etc.transport.grpc.server.addr"
-	defaultServerExposeKey          = "etc.transport.grpc.server.expose"
-	defaultServerKeyFileKey         = "etc.transport.grpc.server.keyFile"
-	defaultServerCertFileKey        = "etc.transport.grpc.server.certFile"
-	defaultClientCAFileKey          = "etc.transport.grpc.client.caFile"
-	defaultClientServerNameKey      = "etc.transport.grpc.client.serverName"
-	defaultClientDispatchKey        = "etc.transport.grpc.client.dispatch"
+	defaultServerShutdownTimeoutKey   = "etc.transport.grpc.server.shutdownTimeout"
+	defaultServerAddrKey              = "etc.transport.grpc.server.addr"
+	defaultServerExposeKey            = "etc.transport.grpc.server.expose"
+	defaultServerKeyFileKey           = "etc.transport.grpc.server.keyFile"
+	defaultServerCertFileKey          = "etc.transport.grpc.server.certFile"
+	defaultClientCAFileKey            = "etc.transport.grpc.client.caFile"
+	defaultClientServerNameKey        = "etc.transport.grpc.client.serverName"
+	defaultClientDispatchKey          = "etc.transport.grpc.client.dispatch"
+	defaultClientEmptySnapshotWaitKey = "etc.transport.grpc.client.emptySnapshotWait"
+	defaultClientConcurrencyLimitKey  = "etc.transport.grpc.client.concurrencyLimit"
+	defaultClientQueueTimeoutKey      = "etc.transport.grpc.client.queueTimeout"
 )
 
 // Dispatch is the request dispatch strategy.
@@ -57,6 +60,9 @@ func defaultOptions() *options {
 	opts.client.CAFile = etc.Get(defaultClientCAFileKey).String()
 	opts.client.ServerName = etc.Get(defaultClientServerNameKey).String()
 	opts.client.Dispatch = Dispatch(etc.Get(defaultClientDispatchKey, defaultClientDispatch).String())
+	opts.client.EmptySnapshotWait = etc.Get(defaultClientEmptySnapshotWaitKey).Duration()
+	opts.client.ConcurrencyLimit = etc.Get(defaultClientConcurrencyLimitKey).Int()
+	opts.client.QueueTimeout = etc.Get(defaultClientQueueTimeoutKey).Duration()
 
 	return opts
 }
@@ -112,4 +118,25 @@ func WithClientDiscovery(discovery registry.Discovery) Option {
 // with grpc.WithResolvers take precedence over Due resolvers of the same scheme.
 func WithClientDialOptions(opts ...grpc.DialOption) Option {
 	return func(o *options) { o.client.DialOpts = opts }
+}
+
+// WithClientEmptySnapshotWait allows unary calls to wait for a previously
+// resolved target when the whole registry snapshot becomes empty. The window
+// starts at withdrawal. Explicit per-call WaitForReady options take precedence.
+// A non-positive duration disables the wait (default).
+func WithClientEmptySnapshotWait(wait time.Duration) Option {
+	return func(o *options) { o.client.EmptySnapshotWait = wait }
+}
+
+// WithClientConcurrencyLimit bounds active unary calls across all connections
+// of this transporter. A non-positive limit disables admission control (default).
+func WithClientConcurrencyLimit(limit int) Option {
+	return func(o *options) { o.client.ConcurrencyLimit = limit }
+}
+
+// WithClientQueueTimeout limits time waiting for a concurrency slot only.
+// With a non-positive timeout (default), only cancellation, the caller's
+// deadline or transporter shutdown interrupts the queue.
+func WithClientQueueTimeout(timeout time.Duration) Option {
+	return func(o *options) { o.client.QueueTimeout = timeout }
 }
