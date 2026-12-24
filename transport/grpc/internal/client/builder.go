@@ -276,10 +276,15 @@ func (b *Builder) Build(target string) (*grpc.ClientConn, error) {
 		return c, nil
 	}
 	if key := b.cacheTarget(target); key != target {
-		target = key
-		if c := b.cached(target); c != nil {
+		if c := b.cached(key); c != nil {
 			return c, nil
 		}
+		// A lookup may borrow a prefix. Do not retain the caller's query
+		// in either the connection cache or grpc.ClientConn.
+		if strings.HasPrefix(target, key) {
+			key = strings.Clone(key)
+		}
+		target = key
 	}
 	c, err, _ := b.sfg.Do(target, func() (any, error) {
 		if b.closed.Load() || b.ctx.Err() != nil {

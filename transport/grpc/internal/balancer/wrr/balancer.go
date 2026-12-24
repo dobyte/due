@@ -40,20 +40,20 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 	defer b.mu.Unlock()
 
 	b.reconciler.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
-	b.publishPicker()
+	b.publishPicker(0)
 
 	return nil
 }
 
 // Only an unchanged Ready picker may suppress publication. In particular a
 // resolver error must not mask recovery to Connecting or an empty update.
-func (b *Balancer) publishPicker() {
+func (b *Balancer) publishPicker(delta int) {
 	state := b.cse.CurrentState()
 	if p := backend.UnreadyPicker(state); p != nil {
 		b.picker = p
 	} else {
 		previous := b.picker
-		b.updateReadyPicker()
+		b.updateReadyPicker(delta)
 		if previous == b.picker {
 			return
 		}
@@ -61,16 +61,27 @@ func (b *Balancer) publishPicker() {
 	b.cc.UpdateState(balancer.State{ConnectivityState: state, Picker: b.picker})
 }
 
-func (b *Balancer) updateReadyPicker() {
+func (b *Balancer) updateReadyPicker(delta int) {
 	// The picker owns the dynamic weights. Retain it across identical
 	// snapshots and changes affecting only non-ready connections.
-	if p, ok := b.picker.(*Picker); ok && p.err == nil && b.sameReadySet(p) {
-		return
+	// A resolver refresh may remove multiple members. A SubConn notification
+	// changes the previous ready count by exactly one while still ready.
+	var (
+		p, _  = b.picker.(*Picker)
+		count = delta
+	)
+	if delta == 0 {
+		count = backend.ReadyCount(b.scStates)
+		if p != nil && len(p.subConns) == count && b.sameReadySet(p) {
+			return
+		}
+	} else if p != nil {
+		count += len(p.subConns)
 	}
-	readyConns := make([]*weightedSubConn, 0, len(b.subConns))
+	readyConns := make([]weightedSubConn, 0, count)
 	for sc, addr := range b.subConns {
 		if b.scStates[sc] == connectivity.Ready {
-			readyConns = append(readyConns, &weightedSubConn{
+			readyConns = append(readyConns, weightedSubConn{
 				sc:     sc,
 				weight: uint32(endpointWeight(addr.Endpoint)),
 			})
@@ -81,11 +92,9 @@ func (b *Balancer) updateReadyPicker() {
 }
 
 func (b *Balancer) sameReadySet(p *Picker) bool {
-	if backend.ReadyCount(b.scStates) != len(p.subConns) {
-		return false
-	}
 	// sc and weight are immutable. Only Pick touches currentWeight.
-	for _, entry := range p.subConns {
+	for i := range p.subConns {
+		entry := &p.subConns[i]
 		if b.scStates[entry.sc] != connectivity.Ready || endpointWeight(b.subConns[entry.sc].Endpoint) != int(entry.weight) {
 			return false
 		}
@@ -117,8 +126,8 @@ func (b *Balancer) UpdateSubConnState(sc balancer.SubConn, state balancer.SubCon
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if backend.Transition(sc, state.ConnectivityState, b.subConns, b.scStates, &b.cse) {
-		b.publishPicker()
+	if publish, delta := backend.Transition(sc, state.ConnectivityState, b.subConns, b.scStates, &b.cse); publish {
+		b.publishPicker(delta)
 	}
 }
 
@@ -189,7 +198,7 @@ type weightedSubConn struct {
 
 // Picker is the weighted round-robin picker.
 type Picker struct {
-	subConns []*weightedSubConn
+	subConns []weightedSubConn
 	err      error
 	equal    bool
 	total    int64
@@ -209,7 +218,7 @@ type Picker struct {
 // period is at least the number of members, so each index fits in uint16.
 const maxCycle = 4096
 
-func newPicker(entries []*weightedSubConn) *Picker {
+func newPicker(entries []weightedSubConn) *Picker {
 	var (
 		divisor int64
 		p       = &Picker{subConns: entries, equal: true}
@@ -226,8 +235,8 @@ func newPicker(entries []*weightedSubConn) *Picker {
 	}
 	if !p.equal && divisor > 0 && p.total/divisor <= maxCycle {
 		p.cycle = make([]uint16, 0, p.total/divisor)
-		for i, entry := range entries {
-			entry.slot = uint16(i)
+		for i := range entries {
+			entries[i].slot = uint16(i)
 		}
 	}
 	return p
@@ -264,7 +273,8 @@ func (p *Picker) Pick(_ balancer.PickInfo) (balancer.PickResult, error) {
 		return p.rotate(), nil
 	}
 	var best *weightedSubConn
-	for _, sc := range p.subConns {
+	for i := range p.subConns {
+		sc := &p.subConns[i]
 		sc.currentWeight += int64(sc.weight)
 		if best == nil || sc.currentWeight > best.currentWeight {
 			best = sc

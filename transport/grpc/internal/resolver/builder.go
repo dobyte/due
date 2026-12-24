@@ -32,6 +32,13 @@ func Authority(target resolver.Target) string {
 // InstanceAddress filters malformed registry entries before tier selection.
 // Custom endpoint schemes remain valid, except for the other Due transport.
 func InstanceAddress(raw string) (string, bool) {
+	if addr, ok := ipv4Address(raw); ok {
+		return addr, true
+	}
+	return parseInstanceURL(raw)
+}
+
+func ipv4Address(raw string) (string, bool) {
 	// Due emits numeric addresses with an optional is_secure query. Only
 	// bypass URL parsing for an unambiguous IPv4 address and valid port.
 	if target, ok := strings.CutPrefix(raw, "grpc://"); ok && len(target) > 0 && target[0] >= '0' && target[0] <= '9' {
@@ -42,6 +49,10 @@ func InstanceAddress(raw string) (string, bool) {
 			}
 		}
 	}
+	return "", false
+}
+
+func parseInstanceURL(raw string) (string, bool) {
 	// Routing needs only scheme and host. Avoid decoding the query map.
 	ep, err := url.Parse(raw)
 	if err != nil {

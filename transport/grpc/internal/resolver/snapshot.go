@@ -51,7 +51,37 @@ type Instance struct {
 type Snapshot struct {
 	rows      []Instance
 	overflow  bool
-	endpoints map[string]string
+	endpoints endpointIndex
+}
+
+// The index counts retained rows, not unique IDs. Different IDs and even
+// duplicate instances may share a single endpoint. Only owned strings enter it.
+type endpointIndex map[string]endpointEntry
+
+type endpointEntry struct {
+	address string
+	refs    int
+}
+
+func (idx endpointIndex) add(row *Instance) {
+	if row.endpoint == "" {
+		return
+	}
+	e := idx[row.endpoint]
+	idx[row.endpoint] = endpointEntry{address: row.Address, refs: e.refs + 1}
+}
+
+func (idx endpointIndex) remove(key string) {
+	if key == "" {
+		return
+	}
+	e := idx[key]
+	if e.refs == 1 {
+		delete(idx, key)
+		return
+	}
+	e.refs--
+	idx[key] = e
 }
 
 // Overflow records live for just this update. The position preserves order
@@ -139,24 +169,61 @@ func ParseInstances(list []*registry.ServiceInstance) []Instance {
 		rows      = make([]Instance, len(list))
 	)
 	for i, item := range list {
-		rows[i] = project(item, addresses, nil, standalone)
+		if item == nil {
+			continue
+		}
+		address, ok := addresses[item.Endpoint]
+		if !ok {
+			address, _ = InstanceAddress(item.Endpoint)
+			addresses[item.Endpoint] = address
+		}
+		rows[i] = project(item, address, standalone)
 	}
 	return rows
 }
 
-// Look in both caches, but never add an overflow endpoint to retained history.
-func project(s *registry.ServiceInstance, addresses, fallback map[string]string, mode projection) Instance {
-	if s == nil {
+// A batch can read both indexes. Only the current update holds borrowed
+// overflow strings. Ordinary IPv4 rows need no per-endpoint scratch map.
+type batchAddresses struct {
+	retained  endpointIndex
+	transient map[string]string
+}
+
+func (a *batchAddresses) resolve(raw string, mode projection) string {
+	if mode == overflow {
+		if address, ok := ipv4Address(raw); ok {
+			return address
+		}
+	}
+	if entry, ok := a.retained[raw]; ok {
+		return entry.address
+	}
+	if address, ok := a.transient[raw]; ok {
+		return address
+	}
+	if mode == retained {
+		address, _ := InstanceAddress(raw)
+		return address
+	}
+	address, _ := parseInstanceURL(raw)
+	if a.transient == nil {
+		a.transient = make(map[string]string)
+	}
+	a.transient[raw] = address
+	return address
+}
+
+func (a *batchAddresses) spill(item *registry.ServiceInstance, prev []overflowRow) Instance {
+	if item == nil {
 		return Instance{}
 	}
-	address, ok := addresses[s.Endpoint]
-	if !ok {
-		address, ok = fallback[s.Endpoint]
-		if !ok {
-			address, _ = InstanceAddress(s.Endpoint)
-		}
-		addresses[s.Endpoint] = address
+	if n := len(prev); n > 0 && prev[n-1].row.endpoint == item.Endpoint {
+		return project(item, prev[n-1].row.Address, overflow)
 	}
+	return project(item, a.resolve(item.Endpoint, overflow), overflow)
+}
+
+func project(s *registry.ServiceInstance, address string, mode projection) Instance {
 	r := Instance{
 		ID:       s.ID,
 		State:    s.State,
@@ -185,12 +252,12 @@ func project(s *registry.ServiceInstance, addresses, fallback map[string]string,
 
 // Reuse only fields owned by the previous snapshot. A moved instance may
 // also have changed state or weight, even when its identity is unchanged.
-func (r Instance) refresh(item *registry.ServiceInstance, addresses, transient map[string]string) Instance {
+func (r Instance) refresh(item *registry.ServiceInstance, addresses *batchAddresses) Instance {
 	if item == nil {
 		return Instance{}
 	}
 	if r.ID != item.ID || r.endpoint != item.Endpoint || !slices.Equal(r.Services, item.Services) {
-		return project(item, addresses, transient, retained)
+		return project(item, addresses.resolve(item.Endpoint, retained), retained)
 	}
 	if r.State != item.State {
 		r.State = strings.Clone(item.State)
@@ -223,18 +290,17 @@ func resizeRows(old []Instance, n int) []Instance {
 // identities can miss the cache but never change multiplicity or order.
 func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes) {
 	var (
-		suffix    []Instance
-		limit     budget
-		moved     map[identity]Instance
-		transient map[string]string
-		old       = s.rows
-		n         = min(len(list), maxInstances)
-		changes   = Changes{Full: old == nil || s.overflow}
-		resize    = len(old) != n
-		reindex   = resize || old == nil
-		next      = old
+		suffix  []Instance
+		limit   budget
+		moved   map[identity]Instance
+		old     = s.rows
+		n       = min(len(list), maxInstances)
+		changes = Changes{Full: old == nil || s.overflow}
+		resize  = len(old) != n
+		reindex bool
+		next    = old
 	)
-	if reindex {
+	if resize || old == nil {
 		next = resizeRows(old, n)
 	}
 	// On an insertion or removal, preserve an unchanged suffix without
@@ -255,21 +321,22 @@ func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes
 		}
 	}
 	if s.endpoints == nil {
-		s.endpoints = make(map[string]string, n)
+		s.endpoints = make(endpointIndex, n)
 	}
+	addresses := batchAddresses{retained: s.endpoints}
 	for i, item := range list {
 		if i >= n || !limit.admit(item) {
-			if transient == nil {
+			if changes.overflow == nil {
 				changes.Full = true
-				// The tail always spills. Cap the hint for large batches of duplicate endpoints.
-				transient = make(map[string]string, min(maxInstances, max(0, len(list)-n)))
 				changes.overflow = make([]overflowRow, 0, max(1, len(list)-n))
 			}
 			if i < n {
+				if i < len(old) && old[i].endpoint != "" {
+					reindex = true
+				}
 				next[i] = Instance{}
-				reindex = true
 			}
-			row := project(item, transient, s.endpoints, overflow)
+			row := addresses.spill(item, changes.overflow)
 			changes.overflow = append(changes.overflow, overflowRow{position: i, row: row})
 			continue
 		}
@@ -289,24 +356,29 @@ func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes
 				moved = movedRows(old, list)
 				if len(moved) > len(old)/2 {
 					changes.Full = true
+					reindex = true
 				}
 			}
 			if moved != nil {
 				previous = moved[identity{item.ID, item.Endpoint}]
 			}
 		}
-		after := previous.refresh(item, s.endpoints, transient)
+		after := previous.refresh(item, &addresses)
 		if !changes.Full {
 			changes.mark(before, after)
 		}
-		if before.endpoint != after.endpoint {
-			reindex = true
+		if !reindex && before.endpoint != after.endpoint {
+			s.endpoints.remove(before.endpoint)
+			s.endpoints.add(&after)
 		}
 		next[i] = after
 	}
-	if !changes.Full {
-		for _, removed := range old[min(len(list), len(old)):] {
+	for _, removed := range old[min(len(list), len(old)):] {
+		if !changes.Full {
 			changes.mark(removed, Instance{})
+		}
+		if !reindex {
+			s.endpoints.remove(removed.endpoint)
 		}
 	}
 	if n < len(s.rows) {
@@ -317,8 +389,8 @@ func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes
 	}
 	if reindex {
 		clear(s.endpoints)
-		for _, row := range next {
-			s.endpoints[row.endpoint] = row.Address
+		for i := range next {
+			s.endpoints.add(&next[i])
 		}
 	}
 	s.rows = next

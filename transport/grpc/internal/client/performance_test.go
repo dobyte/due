@@ -4,6 +4,7 @@ import (
 	"context"
 	"hash/maphash"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -149,8 +150,15 @@ func TestCachedAliasReplacesShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if alias, err := b.Build(base + "/"); err != nil || alias != cc {
-		t.Fatal("alias cache miss", err)
+	for _, suffix := range []string{"/", "?version=1", "?a=b&c=d", "?a=%23", "?v=1#fragment"} {
+		if alias, err := b.Build(base + suffix); err != nil || alias != cc {
+			t.Fatalf("alias %q cache miss: %v", suffix, err)
+		}
+	}
+	for _, target := range []string{base + "?v=\n", base + "?v=1#%zz", base + "/path?v=1", "direct://127.0.0.1:65536?v=1"} {
+		if got := b.cacheTarget(target); got != target {
+			t.Fatalf("invalid target %q normalized to %q", target, got)
+		}
 	}
 	if err := cc.Close(); err != nil {
 		t.Fatal(err)
@@ -236,5 +244,69 @@ func BenchmarkSnapshotFieldChanges(b *testing.B) {
 				builder.updateInstances(list)
 			}
 		})
+	}
+}
+
+func TestSameInstances(t *testing.T) {
+	var (
+		empty   = []*registry.ServiceInstance{}
+		zero    = []*registry.ServiceInstance{{}}
+		changes = []registry.ServiceInstance{
+			{ID: "a"}, {Name: "mesh"}, {Kind: "mesh"}, {Alias: "west"}, {State: "work"},
+			{Events: []int{}}, {Routes: []registry.Route{}}, {Services: []string{}},
+			{Endpoint: "grpc://a:1"}, {Weight: 1}, {Metadata: map[string]string{}},
+		}
+	)
+	// Force review of the comparison when the registry schema grows.
+	if reflect.TypeFor[registry.ServiceInstance]().NumField() != len(changes) {
+		t.Fatal("check comparison coverage for new registry fields")
+	}
+	if sameInstances(nil, empty) || sameInstances(zero, empty) || sameInstances(zero, []*registry.ServiceInstance{nil}) {
+		t.Fatal("nil and empty snapshots or rows must remain distinct")
+	}
+	for i := range changes {
+		if sameInstances(zero, []*registry.ServiceInstance{&changes[i]}) {
+			t.Fatalf("missed field change %d", i)
+		}
+	}
+	fresh := func() []*registry.ServiceInstance {
+		return []*registry.ServiceInstance{nil, {
+			ID: "a", Events: []int{1}, Routes: []registry.Route{{ID: 2}},
+			Services: []string{"foo", "bar"}, Metadata: map[string]string{"zone": "west"},
+		}}
+	}
+	a, b := fresh(), fresh()
+	if !sameInstances(a, b) {
+		t.Fatal("independent equal snapshots differ")
+	}
+	for _, change := range []func(*registry.ServiceInstance){
+		func(x *registry.ServiceInstance) { x.Events[0]++ },
+		func(x *registry.ServiceInstance) { x.Routes[0].Authorized = true },
+		func(x *registry.ServiceInstance) { slices.Reverse(x.Services) },
+		func(x *registry.ServiceInstance) { x.Metadata["zone"] = "east" },
+	} {
+		b = fresh()
+		change(b[1])
+		if sameInstances(a, b) {
+			t.Fatal("missed nested change")
+		}
+	}
+}
+
+func BenchmarkInitialComparison(b *testing.B) {
+	makeList := func() []*registry.ServiceInstance {
+		list := make([]*registry.ServiceInstance, 4096)
+		for i := range list {
+			name := "svc" + strconv.Itoa(i)
+			list[i] = &registry.ServiceInstance{ID: name, Name: "mesh", State: "work", Services: []string{"common", name}, Endpoint: "grpc://127.0.0.1:" + strconv.Itoa(10000+i)}
+		}
+		return list
+	}
+	a, c := makeList(), makeList()
+	b.ReportAllocs()
+	for b.Loop() {
+		if !sameInstances(a, c) {
+			b.Fatal("unexpected snapshot mismatch")
+		}
 	}
 }

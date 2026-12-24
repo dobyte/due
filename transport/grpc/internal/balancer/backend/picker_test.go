@@ -247,3 +247,66 @@ func BenchmarkEndpointRefresh(b *testing.B) {
 		})
 	}
 }
+
+func TestReadyMembershipAcrossRefresh(t *testing.T) {
+	for _, builder := range []balancer.Builder{&random.Builder{}, &wrr.Builder{}} {
+		t.Run(builder.Name(), func(t *testing.T) {
+			cc, lb, state := pickerFixture(t, builder, 4)
+			var (
+				keep    = cc.created[0]
+				removed = cc.created[1]
+				set     = func(sc *subConn, next connectivity.State) {
+					lb.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: next})
+				}
+			)
+			state.ResolverState.Addresses = []resolver.Address{keep.addresses[0], {Addr: "new"}}
+			if err := lb.UpdateClientConnState(state); err != nil {
+				t.Fatal(err)
+			}
+			added := cc.created[4]
+			set(removed, connectivity.Ready)
+			set(added, connectivity.Ready)
+			set(added, connectivity.Ready)
+			set(keep, connectivity.Shutdown)
+			check := func() {
+				t.Helper()
+				pick, err := cc.state.Picker.Pick(balancer.PickInfo{})
+				if err != nil || pick.SubConn != added {
+					t.Fatalf("unexpected ready member %v, %v", pick.SubConn, err)
+				}
+			}
+			check()
+			set(added, connectivity.Connecting)
+			if _, err := cc.state.Picker.Pick(balancer.PickInfo{}); err != balancer.ErrNoSubConnAvailable {
+				t.Fatalf("unexpected wait error %v", err)
+			}
+			set(added, connectivity.Ready)
+			check()
+		})
+	}
+}
+
+func BenchmarkReadyTransitions(b *testing.B) {
+	for _, builder := range []balancer.Builder{&random.Builder{}, &wrr.Builder{}} {
+		b.Run(builder.Name()+"/All", func(b *testing.B) {
+			cc, lb, _ := idleFixture(b, builder, 256)
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, state := range []connectivity.State{connectivity.Ready, connectivity.Connecting} {
+					for _, sc := range cc.created {
+						lb.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: state})
+					}
+				}
+			}
+		})
+		b.Run(builder.Name()+"/Sparse", func(b *testing.B) {
+			cc, lb, _ := idleFixture(b, builder, 2048)
+			lb.UpdateSubConnState(cc.created[0], balancer.SubConnState{ConnectivityState: connectivity.Ready})
+			b.ReportAllocs()
+			for b.Loop() {
+				lb.UpdateSubConnState(cc.created[1], balancer.SubConnState{ConnectivityState: connectivity.Ready})
+				lb.UpdateSubConnState(cc.created[1], balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+			}
+		})
+	}
+}

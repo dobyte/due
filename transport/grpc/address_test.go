@@ -75,6 +75,12 @@ func TestNativeResolverKeepsTarget(t *testing.T) {
 		if a == b || a.Target() != base+"?region=east" || b.Target() != base+"?region=west" {
 			t.Fatal("native resolver lost query parameters")
 		}
+		if scheme == "direct" {
+			const numeric = "direct://127.0.0.1:8011"
+			if connection(t, tr, numeric) == connection(t, tr, numeric+"?v=1") {
+				t.Fatal("native IPv4 query was stripped")
+			}
+		}
 		connection(t, tr, scheme+":opaque")
 		if err := tr.Close(); err != nil {
 			t.Fatal(err)

@@ -1,6 +1,8 @@
 package resolver
 
 import (
+	"maps"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -235,4 +237,90 @@ func TestOverflowWeightPublication(t *testing.T) {
 	update(16)
 	primary.State = "work"
 	update(17)
+}
+
+func TestSnapshotEndpointIndex(t *testing.T) {
+	var (
+		s         Snapshot
+		a         = &registry.ServiceInstance{ID: "a", Endpoint: "grpc://127.0.0.1:1", State: "work", Services: []string{"foo"}}
+		b         = &registry.ServiceInstance{ID: "b", Endpoint: a.Endpoint}
+		c         = &registry.ServiceInstance{ID: "a", Endpoint: "grpc://host:2"}
+		invalid   = &registry.ServiceInstance{ID: "d", Endpoint: "rpcx://host:3"}
+		oversized = &registry.ServiceInstance{ID: "huge", Endpoint: "grpc://host:4", Services: make([]string, maxServices+1)}
+		rng       = rand.New(rand.NewPCG(1, 2))
+	)
+	check := func(list []*registry.ServiceInstance) {
+		t.Helper()
+		rows, changes := s.Update(list)
+		want := make(endpointIndex)
+		for _, r := range rows {
+			if r.endpoint != "" {
+				entry := want[r.endpoint]
+				entry.address, _ = InstanceAddress(r.endpoint)
+				entry.refs++
+				want[r.endpoint] = entry
+			}
+		}
+		if !maps.Equal(s.endpoints, want) {
+			t.Fatalf("index %v, want %v", s.endpoints, want)
+		}
+		var (
+			full = ParseInstances(list)
+			i    int
+		)
+		for r := range changes.instances(rows) {
+			if !r.matches(list[i]) || r.Address != full[i].Address {
+				t.Fatalf("mismatch at %d, got %q want %q", i, r.Address, full[i].Address)
+			}
+			i++
+		}
+		if i != len(list) {
+			t.Fatalf("got %d rows, want %d", i, len(list))
+		}
+	}
+	check([]*registry.ServiceInstance{a, a, b, c})
+	check([]*registry.ServiceInstance{a, c, b})
+	check([]*registry.ServiceInstance{b, c})
+	check([]*registry.ServiceInstance{oversized, c, b})
+	check([]*registry.ServiceInstance{c})
+	list := []*registry.ServiceInstance{a, b, c, a, c, nil, invalid, b, oversized}
+	for range 100 {
+		rng.Shuffle(len(list), func(i, j int) { list[i], list[j] = list[j], list[i] })
+		check(list[:rng.IntN(len(list)+1)])
+	}
+	large := make([]*registry.ServiceInstance, maxInstances+3)
+	large[1], large[maxInstances-1], large[maxInstances], large[maxInstances+2] = a, b, b, c
+	check(large)
+	check(large[2:])
+	check(large[3:])
+	check(nil)
+}
+
+func TestOverflowAddressCache(t *testing.T) {
+	var (
+		batch    batchAddresses
+		previous []overflowRow
+	)
+	spill := func(raw string, w int) {
+		t.Helper()
+		item := &registry.ServiceInstance{ID: "a", Endpoint: raw, State: "work", Services: []string{"foo"}, Weight: w}
+		row := batch.spill(item, previous)
+		want, _ := InstanceAddress(raw)
+		if row.Address != want || !row.matches(item) {
+			t.Fatalf("incorrect overflow projection for %q", raw)
+		}
+		previous = append(previous, overflowRow{row: row})
+	}
+	spill("grpc://127.0.0.1:80?is_secure=false", 1)
+	spill("grpc://127.0.0.1:80?is_secure=false", 100)
+	spill("grpc://127.0.0.1:81", 2)
+	if batch.transient != nil {
+		t.Fatal("standard IPv4 allocated a scratch map")
+	}
+	for _, raw := range []string{"grpc://[::1]:80", "grpc://host:80", "rpcx://host:80", "custom://host:80", "grpc://[::1]:80"} {
+		spill(raw, 3)
+	}
+	if len(batch.transient) != 4 {
+		t.Fatal("nonstandard endpoints not cached once per batch")
+	}
 }

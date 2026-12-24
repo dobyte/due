@@ -34,20 +34,20 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 	defer b.mu.Unlock()
 
 	b.reconciler.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
-	b.publishPicker()
+	b.publishPicker(0)
 
 	return nil
 }
 
 // Only an unchanged Ready picker may suppress publication. In particular a
 // resolver error must not mask recovery to Connecting or an empty update.
-func (b *Balancer) publishPicker() {
+func (b *Balancer) publishPicker(delta int) {
 	state := b.cse.CurrentState()
 	if p := backend.UnreadyPicker(state); p != nil {
 		b.picker = p
 	} else {
 		previous := b.picker
-		b.updateReadyPicker()
+		b.updateReadyPicker(delta)
 		if previous == b.picker {
 			return
 		}
@@ -55,12 +55,23 @@ func (b *Balancer) publishPicker() {
 	b.cc.UpdateState(balancer.State{ConnectivityState: state, Picker: b.picker})
 }
 
-func (b *Balancer) updateReadyPicker() {
-	if p, ok := b.picker.(*Picker); ok && p.err == nil && b.sameReadySet(p) {
-		return
+func (b *Balancer) updateReadyPicker(delta int) {
+	// A resolver refresh may remove multiple members. A SubConn notification
+	// changes the previous ready count by exactly one while still ready.
+	var (
+		p, _  = b.picker.(*Picker)
+		count = delta
+	)
+	if delta == 0 {
+		count = backend.ReadyCount(b.scStates)
+		if p != nil && len(p.subConns) == count && b.sameReadySet(p) {
+			return
+		}
+	} else if p != nil {
+		count += len(p.subConns)
 	}
 
-	readyConns := make([]balancer.SubConn, 0, len(b.subConns))
+	readyConns := make([]balancer.SubConn, 0, count)
 	for sc, state := range b.scStates {
 		if state == connectivity.Ready {
 			readyConns = append(readyConns, sc)
@@ -71,9 +82,6 @@ func (b *Balancer) updateReadyPicker() {
 }
 
 func (b *Balancer) sameReadySet(p *Picker) bool {
-	if backend.ReadyCount(b.scStates) != len(p.subConns) {
-		return false
-	}
 	for _, sc := range p.subConns {
 		if b.scStates[sc] != connectivity.Ready {
 			return false
@@ -109,8 +117,8 @@ func (b *Balancer) UpdateSubConnState(sc balancer.SubConn, state balancer.SubCon
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if backend.Transition(sc, state.ConnectivityState, b.subConns, b.scStates, &b.cse) {
-		b.publishPicker()
+	if publish, delta := backend.Transition(sc, state.ConnectivityState, b.subConns, b.scStates, &b.cse); publish {
+		b.publishPicker(delta)
 	}
 }
 

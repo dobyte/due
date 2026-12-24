@@ -3,7 +3,8 @@ package client
 import (
 	"context"
 	"fmt"
-	"reflect"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/dobyte/due/v2/cluster"
@@ -108,7 +109,7 @@ func (s *watchSnapshot) next(b *Builder, d registry.Discovery, w registry.Watche
 	}
 	// A queued initial event can predate the list. Don't drop the first
 	// event unconditionally: a changes-only watch may already be newer.
-	if reflect.DeepEqual(s.instances, event) {
+	if sameInstances(s.instances, event) {
 		s.synced = true
 		s.instances = nil
 		return event, nil
@@ -121,7 +122,7 @@ func (s *watchSnapshot) next(b *Builder, d registry.Discovery, w registry.Watche
 		}
 		latest, err := b.list(d)
 		if err == nil {
-			s.synced = reflect.DeepEqual(event, latest)
+			s.synced = sameInstances(event, latest)
 			if s.synced {
 				s.instances = nil
 			} else {
@@ -134,6 +135,33 @@ func (s *watchSnapshot) next(b *Builder, d registry.Discovery, w registry.Watche
 		}
 	}
 	return nil, errors.ErrWatcherStopped
+}
+
+// Compare complete registry snapshots, including non-routing fields. A nil
+// collection and an empty one must remain distinct during initial synchronization.
+func sameInstances(a, b []*registry.ServiceInstance) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i, x := range a {
+		y := b[i]
+		if x == y {
+			continue
+		}
+		if x == nil || y == nil || x.ID != y.ID || x.Name != y.Name || x.Kind != y.Kind || x.Alias != y.Alias ||
+			x.State != y.State || x.Endpoint != y.Endpoint || x.Weight != y.Weight {
+			return false
+		}
+		if !sameSlice(x.Events, y.Events) || !sameSlice(x.Routes, y.Routes) || !sameSlice(x.Services, y.Services) ||
+			(x.Metadata == nil) != (y.Metadata == nil) || !maps.Equal(x.Metadata, y.Metadata) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameSlice[T comparable](a, b []T) bool {
+	return (a == nil) == (b == nil) && slices.Equal(a, b)
 }
 
 func (b *Builder) list(d registry.Discovery) ([]*registry.ServiceInstance, error) {

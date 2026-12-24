@@ -166,7 +166,7 @@ func (b *Balancer) UpdateSubConnState(sc balancer.SubConn, state balancer.SubCon
 		// Even a non-ready member may belong to the cached picker.
 		b.prior = nil
 	}
-	if backend.Transition(sc, state.ConnectivityState, b.subConns, b.scStates, &b.cse) {
+	if publish, _ := backend.Transition(sc, state.ConnectivityState, b.subConns, b.scStates, &b.cse); publish {
 		b.publishPicker(!shutdown)
 	}
 }

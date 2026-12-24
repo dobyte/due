@@ -2,6 +2,7 @@ package client
 
 import (
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -54,6 +55,21 @@ func targetScheme(target string) (string, bool) {
 	return scheme, scheme == "discovery" || LiteralTarget(target) || InstanceTarget(target)
 }
 
+// Limit the shortcut to an unambiguous IPv4 address and a plain query.
+// Escapes, fragments and non-ASCII input still go through url.Parse.
+func plainDirectQuery(host, query string) bool {
+	if len(host) < len("0.0.0.0:1") || host[0] < '0' || host[0] > '9' || !strings.Contains(host, ":") {
+		return false
+	}
+	for i := range len(query) {
+		if query[i] < '!' || query[i] > '~' || query[i] == '%' || query[i] == '#' {
+			return false
+		}
+	}
+	ap, err := netip.ParseAddrPort(host)
+	return err == nil && ap.Addr().Is4() && ap.Port() != 0
+}
+
 // Built-in resolvers read only the host. Leave other schemes and native
 // overrides alone: their path, query and fragment can affect routing.
 func (b *Builder) cacheTarget(target string) string {
@@ -65,11 +81,21 @@ func (b *Builder) cacheTarget(target string) string {
 	if end < 0 && (scheme == "direct" || scheme == "discovery") {
 		return target
 	}
-	name, valid := targetScheme(target)
-	if !valid || (name == "discovery" && !b.discoveryReady.Load()) || b.nativeResolver(name, target) {
+	name := scheme
+	if scheme != "direct" || end < 0 || raw[end] != '?' || !plainDirectQuery(raw[:end], raw[end+1:]) {
+		var valid bool
+		name, valid = targetScheme(target)
+		if !valid || (name == "discovery" && !b.discoveryReady.Load()) {
+			return target
+		}
+	}
+	if b.nativeResolver(name, target) {
 		return target
 	}
 	if end >= 0 {
+		if name == scheme {
+			return target[:len(scheme)+3+end]
+		}
 		raw = raw[:end]
 	}
 	return name + "://" + raw

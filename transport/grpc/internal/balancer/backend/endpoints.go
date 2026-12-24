@@ -25,8 +25,8 @@ type Route struct {
 	reordered bool
 }
 
-// Transition applies a SubConn update and reports whether a picker update
-// is needed. While Ready, only entering or leaving the ready set matters.
+// Transition reports whether to publish a picker and the change in ready
+// membership. A repeated unready notification can still require publication.
 // The caller holds the balancer lock, as for Sync.
 func Transition(
 	sc balancer.SubConn,
@@ -34,9 +34,9 @@ func Transition(
 	routes map[balancer.SubConn]Route,
 	states map[balancer.SubConn]connectivity.State,
 	cse *balancer.ConnectivityStateEvaluator,
-) bool {
+) (publish bool, readyDelta int) {
 	if _, ok := routes[sc]; !ok {
-		return false
+		return false, 0
 	}
 	old := states[sc]
 	states[sc] = next
@@ -49,8 +49,14 @@ func Transition(
 	}
 	if old != next {
 		cse.RecordTransition(old, next)
+		if next == connectivity.Ready {
+			return true, 1
+		}
+		if old == connectivity.Ready {
+			return true, -1
+		}
 	}
-	return cse.CurrentState() != connectivity.Ready || (old == connectivity.Ready) != (next == connectivity.Ready)
+	return cse.CurrentState() != connectivity.Ready, 0
 }
 
 var (

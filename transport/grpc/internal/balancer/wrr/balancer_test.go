@@ -81,7 +81,7 @@ func TestPickerNoSubConn(t *testing.T) {
 
 func TestPickerSingleSubConn(t *testing.T) {
 	sc := &mockSubConn{}
-	p := newPicker([]*weightedSubConn{{sc: sc, weight: 5}})
+	p := newPicker([]weightedSubConn{{sc: sc, weight: 5}})
 
 	for range 100 {
 		res, err := p.Pick(balancer.PickInfo{})
@@ -95,7 +95,7 @@ func TestPickerSingleSubConn(t *testing.T) {
 }
 
 func TestPickerWeightedDistribution(t *testing.T) {
-	subs := []*weightedSubConn{
+	subs := []weightedSubConn{
 		{sc: &mockSubConn{}, weight: 3},
 		{sc: &mockSubConn{}, weight: 1},
 	}
@@ -131,7 +131,7 @@ func TestPickerConcurrentSafe(t *testing.T) {
 			wg    sync.WaitGroup
 			count atomic.Int64
 			first = &mockSubConn{}
-			p     = newPicker([]*weightedSubConn{
+			p     = newPicker([]weightedSubConn{
 				{sc: first, weight: uint32(weight)},
 				{sc: &mockSubConn{}, weight: 1},
 			})
@@ -226,12 +226,12 @@ func TestCycleMatchesSmoothPicker(t *testing.T) {
 		var (
 			total   int
 			weights = tc.weights
-			entries = make([]*weightedSubConn, len(weights))
+			entries = make([]weightedSubConn, len(weights))
 			current = make([]int, len(weights))
 		)
 		for i, w := range weights {
 			total += w
-			entries[i] = &weightedSubConn{sc: &mockSubConn{}, weight: uint32(w)}
+			entries[i] = weightedSubConn{sc: &mockSubConn{}, weight: uint32(w)}
 		}
 		p := newPicker(entries)
 		for i := range 3 * maxCycle {
@@ -251,5 +251,47 @@ func TestCycleMatchesSmoothPicker(t *testing.T) {
 		if p.published.Load() != (tc.period != 0) || len(p.cycle) != tc.period {
 			t.Fatalf("unexpected cycle for %v: %d", weights, len(p.cycle))
 		}
+	}
+}
+
+func TestRefreshDuringSmoothRotation(t *testing.T) {
+	var (
+		cc    = &mockClientConn{conns: make(map[string]balancer.SubConn)}
+		b     = (&Builder{}).Build(cc, balancer.BuildOptions{})
+		state = balancer.ClientConnState{ResolverState: resolver.State{Addresses: []resolver.Address{
+			{Addr: "a", BalancerAttributes: attributes.New(WeightAttrKey, uint32(maxCycle))},
+			{Addr: "b"}, {Addr: "idle"},
+		}}}
+		wg sync.WaitGroup
+	)
+	defer b.Close()
+	if err := b.UpdateClientConnState(state); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"a", "b"} {
+		b.UpdateSubConnState(cc.conns[key], balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	}
+	p := cc.state.Picker.(*Picker)
+	if len(p.subConns) != 2 || cap(p.subConns) != 2 {
+		t.Fatal("allocated slots for idle members")
+	}
+	// The normalized period exceeds maxCycle so every pick mutates weights.
+	wg.Go(func() {
+		for range 10000 {
+			if _, err := p.Pick(balancer.PickInfo{}); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	for range 500 {
+		if err := b.UpdateClientConnState(state); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	wg.Wait()
+	if cc.state.Picker != p {
+		t.Fatal("refresh reset the active rotation")
 	}
 }
