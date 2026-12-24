@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/backend"
 	"github.com/dobyte/due/v2/cluster"
 	"google.golang.org/grpc/attributes"
 	"google.golang.org/grpc/resolver"
@@ -60,7 +61,7 @@ func (t Table) Reconcile(rows []Instance, changes Changes, byService bool) Updat
 		}
 		for _, name := range row.Services {
 			if _, ok := keys[name]; changes.Full || ok {
-				t.compare(name, priority, row.Address, row.Weight)
+				t.compare(name, priority, row.Address, row)
 			}
 		}
 	}
@@ -112,16 +113,28 @@ func (t Table) Reconcile(rows []Instance, changes Changes, byService bool) Updat
 		if priority == 0 {
 			continue
 		}
+		weight := row.Weight
 		for _, name := range row.Services {
 			if entry := changed[name]; entry.priority == priority {
-				entry.state.Addresses = append(entry.state.Addresses, resolver.Address{Addr: row.Address, BalancerAttributes: row.Weight})
+				if weight == nil {
+					weight = weightAttributes(row.weight)
+				}
+				entry.state.Addresses = append(entry.state.Addresses, resolver.Address{Addr: row.Address, BalancerAttributes: weight})
 			}
 		}
 	}
 	return changed
 }
 
-func (t Table) compare(name string, priority int, addr string, weight *attributes.Attributes) {
+func (r *Instance) matchesWeight(prev *attributes.Attributes) bool {
+	if r.Weight != nil {
+		return r.Weight == prev || r.Weight.Equal(prev)
+	}
+	return prev.Value(backend.WeightAttrKey) == r.weight
+}
+
+// Direct targets pass nil for the service and ignore weights.
+func (t Table) compare(name string, priority int, addr string, service *Instance) {
 	entry := t[name]
 	if entry == nil {
 		entry = &target{}
@@ -139,7 +152,7 @@ func (t Table) compare(name string, priority int, addr string, weight *attribute
 		entry.changed = entry.count >= len(old)
 		if !entry.changed {
 			prev := &old[entry.count]
-			entry.changed = prev.Addr != addr || (prev.BalancerAttributes != weight && !prev.BalancerAttributes.Equal(weight))
+			entry.changed = prev.Addr != addr || (service != nil && !service.matchesWeight(prev.BalancerAttributes))
 		}
 	}
 	entry.count++

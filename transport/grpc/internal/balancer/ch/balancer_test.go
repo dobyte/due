@@ -6,7 +6,10 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/backend"
 	"google.golang.org/grpc/balancer"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/resolver"
 )
 
 type mockSubConn struct {
@@ -260,6 +263,91 @@ func BenchmarkMergeDepartures(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				next.mergeRing(old, ready)
+			}
+		})
+	}
+}
+
+func (*mockSubConn) Shutdown() {}
+
+type ringChannel struct{ balancer.ClientConn }
+
+func (*ringChannel) UpdateState(balancer.State) {}
+
+func TestRingRecoveryCache(t *testing.T) {
+	for _, n := range []int{3, maxCachedMembers, maxCachedMembers + 1} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			var (
+				b     = (&Builder{}).Build(&ringChannel{}, balancer.BuildOptions{}).(*Balancer)
+				state balancer.ClientConnState
+				conns = make([]*mockSubConn, n)
+			)
+			for i := range conns {
+				var (
+					sc   = &mockSubConn{}
+					key  = strconv.Itoa(i)
+					addr = resolver.Address{Addr: key}
+				)
+				conns[i] = sc
+				state.ResolverState.Addresses = append(state.ResolverState.Addresses, addr)
+				b.subConns[sc] = backend.Route{Key: key, Endpoint: resolver.Endpoint{Addresses: []resolver.Address{addr}}}
+				b.scStates[sc] = connectivity.Ready
+				b.cse.RecordTransition(connectivity.Shutdown, connectivity.Ready)
+			}
+			b.publishPicker(false)
+			set := func(i int, state connectivity.State) {
+				b.UpdateSubConnState(conns[i], balancer.SubConnState{ConnectivityState: state})
+			}
+			full := b.picker
+			set(0, connectivity.Connecting)
+			partial := b.picker
+			if n > maxCachedMembers {
+				if b.prior != nil {
+					t.Fatal("retained oversized ring")
+				}
+				b.Close()
+				return
+			}
+			set(0, connectivity.Ready)
+			if b.picker != full || b.prior != partial {
+				t.Fatal("did not restore full ring")
+			}
+			set(0, connectivity.Connecting)
+			if b.picker != partial {
+				t.Fatal("did not restore partial ring")
+			}
+			set(0, connectivity.Ready)
+			set(1, connectivity.Connecting)
+			if b.picker == partial || b.picker.(*Picker).members[conns[1]] != nil {
+				t.Fatal("reused a ring with a different missing member")
+			}
+			if err := b.UpdateClientConnState(state); err != nil {
+				t.Fatal(err)
+			}
+			if b.prior != nil {
+				t.Fatal("cached ring survived resolver refresh")
+			}
+			set(1, connectivity.Ready)
+			if b.prior != nil {
+				t.Fatal("growing ready set retained a ring")
+			}
+			set(1, connectivity.Connecting)
+			route := b.subConns[conns[1]]
+			route.Key = "changed"
+			b.subConns[conns[1]] = route
+			set(1, connectivity.Ready)
+			if b.picker.(*Picker).members[conns[1]].key != route.Key {
+				t.Fatal("reused a ring after a key change")
+			}
+			set(1, connectivity.Connecting)
+			set(1, connectivity.Shutdown)
+			if b.prior != nil {
+				t.Fatal("cached ring retained a shut down member")
+			}
+			set(0, connectivity.Connecting)
+			b.Close()
+			if b.prior != nil || b.picker != nil {
+				t.Fatal("retained ring after close")
 			}
 		})
 	}

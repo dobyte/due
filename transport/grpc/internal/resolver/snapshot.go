@@ -117,12 +117,20 @@ func (b *budget) admit(s *registry.ServiceInstance) bool {
 	return true
 }
 
-func (r Instance) matches(s *registry.ServiceInstance) bool {
+func (r *Instance) matches(s *registry.ServiceInstance) bool {
 	if s == nil {
 		return r.endpoint == "" && r.Address == "" && len(r.Services) == 0 && r.ID == "" && r.State == ""
 	}
 	return r.endpoint == s.Endpoint && r.ID == s.ID && r.State == s.State && r.weight == uint32(max(1, s.Weight)) && slices.Equal(r.Services, s.Services)
 }
+
+type projection uint8
+
+const (
+	standalone projection = iota
+	retained
+	overflow
+)
 
 // ParseInstances is the stateless full-update path for standalone resolvers.
 func ParseInstances(list []*registry.ServiceInstance) []Instance {
@@ -131,13 +139,13 @@ func ParseInstances(list []*registry.ServiceInstance) []Instance {
 		rows      = make([]Instance, len(list))
 	)
 	for i, item := range list {
-		rows[i] = project(item, addresses, nil, false)
+		rows[i] = project(item, addresses, nil, standalone)
 	}
 	return rows
 }
 
 // Look in both caches, but never add an overflow endpoint to retained history.
-func project(s *registry.ServiceInstance, addresses, fallback map[string]string, retain bool) Instance {
+func project(s *registry.ServiceInstance, addresses, fallback map[string]string, mode projection) Instance {
 	if s == nil {
 		return Instance{}
 	}
@@ -157,7 +165,7 @@ func project(s *registry.ServiceInstance, addresses, fallback map[string]string,
 		Address:  address,
 		weight:   uint32(max(1, s.Weight)),
 	}
-	if retain {
+	if mode == retained {
 		r.ID = strings.Clone(r.ID)
 		r.State = strings.Clone(r.State)
 		r.endpoint = strings.Clone(r.endpoint)
@@ -167,7 +175,9 @@ func project(s *registry.ServiceInstance, addresses, fallback map[string]string,
 			r.Services[i] = strings.Clone(name)
 		}
 	}
-	if r.Address != "" && len(r.Services) > 0 {
+	// Most overflow rows only participate in comparison. Materialize uncommon
+	// weights in the publication pass only if their route actually changes.
+	if r.Address != "" && len(r.Services) > 0 && (mode != overflow || r.weight <= uint32(len(commonWeights))) {
 		r.Weight = weightAttributes(r.weight)
 	}
 	return r
@@ -180,7 +190,7 @@ func (r Instance) refresh(item *registry.ServiceInstance, addresses, transient m
 		return Instance{}
 	}
 	if r.ID != item.ID || r.endpoint != item.Endpoint || !slices.Equal(r.Services, item.Services) {
-		return project(item, addresses, transient, true)
+		return project(item, addresses, transient, retained)
 	}
 	if r.State != item.State {
 		r.State = strings.Clone(item.State)
@@ -196,11 +206,24 @@ func (r Instance) refresh(item *registry.ServiceInstance, addresses, transient m
 
 type identity struct{ id, endpoint string }
 
+// Only the snapshot writer owns these rows. Leave some room for incremental
+// growth, but release the array when fewer than a quarter of the slots remain.
+func resizeRows(old []Instance, n int) []Instance {
+	if old == nil || n*4 < cap(old) {
+		return make([]Instance, n)
+	}
+	if n <= cap(old) {
+		return old[:n]
+	}
+	return make([]Instance, n, min(maxInstances, max(n, cap(old)+cap(old)/4)))
+}
+
 // Update reuses positional matches first. On moves, look up an immutable
 // projection by identity and verify every field before reusing it. Duplicate
 // identities can miss the cache but never change multiplicity or order.
 func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes) {
 	var (
+		suffix    []Instance
 		limit     budget
 		moved     map[identity]Instance
 		transient map[string]string
@@ -212,7 +235,7 @@ func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes
 		next      = old
 	)
 	if reindex {
-		next = make([]Instance, n)
+		next = resizeRows(old, n)
 	}
 	// On an insertion or removal, preserve an unchanged suffix without
 	// indexing shifted rows. Charge it to the same retention budget.
@@ -222,19 +245,19 @@ func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes
 			if !old[len(old)-1].matches(item) || !limit.admit(item) {
 				break
 			}
-			next[len(list)-1] = old[len(old)-1]
 			old = old[:len(old)-1]
 			list = list[:len(list)-1]
+		}
+		suffix = s.rows[len(old):]
+		// Move right before the enlarged prefix overwrites the old suffix.
+		if n > len(s.rows) {
+			copy(next[n-len(suffix):], suffix)
 		}
 	}
 	if s.endpoints == nil {
 		s.endpoints = make(map[string]string, n)
 	}
 	for i, item := range list {
-		var before Instance
-		if i < len(old) {
-			before = old[i]
-		}
 		if i >= n || !limit.admit(item) {
 			if transient == nil {
 				changes.Full = true
@@ -246,15 +269,19 @@ func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes
 				next[i] = Instance{}
 				reindex = true
 			}
-			row := project(item, transient, s.endpoints, false)
+			row := project(item, transient, s.endpoints, overflow)
 			changes.overflow = append(changes.overflow, overflowRow{position: i, row: row})
 			continue
 		}
-		if before.matches(item) {
-			if resize {
-				next[i] = before
+		var before Instance
+		if i < len(old) {
+			if old[i].matches(item) {
+				if resize {
+					next[i] = old[i]
+				}
+				continue
 			}
-			continue
+			before = old[i]
 		}
 		previous := before
 		if item != nil && (before.ID != item.ID || before.endpoint != item.Endpoint) {
@@ -281,6 +308,12 @@ func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes
 		for _, removed := range old[min(len(list), len(old)):] {
 			changes.mark(removed, Instance{})
 		}
+	}
+	if n < len(s.rows) {
+		// Move left only after recording the removed rows. The two slices
+		// may overlap, and stale references must not survive a later grow.
+		copy(next[n-len(suffix):], suffix)
+		clear(s.rows[n:])
 	}
 	if reindex {
 		clear(s.endpoints)

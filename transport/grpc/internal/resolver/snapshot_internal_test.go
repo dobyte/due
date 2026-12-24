@@ -163,3 +163,76 @@ func TestInstanceAddressCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotResizeStorage(t *testing.T) {
+	var (
+		s    Snapshot
+		a    = &registry.ServiceInstance{ID: "a", Endpoint: "grpc://a:1", State: "work", Services: []string{"svc"}}
+		list = make([]*registry.ServiceInstance, maxInstances)
+	)
+	list[0], list[1], list[maxInstances-1] = a, a, a
+	first, _ := s.Update(list)
+	rows, _ := s.Update(list[1:])
+	if &rows[0] != &first[0] || !rows[len(rows)-1].matches(a) {
+		t.Fatal("did not reuse storage or preserve the shifted tail")
+	}
+	if last := &first[maxInstances-1]; !last.matches(nil) || last.Weight != nil || last.Services != nil {
+		t.Fatal("removed slot retained references")
+	}
+	list[0] = nil
+	rows, _ = s.Update(list)
+	if &rows[0] != &first[0] || !rows[0].matches(nil) || !rows[1].matches(a) {
+		t.Fatal("growth reused stale prefix data")
+	}
+	rows, _ = s.Update(list[:2])
+	if cap(rows) != 2 || &rows[0] == &first[0] {
+		t.Fatal("large backing array still retained")
+	}
+}
+
+func TestOverflowWeightPublication(t *testing.T) {
+	var (
+		s       Snapshot
+		table   = make(Table)
+		list    = make([]*registry.ServiceInstance, maxInstances+1)
+		primary = &registry.ServiceInstance{ID: "a", State: "work", Endpoint: "grpc://a:1", Services: []string{"foo", "bar"}, Weight: 17}
+		backup  = &registry.ServiceInstance{ID: "b", State: "busy", Endpoint: "grpc://b:1", Services: []string{"foo", "bar"}, Weight: 100}
+	)
+	list[0], list[maxInstances] = primary, backup
+	update := func(want uint32) {
+		t.Helper()
+		rows, changes := s.Update(list)
+		extra := changes.overflow[0].row
+		if rows[0].Weight == nil || (extra.Weight == nil) != (backup.Weight > 16) {
+			t.Fatal("unexpected weight materialization")
+		}
+		table.Reconcile(rows, changes, true)
+		foo, bar := table.State("foo").Addresses, table.State("bar").Addresses
+		if len(foo) != 1 || len(bar) != 1 || foo[0].BalancerAttributes != bar[0].BalancerAttributes || foo[0].BalancerAttributes.Value(backend.WeightAttrKey) != want {
+			t.Fatalf("expected one shared attribute with weight %d", want)
+		}
+	}
+	update(17)
+	original := table.State("foo")
+	backup.Weight = 500
+	update(17)
+	if table.State("foo") != original {
+		t.Fatal("lower tier republished")
+	}
+	primary.State = "hang"
+	update(500)
+	active := table.State("foo")
+	update(500)
+	if table.State("foo") != active {
+		t.Fatal("unchanged overflow weight republished")
+	}
+	backup.Weight = 100
+	update(100)
+	if active.Addresses[0].BalancerAttributes.Value(backend.WeightAttrKey) != uint32(500) || ParseInstances(list)[maxInstances].Weight.Value(backend.WeightAttrKey) != uint32(100) {
+		t.Fatal("published or standalone weight changed")
+	}
+	backup.Weight = 16
+	update(16)
+	primary.State = "work"
+	update(17)
+}

@@ -271,3 +271,28 @@ func TestFailedSubConnIsNotReplayed(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncFirstEndpointPerBatch(t *testing.T) {
+	var (
+		reconciler backend.Reconciler
+		cse        balancer.ConnectivityStateEvaluator
+		cc         = &channel{}
+		routes     = make(map[balancer.SubConn]backend.Route)
+		states     = make(map[balancer.SubConn]connectivity.State)
+		a          = resolver.Endpoint{Addresses: []resolver.Address{{Addr: "a"}}, Attributes: attributes.New(wrr.WeightAttrKey, uint32(3))}
+		b          = resolver.Endpoint{Addresses: a.Addresses, Attributes: attributes.New(wrr.WeightAttrKey, uint32(7))}
+	)
+	for i, tc := range []struct {
+		state resolver.State
+		want  *attributes.Attributes
+	}{
+		{resolver.State{Endpoints: []resolver.Endpoint{{}, a, b}, Addresses: []resolver.Address{{Addr: "ignored"}}}, a.Attributes},
+		{resolver.State{Endpoints: []resolver.Endpoint{b, a}}, b.Attributes},
+		{resolver.State{Addresses: []resolver.Address{{Addr: "a", BalancerAttributes: a.Attributes}, {Addr: "a", BalancerAttributes: b.Attributes}}}, a.Attributes},
+	} {
+		reconciler.Sync(tc.state, cc, routes, states, &cse)
+		if len(cc.created) != 1 || routes[cc.created[0]].Endpoint.Attributes != tc.want {
+			t.Fatalf("batch %d did not use the first matching endpoint", i)
+		}
+	}
+}

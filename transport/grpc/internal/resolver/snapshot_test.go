@@ -76,6 +76,15 @@ func TestIncrementalMatchesFullUpdate(t *testing.T) {
 			update(large...)
 			large[4096] = a
 			update(large...)
+			large[0], large[4095] = a, c
+			for _, i := range []int{0, 2000, 4095} {
+				full := large[:4096]
+				small := slices.Delete(slices.Clone(full), i, i+1)
+				update(full...)
+				update(small...)
+				update(full...)
+				update(large...)
+			}
 			update(c)
 			update()
 			// Exercise reorders, duplicate identities, empty slots, insertions and removals.

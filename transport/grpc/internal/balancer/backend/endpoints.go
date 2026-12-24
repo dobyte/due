@@ -6,7 +6,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/dobyte/due/v2/errors"
 	"google.golang.org/grpc/balancer"
+	"google.golang.org/grpc/balancer/base"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/resolver"
@@ -51,6 +53,24 @@ func Transition(
 	return cse.CurrentState() != connectivity.Ready || (old == connectivity.Ready) != (next == connectivity.Ready)
 }
 
+var (
+	waitingPicker = base.NewErrPicker(balancer.ErrNoSubConnAvailable)
+	failedPicker  = base.NewErrPicker(errors.ErrNotFoundEndpoint)
+)
+
+// UnreadyPicker returns nil only when at least one SubConn is ready.
+// Keep fail-fast errors distinct from waiting for an idle or connecting backend.
+func UnreadyPicker(state connectivity.State) balancer.Picker {
+	switch state {
+	case connectivity.Ready:
+		return nil
+	case connectivity.TransientFailure:
+		return failedPicker
+	default:
+		return waitingPicker
+	}
+}
+
 // ReadyCount counts the members eligible for a picker.
 func ReadyCount(states map[balancer.SubConn]connectivity.State) int {
 	var n int
@@ -65,7 +85,7 @@ func ReadyCount(states map[balancer.SubConn]connectivity.State) int {
 // Reconciler owns temporary storage under its balancer's lock. Large
 // snapshots still process all endpoints but do not set a permanent high-water mark.
 type Reconciler struct {
-	pending map[string]resolver.Endpoint
+	pending map[string]int
 }
 
 const maxCachedEndpoints = 512
@@ -92,36 +112,35 @@ func (r *Reconciler) Sync(
 		r.pending = nil
 		pending = nil
 	case n > maxCachedEndpoints:
-		pending = make(map[string]resolver.Endpoint, n)
+		pending = make(map[string]int, n)
 	default:
 		if pending == nil {
-			pending = make(map[string]resolver.Endpoint, n)
+			pending = make(map[string]int, n)
 			r.pending = pending
 		}
-		// Release borrowed slices even when a SubConn cannot be created.
+		// Never reuse a key or snapshot index across updates, even on failure.
 		defer clear(pending)
 	}
-	add := func(ep resolver.Endpoint) {
+	// Borrow addresses only during Sync. The first endpoint for each key wins.
+	endpointAt := func(i int) resolver.Endpoint {
+		if len(state.Endpoints) > 0 {
+			return state.Endpoints[i]
+		}
+		return resolver.Endpoint{Addresses: state.Addresses[i : i+1 : i+1], Attributes: state.Addresses[i].BalancerAttributes}
+	}
+	for i := range n {
+		ep := endpointAt(i)
 		if len(ep.Addresses) == 0 {
-			return
+			continue
 		}
 		key := identity(ep.Addresses)
 		if _, ok := pending[key]; !ok {
-			pending[key] = ep
-		}
-	}
-	if len(state.Endpoints) > 0 {
-		for _, ep := range state.Endpoints {
-			add(ep)
-		}
-	} else {
-		// Borrow only until Sync returns. Retained and SDK slices are independent.
-		for i, addr := range state.Addresses {
-			add(resolver.Endpoint{Addresses: state.Addresses[i : i+1 : i+1], Attributes: addr.BalancerAttributes})
+			pending[key] = i
 		}
 	}
 	for sc, route := range conns {
-		if ep, ok := pending[route.Key]; ok {
+		if i, ok := pending[route.Key]; ok {
+			ep := endpointAt(i)
 			delete(pending, route.Key)
 			if slices.Equal(route.Endpoint.Addresses, ep.Addresses) {
 				if route.Endpoint.Attributes == ep.Attributes {
@@ -147,7 +166,8 @@ func (r *Reconciler) Sync(
 		delete(conns, sc)
 		delete(states, sc)
 	}
-	for key, ep := range pending {
+	for key, i := range pending {
+		ep := endpointAt(i)
 		// gRPC tries the addresses of a SubConn in sequence on connection failure.
 		sc, err := cc.NewSubConn(slices.Clone(ep.Addresses), balancer.NewSubConnOptions{})
 		if err != nil {

@@ -7,13 +7,14 @@ import (
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/ch"
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/random"
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/wrr"
+	"github.com/dobyte/due/v2/errors"
 	"google.golang.org/grpc/attributes"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/resolver"
 )
 
-func pickerFixture(t testing.TB, builder balancer.Builder, n int) (*channel, balancer.Balancer, balancer.ClientConnState) {
+func idleFixture(t testing.TB, builder balancer.Builder, n int) (*channel, balancer.Balancer, balancer.ClientConnState) {
 	t.Helper()
 	var (
 		state balancer.ClientConnState
@@ -27,6 +28,12 @@ func pickerFixture(t testing.TB, builder balancer.Builder, n int) (*channel, bal
 	if err := lb.UpdateClientConnState(state); err != nil {
 		t.Fatal(err)
 	}
+	return cc, lb, state
+}
+
+func pickerFixture(t testing.TB, builder balancer.Builder, n int) (*channel, balancer.Balancer, balancer.ClientConnState) {
+	t.Helper()
+	cc, lb, state := idleFixture(t, builder, n)
 	for _, sc := range cc.created {
 		lb.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: connectivity.Ready})
 	}
@@ -162,4 +169,81 @@ func BenchmarkRingRecovery(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestUnreadyPickerNotifications(t *testing.T) {
+	for _, builder := range []balancer.Builder{&ch.Builder{}, &random.Builder{}, &wrr.Builder{}} {
+		t.Run(builder.Name(), func(t *testing.T) {
+			cc, lb, _ := idleFixture(t, builder, 1)
+			var (
+				sc      = cc.created[0]
+				waiting = cc.state.Picker
+				lookup  = errors.New("temporary lookup error")
+				updates int
+			)
+			check := func(state connectivity.State, want error) {
+				t.Helper()
+				updates++
+				got, err := cc.state.Picker.Pick(balancer.PickInfo{})
+				if cc.updates != updates || cc.state.ConnectivityState != state || err != want || (err == nil && got.SubConn != sc) {
+					t.Fatalf("update %d got %d, %v, %v, %v", updates, cc.updates, cc.state.ConnectivityState, got.SubConn, err)
+				}
+			}
+			check(connectivity.Idle, balancer.ErrNoSubConnAvailable)
+			for range 2 {
+				lb.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+				check(connectivity.Connecting, balancer.ErrNoSubConnAvailable)
+				if cc.state.Picker != waiting {
+					t.Fatal("replaced waiting picker")
+				}
+			}
+			lb.ResolverError(lookup)
+			check(connectivity.TransientFailure, lookup)
+			lb.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+			check(connectivity.Connecting, balancer.ErrNoSubConnAvailable)
+			lb.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: connectivity.TransientFailure})
+			check(connectivity.TransientFailure, errors.ErrNotFoundEndpoint)
+			lb.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: connectivity.Ready})
+			check(connectivity.Ready, nil)
+			if err := lb.UpdateClientConnState(balancer.ClientConnState{}); err != nil {
+				t.Fatal(err)
+			}
+			check(connectivity.TransientFailure, errors.ErrNotFoundEndpoint)
+		})
+	}
+}
+
+func BenchmarkUnreadyTransitions(b *testing.B) {
+	for _, builder := range []balancer.Builder{&ch.Builder{}, &random.Builder{}, &wrr.Builder{}} {
+		b.Run(builder.Name(), func(b *testing.B) {
+			cc, lb, _ := idleFixture(b, builder, 256)
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, state := range []connectivity.State{connectivity.Connecting, connectivity.TransientFailure} {
+					for _, sc := range cc.created {
+						lb.UpdateSubConnState(sc, balancer.SubConnState{ConnectivityState: state})
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkEndpointRefresh(b *testing.B) {
+	for _, n := range []int{256, 513, 2048} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			cc, lb, state := idleFixture(b, &random.Builder{}, n)
+			lb.UpdateSubConnState(cc.created[0], balancer.SubConnState{ConnectivityState: connectivity.Ready})
+			for _, addr := range state.ResolverState.Addresses {
+				state.ResolverState.Endpoints = append(state.ResolverState.Endpoints, resolver.Endpoint{Addresses: []resolver.Address{addr}})
+			}
+			state.ResolverState.Addresses = nil
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := lb.UpdateClientConnState(state); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

@@ -165,21 +165,36 @@ func TestCachedAliasReplacesShutdown(t *testing.T) {
 }
 
 func BenchmarkSnapshotInstanceLimit(b *testing.B) {
-	for _, n := range []int{4096, 4097, 8192} {
-		b.Run(strconv.Itoa(n), func(b *testing.B) {
+	for _, tc := range []struct {
+		name      string
+		n, weight int
+		resize    bool
+	}{
+		{"4096", 4096, 1, false},
+		{"4097", 4097, 1, false},
+		{"8192", 8192, 1, false},
+		{"8192Weight100", 8192, 100, false},
+		{"ResizeMiddle", 4096, 1, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
 			builder, err := NewBuilder(b.Context(), &Options{})
 			if err != nil {
 				b.Fatal(err)
 			}
 			b.Cleanup(func() { builder.Close() })
-			list := make([]*registry.ServiceInstance, n)
+			list := make([]*registry.ServiceInstance, tc.n)
 			for i := range list {
 				name := "svc" + strconv.Itoa(i)
-				list[i] = &registry.ServiceInstance{ID: name, State: cluster.Work.String(), Services: []string{name}, Endpoint: "grpc://127.0.0.1:" + strconv.Itoa(10001+i) + "?is_secure=false"}
+				list[i] = &registry.ServiceInstance{ID: name, State: cluster.Work.String(), Services: []string{name}, Weight: tc.weight, Endpoint: "grpc://127.0.0.1:" + strconv.Itoa(10001+i) + "?is_secure=false"}
 			}
 			builder.updateInstances(list)
+			next := list
+			if tc.resize {
+				next = slices.Delete(slices.Clone(list), tc.n/2, tc.n/2+1)
+			}
 			b.ReportAllocs()
 			for b.Loop() {
+				list, next = next, list
 				builder.updateInstances(list)
 			}
 		})

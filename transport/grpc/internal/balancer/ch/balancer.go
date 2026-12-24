@@ -10,13 +10,15 @@ import (
 	"sync"
 
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/backend"
-	"github.com/dobyte/due/v2/errors"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
 )
 
-// virtualNodes is the number of virtual nodes per sub-connection on the hash ring.
-const virtualNodes = 150
+const (
+	virtualNodes = 150 // Virtual nodes per SubConn.
+	// Bound the extra ring to 38,400 points per balancer.
+	maxCachedMembers = 256
+)
 
 var _ balancer.Balancer = &Balancer{}
 
@@ -32,6 +34,7 @@ type Balancer struct {
 	reconciler backend.Reconciler
 	cse        balancer.ConnectivityStateEvaluator
 	picker     balancer.Picker
+	prior      *Picker // One immutable ring for a transient change to readiness.
 	mu         sync.Mutex
 }
 
@@ -44,40 +47,51 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 	defer b.mu.Unlock()
 
 	b.reconciler.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
-	b.publishPicker()
+	b.publishPicker(false)
 
 	return nil
 }
 
 // Only an unchanged Ready picker may suppress publication. In particular a
 // resolver error must not mask recovery to Connecting or an empty update.
-func (b *Balancer) publishPicker() {
-	previous := b.picker
-	b.updatePicker()
-	if previous == b.picker && b.cse.CurrentState() == connectivity.Ready {
-		return
+func (b *Balancer) publishPicker(allowReuse bool) {
+	state := b.cse.CurrentState()
+	if !allowReuse || state != connectivity.Ready {
+		b.prior = nil
 	}
-	b.cc.UpdateState(balancer.State{ConnectivityState: b.cse.CurrentState(), Picker: b.picker})
+	if p := backend.UnreadyPicker(state); p != nil {
+		b.picker = p
+	} else {
+		previous := b.picker
+		b.updateReadyPicker(allowReuse)
+		if previous == b.picker {
+			return
+		}
+	}
+	b.cc.UpdateState(balancer.State{ConnectivityState: state, Picker: b.picker})
 }
 
-func (b *Balancer) updatePicker() {
-	// An ordinary picker error lets fail-fast RPCs return Unavailable
-	// while WaitForReady calls keep waiting for a recovery.
-	if b.cse.CurrentState() == connectivity.TransientFailure {
-		b.picker = &Picker{err: errors.ErrNotFoundEndpoint}
-		return
-	}
-
-	previous, _ := b.picker.(*Picker)
-	count := backend.ReadyCount(b.scStates)
-	if count == 0 {
-		b.picker = &Picker{err: balancer.ErrNoSubConnAvailable}
-		return
-	}
+func (b *Balancer) updateReadyPicker(allowReuse bool) {
+	var (
+		previous, _ = b.picker.(*Picker)
+		count       = backend.ReadyCount(b.scStates)
+	)
 	if previous != nil && b.sameReadySet(previous, count) {
 		return
 	}
 
+	// Avoid retaining the penultimate ring during normal startup. Arm the
+	// cache on a departure and swap only on an exact match, including keys.
+	if allowReuse && len(b.subConns) <= maxCachedMembers && previous != nil {
+		if b.prior != nil && b.sameReadySet(b.prior, count) {
+			b.picker, b.prior = b.prior, previous
+			return
+		}
+		b.prior = nil
+		if len(previous.members) > count {
+			b.prior = previous
+		}
+	}
 	b.picker = b.buildPicker(previous, count)
 }
 
@@ -147,8 +161,13 @@ func (b *Balancer) UpdateSubConnState(sc balancer.SubConn, state balancer.SubCon
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	shutdown := state.ConnectivityState == connectivity.Shutdown
+	if shutdown {
+		// Even a non-ready member may belong to the cached picker.
+		b.prior = nil
+	}
 	if backend.Transition(sc, state.ConnectivityState, b.subConns, b.scStates, &b.cse) {
-		b.publishPicker()
+		b.publishPicker(!shutdown)
 	}
 }
 
@@ -164,6 +183,7 @@ func (b *Balancer) Close() {
 	b.scStates = nil
 	b.reconciler = backend.Reconciler{}
 	b.picker = nil
+	b.prior = nil
 }
 
 // ExitIdle leaves the idle state and triggers a connection for every idle sub-connection.

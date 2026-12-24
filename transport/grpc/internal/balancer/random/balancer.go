@@ -5,7 +5,6 @@ import (
 	"sync"
 
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/backend"
-	"github.com/dobyte/due/v2/errors"
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
 )
@@ -43,22 +42,20 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 // Only an unchanged Ready picker may suppress publication. In particular a
 // resolver error must not mask recovery to Connecting or an empty update.
 func (b *Balancer) publishPicker() {
-	previous := b.picker
-	b.updatePicker()
-	if previous == b.picker && b.cse.CurrentState() == connectivity.Ready {
-		return
+	state := b.cse.CurrentState()
+	if p := backend.UnreadyPicker(state); p != nil {
+		b.picker = p
+	} else {
+		previous := b.picker
+		b.updateReadyPicker()
+		if previous == b.picker {
+			return
+		}
 	}
-	b.cc.UpdateState(balancer.State{ConnectivityState: b.cse.CurrentState(), Picker: b.picker})
+	b.cc.UpdateState(balancer.State{ConnectivityState: state, Picker: b.picker})
 }
 
-func (b *Balancer) updatePicker() {
-	// An ordinary picker error lets fail-fast RPCs return Unavailable
-	// while WaitForReady calls keep waiting for a recovery.
-	if b.cse.CurrentState() == connectivity.TransientFailure {
-		b.picker = &Picker{err: errors.ErrNotFoundEndpoint}
-		return
-	}
-
+func (b *Balancer) updateReadyPicker() {
 	if p, ok := b.picker.(*Picker); ok && p.err == nil && b.sameReadySet(p) {
 		return
 	}
@@ -68,11 +65,6 @@ func (b *Balancer) updatePicker() {
 		if state == connectivity.Ready {
 			readyConns = append(readyConns, sc)
 		}
-	}
-
-	if len(readyConns) == 0 {
-		b.picker = &Picker{err: balancer.ErrNoSubConnAvailable}
-		return
 	}
 
 	b.picker = &Picker{subConns: readyConns}
