@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ type Eventbus struct {
 	life           *driver.Lifetime
 	connector      driver.Connector
 	adminConnector driver.Connector
+	topics         sync.Map // channel -> *driver.Connector for the first publish
 	deadConnector  driver.Connector
 	deadProducer   sarama.SyncProducer
 	client         sarama.Client
@@ -62,6 +64,9 @@ func (b *Eventbus) connect() (err error) {
 	)
 	if client == nil {
 		cfg := sarama.NewConfig()
+		// Manage creation explicitly so broker defaults cannot override
+		// the configured partition count, replication factor or opt-out.
+		cfg.Metadata.AllowAutoTopicCreation = false
 		cfg.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRoundRobin()}
 		cfg.Consumer.Offsets.Initial = sarama.OffsetNewest
 		cfg.Consumer.Return.Errors = true
@@ -124,11 +129,33 @@ func (b *Eventbus) PublishWithID(ctx context.Context, topic, id string, payload 
 	if err = b.open(ctx); err != nil {
 		return err
 	}
-	return send(b.producer, b.doMakeChannel(topic), raw)
+	return b.send(ctx, b.producer, b.doMakeChannel(topic), raw)
 }
 
-func send(producer sarama.SyncProducer, channel string, raw []byte) error {
+func (b *Eventbus) send(ctx context.Context, producer sarama.SyncProducer, channel string, raw []byte) error {
+	var topic any
+	if b.opts.autoCreateTopic {
+		var ok bool
+		if topic, ok = b.topics.Load(channel); !ok {
+			topic, _ = b.topics.LoadOrStore(channel, &driver.Connector{})
+		}
+		if err := topic.(*driver.Connector).Open(ctx, b.life.Context(), func() error {
+			return b.createTopic(ctx, channel)
+		}); err != nil {
+			if ctx.Err() == nil {
+				b.topics.CompareAndDelete(channel, topic)
+			}
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, _, err := producer.SendMessage(&sarama.ProducerMessage{Topic: channel, Value: sarama.ByteEncoder(raw)})
+	if topic != nil && errors.Is(err, sarama.ErrUnknownTopicOrPartition) {
+		// A deleted topic needs a fresh check. Do not replay the publish.
+		b.topics.CompareAndDelete(channel, topic)
+	}
 	return err
 }
 
@@ -160,10 +187,15 @@ func (b *Eventbus) createTopic(ctx context.Context, channel string) error {
 	if !b.opts.autoCreateTopic {
 		return nil
 	}
+	// Sarama exposes its local metadata here without contacting the controller.
+	topics, err := b.client.Topics()
+	if err != nil || slices.Contains(topics, channel) {
+		return err
+	}
 	if err := b.openAdmin(ctx); err != nil {
 		return err
 	}
-	err := b.clusterAdmin.CreateTopic(channel, &sarama.TopicDetail{
+	err = b.clusterAdmin.CreateTopic(channel, &sarama.TopicDetail{
 		NumPartitions: b.opts.partitions, ReplicationFactor: b.opts.replicationFactor,
 	}, false)
 	if errors.Is(err, sarama.ErrTopicAlreadyExists) {

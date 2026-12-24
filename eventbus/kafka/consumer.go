@@ -151,12 +151,21 @@ func (c *consumer) runBroadcast() {
 		wg      sync.WaitGroup
 		ticker  *time.Ticker
 		readers = make(map[int32]sarama.PartitionConsumer, len(partitions))
+		starts  = make(map[int32]int64, len(partitions))
 	)
 	for _, p := range partitions {
 		if c.ctx.Err() != nil {
 			err = c.ctx.Err()
 		} else {
-			readers[p], err = c.eb.consumer.ConsumePartition(c.channel, p, sarama.OffsetNewest)
+			// Freeze the initial high watermark. Reusing OffsetNewest after
+			// an early disconnect would skip records produced during backoff.
+			starts[p], err = c.eb.client.GetOffset(c.channel, p, sarama.OffsetNewest)
+			if err == nil && starts[p] < 0 {
+				err = sarama.ErrOffsetOutOfRange
+			}
+			if err == nil {
+				readers[p], err = c.eb.consumer.ConsumePartition(c.channel, p, starts[p])
+			}
 		}
 		if err != nil {
 			c.signal(err)
@@ -170,7 +179,7 @@ func (c *consumer) runBroadcast() {
 	}
 	c.signal(nil)
 	for p, pc := range readers {
-		wg.Go(func() { c.watchPartition(p, pc, sarama.OffsetNewest) })
+		wg.Go(func() { c.watchPartition(p, pc, starts[p]) })
 	}
 	defer wg.Wait()
 	ticker = time.NewTicker(30 * time.Second)
@@ -520,10 +529,7 @@ func (c *consumer) deadLetter(ctx context.Context, raw []byte) bool {
 		delay   = time.Second
 	)
 	for ctx.Err() == nil {
-		err := c.eb.createTopic(ctx, channel)
-		if err == nil {
-			err = send(producer, channel, raw)
-		}
+		err := c.eb.send(ctx, producer, channel, raw)
 		if err == nil {
 			return true
 		}

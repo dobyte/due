@@ -232,3 +232,28 @@ func TestClose(t *testing.T) {
 		})
 	}
 }
+
+type sliceBus struct {
+	*mockEventbus
+	values []string
+}
+
+func TestSetEventbusPreservesLiveInstance(t *testing.T) {
+	prev := globalEventbus
+	defer func() { globalEventbus = prev }()
+	var (
+		empty *mockEventbus
+		live  = &mockEventbus{}
+	)
+	globalEventbus = live
+	SetEventbus(empty)
+	SetEventbus(live)
+	if globalEventbus != live || live.closeCalls != 0 {
+		t.Fatal("closed or replaced live bus")
+	}
+	SetEventbus(sliceBus{mockEventbus: &mockEventbus{}})
+	SetEventbus(sliceBus{mockEventbus: &mockEventbus{}})
+	if live.closeCalls != 1 {
+		t.Fatal("failed to replace live bus")
+	}
+}

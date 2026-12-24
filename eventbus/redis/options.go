@@ -26,6 +26,7 @@ const (
 	defaultCAFileKey        = "etc.eventbus.redis.caFile"
 	defaultMaxRetriesKey    = "etc.eventbus.redis.maxRetries"
 	defaultPrefixKey        = "etc.eventbus.redis.prefix"
+	defaultStreamPrefixKey  = "etc.eventbus.redis.streamPrefix"
 	defaultStaleDurationKey = "etc.eventbus.redis.staleDuration"
 )
 
@@ -71,6 +72,9 @@ type options struct {
 	// Key prefix, defaults to due:eventbus.
 	prefix string
 
+	// Optional override for the durable keys only.
+	streamPrefix string
+
 	// A positive duration filters expired group events and sets the stream
 	// retention window. Zero protects unread entries of an existing group.
 	// Pending entries are protected regardless of the retention window.
@@ -89,6 +93,7 @@ func defaultOptions() *options {
 		caFile:        etc.Get(defaultCAFileKey).String(),
 		maxRetries:    etc.Get(defaultMaxRetriesKey, defaultMaxRetries).Int(),
 		prefix:        etc.Get(defaultPrefixKey, defaultPrefix).String(),
+		streamPrefix:  etc.Get(defaultStreamPrefixKey).String(),
 		staleDuration: etc.Get(defaultStaleDurationKey, defaultStaleDuration).Duration(),
 	}
 }
@@ -136,6 +141,13 @@ func WithClient(client redis.UniversalClient) Option {
 // WithPrefix sets the prefix.
 func WithPrefix(prefix string) Option {
 	return func(o *options) { o.prefix = prefix }
+}
+
+// WithStreamPrefix sets a separate prefix for streams, consumer groups and
+// dead letters. An empty value preserves the legacy mapping. All publishers
+// and consumers must use the same prefix to share delivery progress.
+func WithStreamPrefix(prefix string) Option {
+	return func(o *options) { o.streamPrefix = prefix }
 }
 
 // WithStaleDuration sets the message retention duration.

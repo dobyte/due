@@ -2,10 +2,12 @@ package eventbus
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/eventbus/internal"
 	"github.com/dobyte/due/v2/log"
+	"github.com/dobyte/due/v2/utils/xreflect"
 )
 
 var globalEventbus Eventbus
@@ -31,11 +33,16 @@ type Subscription interface {
 
 // SetEventbus sets the eventbus.
 func SetEventbus(eb Eventbus) {
-	if eb == nil {
+	if xreflect.IsNil(eb) {
 		log.Warn("cannot set a nil eventbus")
 		return
 	}
 
+	// Reinstalling the same instance must not close it. Drivers may also
+	// be values containing slices or other non-comparable fields.
+	if reflect.ValueOf(eb).Comparable() && globalEventbus == eb {
+		return
+	}
 	if globalEventbus != nil {
 		if err := globalEventbus.Close(); err != nil {
 			log.Errorf("the old eventbus close failed: %v", err)

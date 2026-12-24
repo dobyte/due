@@ -19,7 +19,7 @@ import (
 )
 
 // Minimal loopback NATS peer with a one-subscription limit by default.
-func startPeer(t *testing.T, addr string) string {
+func startPeer(t *testing.T, addr string, limits ...int) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -33,19 +33,23 @@ func startPeer(t *testing.T, addr string) string {
 			if err != nil {
 				return
 			}
-			wg.Go(func() { servePeer(conn) })
+			limit := 1
+			if len(limits) > 0 {
+				limit = limits[0]
+				limits = limits[1:]
+			}
+			wg.Go(func() { servePeer(conn, limit) })
 		}
 	})
 	return listener.Addr().String()
 }
 
-func servePeer(conn net.Conn) {
+func servePeer(conn net.Conn, limit int) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	_, _ = fmt.Fprint(conn, "INFO {\"server_id\":\"test\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576}\r\n")
 	var (
-		limit  = 1
-		subs   = make(map[string]bool)
+		subs   = make(map[string]string)
 		reader = bufio.NewReader(conn)
 	)
 	for {
@@ -77,7 +81,7 @@ func servePeer(conn net.Conn) {
 				_, _ = fmt.Fprintf(conn, "-ERR 'Permissions Violation for Subscription to %q%s'\r\n", fields[1], queue)
 				continue
 			}
-			subs[fields[len(fields)-1]] = true
+			subs[fields[len(fields)-1]] = fields[1]
 		case "UNSUB":
 			delete(subs, fields[1])
 		case "PUB":
@@ -89,7 +93,10 @@ func servePeer(conn net.Conn) {
 			if _, err = io.ReadFull(reader, payload); err != nil {
 				return
 			}
-			for sid := range subs {
+			for sid, subject := range subs {
+				if !strings.ContainsAny(subject, "*>") && subject != fields[1] {
+					continue
+				}
 				_, _ = fmt.Fprintf(conn, "MSG %s %s %d\r\n", fields[1], sid, n)
 				_, _ = conn.Write(payload)
 			}
@@ -450,5 +457,81 @@ func TestLeadingWildcardWithPrefix(t *testing.T) {
 				t.Fatal(pattern)
 			}
 		}
+	}
+}
+
+func TestReconnectQuotaAndRecovery(t *testing.T) {
+	for _, external := range []bool{false, true} {
+		t.Run(strconv.FormatBool(external), func(t *testing.T) {
+			var (
+				b    *Eventbus
+				conn *nats.Conn
+				addr = "nats://" + startPeer(t, "127.0.0.1:0", 2, 1, 2)
+				got  = make(chan string, 2)
+			)
+			if external {
+				var err error
+				conn, err = nats.Connect(addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				b = NewEventbus(WithConn(conn))
+			} else {
+				b = NewEventbus(WithUrl(addr))
+				conn = b.current.Load()
+			}
+			defer b.Close()
+			for _, topic := range []string{"a", "b"} {
+				if _, err := b.Subscribe(t.Context(), topic, func(e *eventbus.Event) { got <- e.Topic }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := conn.ForceReconnect(); err != nil {
+				t.Fatal(err)
+			}
+			for until := time.Now().Add(3 * time.Second); !errors.Is(conn.LastError(), nats.ErrMaxSubscriptionsExceeded); {
+				if time.Now().After(until) {
+					t.Fatal("missing replay rejection")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			for _, topic := range []string{"a", "b"} {
+				if err := b.Publish(t.Context(), topic, 1); !errors.Is(err, nats.ErrMaxSubscriptionsExceeded) {
+					t.Fatalf("unconfirmed subscription %q: %v", topic, err)
+				}
+			}
+			if err := b.Publish(t.Context(), "unrelated", 1); err != nil {
+				t.Fatal(err)
+			}
+			if external {
+				time.Sleep(1100 * time.Millisecond)
+				if conn.Stats().Reconnects != 1 {
+					t.Fatal("borrowed connection reconnected by the bus")
+				}
+				if err := conn.ForceReconnect(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for until := time.Now().Add(4 * time.Second); conn.Stats().Reconnects < 2 || !conn.IsConnected(); {
+				if time.Now().After(until) {
+					t.Fatal("quota recovery not retried")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			for _, topic := range []string{"a", "b"} {
+				if err := b.Publish(t.Context(), topic, 2); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case v := <-got:
+					if v != topic {
+						t.Fatal(v)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("missing delivery after recovery", topic)
+				}
+			}
+		})
 	}
 }

@@ -160,6 +160,13 @@ func (s *subscription) run(sub *nats.Subscription, first *nats.Msg) {
 		if s.ctx.Err() != nil {
 			return
 		}
+		// The same connection can reject a replayed subscription. Keep
+		// matching publishers waiting until a fresh handshake succeeds.
+		s.eb.mu.Lock()
+		s.eb.active[s] = nil
+		s.eb.restored.Store(nil)
+		s.eb.notifyLocked()
+		s.eb.mu.Unlock()
 		log.Warnf("NATS subscription %s interrupted: %v", s.channel, err)
 		if s.eb.opts.conn != nil && s.eb.opts.conn.IsClosed() {
 			return

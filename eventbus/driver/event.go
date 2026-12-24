@@ -126,7 +126,18 @@ func Invoke(ctx context.Context, fn eventbus.ReliableEventHandler, event *eventb
 func StartDelivery(ctx context.Context, fn eventbus.ReliableEventHandler, event *eventbus.Event, attempts int) <-chan error {
 	done := make(chan error, 1)
 	go func() {
-		var err error
+		// Goexit runs defers but cannot be recovered. Always release the
+		// reader and report an interrupted callback as a failed delivery.
+		var (
+			err       error
+			completed bool
+		)
+		defer func() {
+			if !completed {
+				err = errors.New("event handler exited without returning")
+			}
+			done <- err
+		}()
 		for i := range attempts {
 			if i > 0 && !Wait(ctx, time.Duration(i)*100*time.Millisecond) {
 				err = ctx.Err()
@@ -137,7 +148,7 @@ func StartDelivery(ctx context.Context, fn eventbus.ReliableEventHandler, event 
 				break
 			}
 		}
-		done <- err
+		completed = true
 	}()
 	return done
 }

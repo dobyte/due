@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -139,4 +140,22 @@ func TestLegacyPayloadRepresentation(t *testing.T) {
 			t.Fatal("payload changed", v, e, err)
 		}
 	}
+}
+
+func TestDeliveryReportsGoexit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		done := StartDelivery(t.Context(), func(context.Context, *eventbus.Event) error {
+			runtime.Goexit()
+			return nil
+		}, &eventbus.Event{ID: "exit"}, 3)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("interrupted delivery reported success")
+			}
+		default:
+			t.Fatal("reader left waiting after Goexit")
+		}
+	})
 }

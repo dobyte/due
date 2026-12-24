@@ -24,9 +24,11 @@ type clientStub struct {
 func (s *clientStub) Controller() (*sarama.Broker, error) {
 	return sarama.NewBroker("127.0.0.1:1"), nil
 }
-func (s *clientStub) Closed() bool           { return s.closes > 0 }
-func (s *clientStub) Close() error           { s.closes++; return nil }
-func (s *clientStub) Config() *sarama.Config { return s.cfg }
+func (s *clientStub) Topics() ([]string, error)                     { return nil, nil }
+func (s *clientStub) GetOffset(string, int32, int64) (int64, error) { return 0, nil }
+func (s *clientStub) Closed() bool                                  { return s.closes > 0 }
+func (s *clientStub) Close() error                                  { s.closes++; return nil }
+func (s *clientStub) Config() *sarama.Config                        { return s.cfg }
 
 func TestOwnership(t *testing.T) {
 	var (
@@ -79,11 +81,13 @@ func TestRecoveryAfterFailedDial(t *testing.T) {
 
 type adminStub struct {
 	sarama.ClusterAdmin
+	calls    int
 	validate bool
 	topic    string
 }
 
 func (a *adminStub) CreateTopic(topic string, _ *sarama.TopicDetail, check bool) error {
+	a.calls++
 	a.validate = check
 	a.topic = topic
 	return nil
@@ -803,4 +807,102 @@ func TestBroadcastActivatesOnlyAfterAllPartitionsRecover(t *testing.T) {
 			t.Fatal(existing.Load(), added.Load(), len(c.pending))
 		}
 	})
+}
+
+type earlyDisconnectReader struct {
+	*readerStub
+	first   *partitionStub
+	offsets chan int64
+}
+
+func (r *earlyDisconnectReader) ConsumePartition(_ string, _ int32, offset int64) (sarama.PartitionConsumer, error) {
+	r.offsets <- offset
+	if r.first != nil {
+		p := r.first
+		r.first = nil
+		return p, nil
+	}
+	return r.pc, nil
+}
+
+func TestBroadcastDisconnectBeforeFirstRecord(t *testing.T) {
+	var (
+		b  = testBus(t)
+		pc = &partitionStub{messages: make(chan *sarama.ConsumerMessage)}
+		r  = &earlyDisconnectReader{
+			readerStub: &readerStub{pc: &partitionStub{messages: make(chan *sarama.ConsumerMessage)}},
+			offsets:    make(chan int64, 2),
+			first:      pc,
+		}
+	)
+	b.client = &boundsClient{b.client.(*clientStub)}
+	b.consumer = r
+	if _, err := b.Subscribe(t.Context(), "paid", func(*eventbus.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	close(pc.messages)
+	for range 2 {
+		select {
+		case offset := <-r.offsets:
+			if offset != 200 {
+				t.Fatalf("expected initial high watermark, got %d", offset)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("partition did not open")
+		}
+	}
+}
+
+func TestPublishCreatesTopicOnce(t *testing.T) {
+	var (
+		b     = testBus(t)
+		admin = &adminStub{}
+	)
+	b.opts.autoCreateTopic = true
+	b.clusterAdmin = admin
+	if err := b.adminConnector.Open(t.Context(), b.life.Context(), func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := b.Publish(t.Context(), "paid", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if admin.calls != 1 || admin.topic != "paid" || admin.validate || len(b.producer.(*producerStub).messages) != 2 {
+		t.Fatal("expected one explicit creation and two sends", admin)
+	}
+}
+
+func TestPublishDisablesBrokerAutoCreation(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	resp := sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), 1).SetController(1)
+	broker.SetHandlerByMap(map[string]sarama.MockResponse{
+		"ApiVersionsRequest": sarama.NewMockApiVersionsResponse(t),
+		"MetadataRequest":    resp,
+	})
+	b := NewEventbus(WithVersion("2.8.0"), WithAddrs(broker.Addr()), WithPrefix(""), WithAutoCreateTopic(false))
+	defer b.Close()
+	if err := b.open(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	broker.SetHandlerByMap(map[string]sarama.MockResponse{
+		"ApiVersionsRequest": sarama.NewMockApiVersionsResponse(t),
+		"MetadataRequest":    sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), 1).SetController(1).SetLeader("paid", 0, 1),
+		"ProduceRequest":     sarama.NewMockProduceResponse(t),
+	})
+	if err := b.Publish(t.Context(), "paid", 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, ex := range broker.History() {
+		if req, ok := ex.Request.(*sarama.MetadataRequest); ok {
+			if len(req.Topics) > 0 {
+				if req.AllowAutoTopicCreation {
+					t.Fatal("metadata request allowed implicit creation")
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("no topic metadata request")
 }

@@ -272,7 +272,10 @@ func (b *Eventbus) doMakeChannel(topic string) string {
 }
 
 func (b *Eventbus) key(kind, topic string) string {
-	prefix := b.opts.prefix
+	prefix := b.opts.streamPrefix
+	if prefix == "" {
+		prefix = b.opts.prefix
+	}
 	if prefix == "" {
 		prefix = defaultPrefix
 	}

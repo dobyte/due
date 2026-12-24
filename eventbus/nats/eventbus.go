@@ -20,6 +20,7 @@ type Eventbus struct {
 	opts     *options
 	life     *driver.Lifetime
 	current  atomic.Pointer[nats.Conn]
+	replay   atomic.Pointer[replayState]
 	restored atomic.Pointer[nats.Conn] // all active subscriptions are on this connection
 	dial     chan struct{}
 	setup    chan struct{}
@@ -45,7 +46,11 @@ func NewEventbus(opts ...Option) *Eventbus {
 		dial: make(chan struct{}, 1), setup: make(chan struct{}, 1),
 		active: make(map[*subscription]*nats.Conn), changed: make(chan struct{}),
 	}
-	_, _ = b.connection(b.life.Context())
+	if o.conn != nil {
+		b.watchReconnects(o.conn)
+	} else {
+		_, _ = b.connection(b.life.Context())
+	}
 	return b
 }
 
@@ -84,6 +89,7 @@ func (b *Eventbus) connection(ctx context.Context) (*nats.Conn, error) {
 		b.retry = time.Now().Add(time.Second)
 		return nil, err
 	}
+	b.watchReconnects(conn)
 	b.current.Store(conn)
 	return conn, nil
 }
@@ -91,9 +97,6 @@ func (b *Eventbus) connection(ctx context.Context) (*nats.Conn, error) {
 // Record the binding only after the server has processed SUB. Keep the old
 // binding during recovery so a publisher cannot race ahead on a new socket.
 func (b *Eventbus) bind(s *subscription, conn *nats.Conn) {
-	if b.opts.conn != nil {
-		return
-	}
 	b.mu.Lock()
 	if conn == nil {
 		delete(b.active, s)
@@ -103,36 +106,47 @@ func (b *Eventbus) bind(s *subscription, conn *nats.Conn) {
 			b.restored.Store(nil)
 		}
 	}
-	close(b.changed)
-	b.changed = make(chan struct{})
+	b.notifyLocked()
 	b.mu.Unlock()
 }
 
-func (b *Eventbus) restoring(conn *nats.Conn, channel string) <-chan struct{} {
+func (b *Eventbus) notifyLocked() {
+	close(b.changed)
+	b.changed = make(chan struct{})
+}
+
+func (b *Eventbus) restoring(conn *nats.Conn, channel string) (<-chan struct{}, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	all := true
+	verified, err := b.replayStatus(conn)
+	all := verified
 	for sub, bound := range b.active {
-		if bound != conn && sub.ctx.Err() == nil {
-			if sub.matches(channel) {
-				return b.changed
+		if sub.ctx.Err() != nil || (bound == conn && verified) {
+			continue
+		}
+		all = false
+		if sub.matches(channel) {
+			if err != nil {
+				return nil, err
 			}
-			all = false
+			return b.changed, nil
 		}
 	}
 	if all {
 		b.restored.Store(conn)
 	}
-	return nil
+	return nil, nil
 }
 
 func (b *Eventbus) waitRestored(ctx context.Context, conn *nats.Conn, channel string) error {
-	if b.opts.conn != nil || b.restored.Load() == conn {
-		return nil
+	if b.restored.Load() == conn {
+		if verified, _ := b.replayStatus(conn); verified {
+			return nil
+		}
 	}
-	changed := b.restoring(conn, channel)
+	changed, err := b.restoring(conn, channel)
 	if changed == nil {
-		return nil
+		return err
 	}
 	wait, cancel := context.WithTimeout(ctx, b.opts.timeout)
 	defer cancel()
@@ -146,10 +160,10 @@ func (b *Eventbus) waitRestored(ctx context.Context, conn *nats.Conn, channel st
 			if conn.IsClosed() {
 				return nats.ErrConnectionClosed
 			}
-			changed = b.restoring(conn, channel)
+			changed, err = b.restoring(conn, channel)
 		}
 	}
-	return nil
+	return err
 }
 
 // Publish creates a new ID for each publish attempt.

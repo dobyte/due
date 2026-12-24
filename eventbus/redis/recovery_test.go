@@ -1009,3 +1009,39 @@ func TestPendingSubscriptionCannotConsumeReclaimedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestIndependentStreamPrefix(t *testing.T) {
+	b, client, _ := testBus(t)
+	var (
+		legacy   = NewEventbus(WithClient(client), WithPrefix(""))
+		isolated = NewEventbus(WithClient(client), WithPrefix(""), WithStreamPrefix("orders"))
+		got      = make(chan string, 2)
+	)
+	defer legacy.Close()
+	defer isolated.Close()
+	if legacy.doMakeStream("paid") != b.doMakeStream("paid") || legacy.doMakeGroupID("paid") != b.doMakeGroupID("paid") {
+		t.Fatal("legacy keys changed")
+	}
+	if isolated.doMakeChannel("paid") != "paid" || isolated.doMakeStream("paid") != "orders:stream:paid" || isolated.doMakeGroupID("paid") != "orders:queue:paid" || isolated.key("dead", "paid") != "orders:dead:paid" {
+		t.Fatal("incorrect isolated keys")
+	}
+	if err := isolated.PublishWithID(t.Context(), "paid", "separate", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.PublishWithID(t.Context(), "paid", "original", 1); err != nil {
+		t.Fatal(err)
+	}
+	for bus, want := range map[*Eventbus]string{b: "original", isolated: "separate"} {
+		if _, err := bus.SubscribeReliable(t.Context(), "paid", func(_ context.Context, e *eventbus.Event) error { got <- e.ID; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case id := <-got:
+			if id != want {
+				t.Fatalf("want %s, got %s", want, id)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing retained event")
+		}
+	}
+}
