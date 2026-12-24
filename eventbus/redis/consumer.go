@@ -184,13 +184,13 @@ func (c *consumer) listen() (bool, error) {
 			return true, err
 		}
 		if msg, ok := reply.(*redis.Message); ok {
-			c.dispatch([]byte(msg.Payload))
+			c.dispatch(msg.Payload)
 		}
 	}
 }
 
-func (c *consumer) dispatch(raw []byte) {
-	event, err := driver.Decode(raw)
+func (c *consumer) dispatch(raw string) {
+	event, err := driver.DecodeString(raw)
 	if err == nil && event.Topic != c.key.topic {
 		log.Errorf("Redis event topic %q does not match subscription %q", event.Topic, c.key.topic)
 		return

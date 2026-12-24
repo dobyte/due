@@ -25,7 +25,8 @@ type Eventbus struct {
 	dial     chan struct{}
 	setup    chan struct{}
 	mu       sync.Mutex
-	active   map[*subscription]*nats.Conn
+	active   map[string]map[*subscription]*nats.Conn // exact subject, or "" for wildcards
+	bindings map[*nats.Conn]int                      // nil counts subscriptions awaiting a new handshake
 	changed  chan struct{}
 	// Only the dial owner changes the cooldown and the last error.
 	retry   time.Time
@@ -44,7 +45,8 @@ func NewEventbus(opts ...Option) *Eventbus {
 	b = &Eventbus{
 		opts: o, life: driver.NewLifetime(context.Background()),
 		dial: make(chan struct{}, 1), setup: make(chan struct{}, 1),
-		active: make(map[*subscription]*nats.Conn), changed: make(chan struct{}),
+		active:   make(map[string]map[*subscription]*nats.Conn),
+		bindings: make(map[*nats.Conn]int), changed: make(chan struct{}),
 	}
 	if o.conn != nil {
 		b.watchReconnects(o.conn)
@@ -96,13 +98,32 @@ func (b *Eventbus) connection(ctx context.Context) (*nats.Conn, error) {
 
 // Record the binding only after the server has processed SUB. Keep the old
 // binding during recovery so a publisher cannot race ahead on a new socket.
-func (b *Eventbus) bind(s *subscription, conn *nats.Conn) {
+func (b *Eventbus) setBinding(s *subscription, conn *nats.Conn, remove bool) {
+	key := s.channel
+	if strings.ContainsAny(key, "*>") {
+		key = ""
+	}
 	b.mu.Lock()
-	if conn == nil {
-		delete(b.active, s)
+	subs := b.active[key]
+	if previous, ok := subs[s]; ok {
+		b.bindings[previous]--
+		if b.bindings[previous] == 0 {
+			delete(b.bindings, previous)
+		}
+	}
+	if remove {
+		delete(subs, s)
+		if len(subs) == 0 {
+			delete(b.active, key)
+		}
 	} else {
-		b.active[s] = conn
-		if b.restored.Load() != conn {
+		if subs == nil {
+			subs = make(map[*subscription]*nats.Conn)
+			b.active[key] = subs
+		}
+		subs[s] = conn
+		b.bindings[conn]++
+		if conn == nil || b.restored.Load() != conn {
 			b.restored.Store(nil)
 		}
 	}
@@ -119,21 +140,23 @@ func (b *Eventbus) restoring(conn *nats.Conn, channel string) (<-chan struct{}, 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	verified, err := b.replayStatus(conn)
-	all := verified
-	for sub, bound := range b.active {
-		if sub.ctx.Err() != nil || (bound == conn && verified) {
-			continue
-		}
-		all = false
-		if sub.matches(channel) {
+	if verified && (len(b.bindings) == 0 || (len(b.bindings) == 1 && b.bindings[conn] > 0)) {
+		b.restored.Store(conn)
+		return nil, nil
+	}
+	for _, key := range [...]string{channel, ""} {
+		for sub, bound := range b.active[key] {
+			if (verified && bound == conn) || sub.ctx.Err() != nil {
+				continue
+			}
+			if key == "" && !sub.matches(channel) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
 			return b.changed, nil
 		}
-	}
-	if all {
-		b.restored.Store(conn)
 	}
 	return nil, nil
 }

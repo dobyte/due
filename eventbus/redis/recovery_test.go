@@ -789,7 +789,7 @@ func TestWrongTopicAndMissingPayload(t *testing.T) {
 	pool := inlinePool{done: make(chan struct{})}
 	task.SetPool(pool)
 	defer task.SetPool(task.NewPool())
-	c.dispatch(raw)
+	c.dispatch(string(raw))
 	if _, err = b.Subscribe(ctx, "a", fn, true); err != nil {
 		t.Fatal(err)
 	}

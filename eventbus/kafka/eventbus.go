@@ -21,7 +21,7 @@ type Eventbus struct {
 	life           *driver.Lifetime
 	connector      driver.Connector
 	adminConnector driver.Connector
-	topics         sync.Map // channel -> *driver.Connector for the first publish
+	topics         topicCache
 	deadConnector  driver.Connector
 	deadProducer   sarama.SyncProducer
 	client         sarama.Client
@@ -46,6 +46,7 @@ func NewEventbus(opts ...Option) *Eventbus {
 	for _, opt := range opts {
 		opt(o)
 	}
+	o.prefix = strings.ReplaceAll(o.prefix, ":", ".")
 	b = &Eventbus{opts: o, life: driver.NewLifetime(o.ctx), consumers: make(map[string]*consumer)}
 	_ = b.open(o.ctx)
 	return b
@@ -133,28 +134,23 @@ func (b *Eventbus) PublishWithID(ctx context.Context, topic, id string, payload 
 }
 
 func (b *Eventbus) send(ctx context.Context, producer sarama.SyncProducer, channel string, raw []byte) error {
-	var topic any
+	var (
+		err   error
+		topic *topicCheck
+	)
 	if b.opts.autoCreateTopic {
-		var ok bool
-		if topic, ok = b.topics.Load(channel); !ok {
-			topic, _ = b.topics.LoadOrStore(channel, &driver.Connector{})
-		}
-		if err := topic.(*driver.Connector).Open(ctx, b.life.Context(), func() error {
-			return b.createTopic(ctx, channel)
-		}); err != nil {
-			if ctx.Err() == nil {
-				b.topics.CompareAndDelete(channel, topic)
-			}
+		topic, err = b.ensureTopic(ctx, channel)
+		if err != nil {
 			return err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, _, err := producer.SendMessage(&sarama.ProducerMessage{Topic: channel, Value: sarama.ByteEncoder(raw)})
+	_, _, err = producer.SendMessage(&sarama.ProducerMessage{Topic: channel, Value: sarama.ByteEncoder(raw)})
 	if topic != nil && errors.Is(err, sarama.ErrUnknownTopicOrPartition) {
 		// A deleted topic needs a fresh check. Do not replay the publish.
-		b.topics.CompareAndDelete(channel, topic)
+		b.topics.entries.CompareAndDelete(channel, topic)
 	}
 	return err
 }
@@ -248,7 +244,7 @@ func (b *Eventbus) subscribe(ctx context.Context, topic string, handler eventbus
 		b.mu.Lock()
 		c = b.consumers[channel]
 		if c == nil {
-			c = newConsumer(b, channel, mode)
+			c = newConsumer(b, topic, mode)
 			b.consumers[channel] = c
 			b.life.Go(func() { c.run(b.doMakeGroupID(topic)) })
 		} else if c.ctx.Err() != nil {
@@ -312,12 +308,12 @@ func (b *Eventbus) doMakeChannel(topic string) string {
 	if b.opts.prefix == "" {
 		return topic
 	}
-	return strings.ReplaceAll(b.opts.prefix, ":", ".") + "." + topic
+	return b.opts.prefix + "." + topic
 }
 
 func (b *Eventbus) doMakeGroupID(topic string) string {
 	if b.opts.prefix == "" {
 		return "due:eventbus:queue:" + topic
 	}
-	return strings.ReplaceAll(b.opts.prefix, ":", ".") + ".queue." + topic
+	return b.opts.prefix + ".queue." + topic
 }

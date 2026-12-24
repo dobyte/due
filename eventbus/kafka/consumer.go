@@ -19,6 +19,7 @@ type consumer struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	channel     string
+	topic       string
 	mode        driver.Mode
 	pending     []*subscription // waiting for activation, guarded by eb.mu
 	ready       chan struct{}
@@ -33,9 +34,13 @@ type consumer struct {
 	idx         uint64
 }
 
-func newConsumer(b *Eventbus, channel string, mode driver.Mode) *consumer {
+func newConsumer(b *Eventbus, topic string, mode driver.Mode) *consumer {
 	ctx, cancel := context.WithCancel(b.life.Context())
-	return &consumer{eb: b, ctx: ctx, cancel: cancel, channel: channel, mode: mode, ready: make(chan struct{}), done: make(chan struct{})}
+	return &consumer{
+		eb: b, ctx: ctx, cancel: cancel,
+		channel: b.doMakeChannel(topic), topic: topic, mode: mode,
+		ready: make(chan struct{}), done: make(chan struct{}),
+	}
 }
 
 func (c *consumer) signal(err error) {
@@ -137,6 +142,84 @@ func (c *consumer) run(groupID string) {
 	}
 }
 
+// Keep a single subscription below Sarama's default of five in-flight requests per broker.
+const partitionOpenLimit = 4
+
+type partitionStart struct {
+	reader sarama.PartitionConsumer
+	offset int64
+}
+
+// Freeze the high watermark across disconnects before the first message.
+func (c *consumer) openPartition(p int32) (partitionStart, error) {
+	offset, err := c.eb.client.GetOffset(c.channel, p, sarama.OffsetNewest)
+	if err != nil {
+		return partitionStart{}, err
+	}
+	if offset < 0 {
+		return partitionStart{}, sarama.ErrOffsetOutOfRange
+	}
+	if err := c.ctx.Err(); err != nil {
+		return partitionStart{}, err
+	}
+	reader, err := c.eb.consumer.ConsumePartition(c.channel, p, offset)
+	return partitionStart{reader: reader, offset: offset}, err
+}
+
+// Each worker owns one result slot at a time. On failure, stop assigning
+// partitions and join the other opens before releasing their readers.
+func (c *consumer) openPartitions(partitions []int32, limit int) ([]partitionStart, error) {
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+		next     int
+		starts   = make([]partitionStart, len(partitions))
+		open     = func() {
+			for c.ctx.Err() == nil {
+				mu.Lock()
+				if next == len(partitions) || firstErr != nil {
+					mu.Unlock()
+					return
+				}
+				var (
+					err error
+					i   = next
+				)
+				next++
+				mu.Unlock()
+
+				starts[i], err = c.openPartition(partitions[i])
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+			}
+		}
+	)
+	for range min(limit, len(partitions)) - 1 {
+		wg.Go(open)
+	}
+	open()
+	wg.Wait()
+	if firstErr == nil {
+		firstErr = c.ctx.Err()
+	}
+	if firstErr != nil {
+		for _, start := range starts {
+			if start.reader != nil {
+				_ = start.reader.Close()
+			}
+		}
+		return nil, firstErr
+	}
+	return starts, nil
+}
+
 func (c *consumer) runBroadcast() {
 	partitions, err := c.eb.consumer.Partitions(c.channel)
 	if err != nil {
@@ -147,39 +230,21 @@ func (c *consumer) runBroadcast() {
 		c.signal(errors.ErrInvalidArgument)
 		return
 	}
+	starts, err := c.openPartitions(partitions, partitionOpenLimit)
+	if err != nil {
+		c.signal(err)
+		return
+	}
 	var (
 		wg      sync.WaitGroup
 		ticker  *time.Ticker
 		readers = make(map[int32]sarama.PartitionConsumer, len(partitions))
-		starts  = make(map[int32]int64, len(partitions))
 	)
-	for _, p := range partitions {
-		if c.ctx.Err() != nil {
-			err = c.ctx.Err()
-		} else {
-			// Freeze the initial high watermark. Reusing OffsetNewest after
-			// an early disconnect would skip records produced during backoff.
-			starts[p], err = c.eb.client.GetOffset(c.channel, p, sarama.OffsetNewest)
-			if err == nil && starts[p] < 0 {
-				err = sarama.ErrOffsetOutOfRange
-			}
-			if err == nil {
-				readers[p], err = c.eb.consumer.ConsumePartition(c.channel, p, starts[p])
-			}
-		}
-		if err != nil {
-			c.signal(err)
-			for _, pc := range readers {
-				if pc != nil {
-					_ = pc.Close()
-				}
-			}
-			return
-		}
-	}
 	c.signal(nil)
-	for p, pc := range readers {
-		wg.Go(func() { c.watchPartition(p, pc, starts[p]) })
+	for i, p := range partitions {
+		start := starts[i]
+		readers[p] = start.reader
+		wg.Go(func() { c.watchPartition(p, start.reader, start.offset) })
 	}
 	defer wg.Wait()
 	ticker = time.NewTicker(30 * time.Second)
@@ -463,7 +528,7 @@ func (c *consumer) subscriptions() []*subscription {
 
 func (c *consumer) dispatch(ctx context.Context, raw []byte) bool {
 	event, err := driver.Decode(raw)
-	if err == nil && c.eb.doMakeChannel(event.Topic) != c.channel {
+	if err == nil && event.Topic != c.topic {
 		err = errors.ErrInvalidMessage
 	}
 	if err != nil {

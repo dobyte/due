@@ -38,15 +38,23 @@ func NewEventbusWithDefaultBalance(balance bool) *Eventbus {
 
 // Publish publishes an event.
 func (eb *Eventbus) Publish(ctx context.Context, topic string, payload any) error {
-	return eb.PublishWithID(ctx, topic, xuuid.UUID(), payload)
+	return eb.publish(ctx, topic, nil, payload)
 }
 
 // PublishWithID preserves the event ID supplied by the publisher.
 func (eb *Eventbus) PublishWithID(ctx context.Context, topic, id string, payload any) error {
+	return eb.publish(ctx, topic, &id, payload)
+}
+
+// A nil ID requests generation only when a consumer exists.
+func (eb *Eventbus) publish(ctx context.Context, topic string, supplied *string, payload any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if id == "" || !utf8.ValidString(id) || topic == "" || !utf8.ValidString(topic) {
+	if topic == "" || !utf8.ValidString(topic) {
+		return errors.ErrInvalidArgument
+	}
+	if supplied != nil && (*supplied == "" || !utf8.ValidString(*supplied)) {
 		return errors.ErrInvalidArgument
 	}
 	eb.rw.RLock()
@@ -58,6 +66,12 @@ func (eb *Eventbus) PublishWithID(ctx context.Context, topic, id string, payload
 	eb.rw.RUnlock()
 	if !ok {
 		return nil
+	}
+	var id string
+	if supplied == nil {
+		id = xuuid.UUID()
+	} else {
+		id = *supplied
 	}
 
 	c.dispatch(&internal.Event{

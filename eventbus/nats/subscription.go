@@ -99,7 +99,7 @@ func (s *subscription) open(parent context.Context) (*nats.Subscription, *nats.M
 		_ = sub.Unsubscribe()
 		return nil, nil, err
 	}
-	s.eb.bind(s, conn)
+	s.eb.setBinding(s, conn, false)
 	return sub, first, nil
 }
 
@@ -153,7 +153,7 @@ func (s *subscription) rejection(conn *nats.Conn, before error) error {
 
 func (s *subscription) run(sub *nats.Subscription, first *nats.Msg) {
 	defer close(s.done)
-	defer s.eb.bind(s, nil)
+	defer s.eb.setBinding(s, nil, true)
 	defer s.cancel()
 	for {
 		err := s.receive(sub, first)
@@ -162,11 +162,7 @@ func (s *subscription) run(sub *nats.Subscription, first *nats.Msg) {
 		}
 		// The same connection can reject a replayed subscription. Keep
 		// matching publishers waiting until a fresh handshake succeeds.
-		s.eb.mu.Lock()
-		s.eb.active[s] = nil
-		s.eb.restored.Store(nil)
-		s.eb.notifyLocked()
-		s.eb.mu.Unlock()
+		s.eb.setBinding(s, nil, false)
 		log.Warnf("NATS subscription %s interrupted: %v", s.channel, err)
 		if s.eb.opts.conn != nil && s.eb.opts.conn.IsClosed() {
 			return

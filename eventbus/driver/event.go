@@ -88,6 +88,22 @@ func Decode(raw []byte) (*eventbus.Event, error) {
 	if err := json.Unmarshal(raw, &e); err != nil {
 		return nil, err
 	}
+	return e.event()
+}
+
+// DecodeString accepts a wire envelope already held as text by the backend.
+func DecodeString(raw string) (*eventbus.Event, error) {
+	if !utf8.ValidString(raw) {
+		return nil, errors.ErrInvalidMessage
+	}
+	var e envelope
+	if err := json.UnmarshalString(raw, &e); err != nil {
+		return nil, err
+	}
+	return e.event()
+}
+
+func (e *envelope) event() (*eventbus.Event, error) {
 	if e.ID == "" || e.Topic == "" || e.Timestamp == 0 || e.Payload == nil {
 		return nil, errors.ErrInvalidMessage
 	}

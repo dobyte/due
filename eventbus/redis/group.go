@@ -13,7 +13,10 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const claimIdle = 5 * time.Second
+const (
+	claimIdle          = 5 * time.Second
+	emptyClaimInterval = 250 * time.Millisecond
+)
 
 // Return codes for ownerScript's renew operation.
 const (
@@ -32,6 +35,7 @@ type groupReader struct {
 	initialID  string // only for a newly created group before successful startup
 	claimRetry time.Time
 	claimDelay time.Duration
+	renewal    *time.Ticker // Used only by the serial delivery loop.
 }
 
 func (c *consumer) watchGroup() {
@@ -182,6 +186,11 @@ func (r *groupReader) claim() ([]redis.XMessage, error) {
 		next = "0-0"
 	}
 	r.cursor = next
+	// A page can be empty even when there are more pending entries to scan.
+	// Throttle only after reaching the end with no work.
+	if next == "0-0" && len(messages) == 0 {
+		r.claimRetry = time.Now().Add(emptyClaimInterval)
+	}
 	return messages, nil
 }
 
@@ -299,7 +308,7 @@ func (r *groupReader) process(msg redis.XMessage) {
 	default:
 		return
 	}
-	event, err := driver.Decode([]byte(raw))
+	event, err := driver.DecodeString(raw)
 	if err == nil && event.Topic != r.key.topic {
 		err = errors.ErrInvalidMessage
 	}
@@ -367,16 +376,18 @@ func (r *groupReader) deadLetter(msg redis.XMessage, raw string) {
 func (r *groupReader) deliver(id string, sub *subscription, event *eventbus.Event) (bool, error) {
 	ctx, cancel := context.WithCancel(sub.ctx)
 	defer cancel()
-	var (
-		done   = driver.StartDelivery(ctx, sub.handler, event, 3)
-		ticker = time.NewTicker(claimIdle / 3)
-	)
-	defer ticker.Stop()
+	if r.renewal == nil {
+		r.renewal = time.NewTicker(claimIdle / 3)
+	} else {
+		r.renewal.Reset(claimIdle / 3)
+	}
+	defer r.renewal.Stop()
+	done := driver.StartDelivery(ctx, sub.handler, event, 3)
 	for {
 		select {
 		case <-ctx.Done():
 			return false, nil
-		case <-ticker.C:
+		case <-r.renewal.C:
 			n, err := r.tryOwner(ctx, id, "renew")
 			if err != nil {
 				// Stop the callback promptly before waiting for the store to recover.
