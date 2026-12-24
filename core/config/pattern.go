@@ -89,7 +89,7 @@ func ValidateFileEntry(entry string) error {
 // is literal; only "*" is supported as a wildcard.
 func MatchFile(files []string, name string) bool {
 	for _, file := range files {
-		if file == name {
+		if file == "*" || file == name {
 			return true
 		}
 

@@ -28,9 +28,8 @@ type Source struct {
 	closed   atomic.Bool  // Whether the source has been closed
 }
 
-// NewSource creates a config source. It builds an etcd config center client from
-// the given options, creating a built-in client when no external client is
-// specified.
+// NewSource creates a config source. With no selected files, it skips client
+// initialization and background work. The caller owns any supplied client.
 func NewSource(opts ...Option) config.Source {
 	o := defaultOptions()
 	for _, opt := range opts {
@@ -55,6 +54,10 @@ func NewSource(opts ...Option) config.Source {
 	}
 	s.opts.path = fmt.Sprintf("/%s/", path)
 
+	if len(o.files) == 0 {
+		return s
+	}
+
 	if o.client == nil {
 		s.builtin = true
 		o.client, s.err = clientv3.New(clientv3.Config{
@@ -74,7 +77,7 @@ func (s *Source) Name() string {
 }
 
 // Load loads configuration items. When the first entry of file is not empty, only that
-// configuration item is loaded; otherwise every configuration item under the base path is loaded.
+// configuration item is loaded; otherwise all selected items under the base path are loaded.
 // Further entries are ignored.
 func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configuration, error) {
 	if s.err != nil {
@@ -105,6 +108,8 @@ func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configurat
 		}
 
 		key += name
+	} else if len(s.opts.files) == 0 {
+		return nil, ctx.Err()
 	} else {
 		opts = append(opts, clientv3.WithPrefix())
 	}
@@ -177,13 +182,8 @@ func (s *Source) parseKV(key, value []byte) *config.Configuration {
 	}
 }
 
-// matchFile reports whether file is selected by the configured file list. When no
-// file is configured, every file is selected.
+// matchFile reports whether file is selected by the configured file list.
 func (s *Source) matchFile(file string) bool {
-	if len(s.opts.files) == 0 {
-		return true
-	}
-
 	return coreconfig.MatchFile(s.opts.files, file)
 }
 
@@ -202,17 +202,7 @@ func (s *Source) Watch(ctx context.Context) (config.Watcher, error) {
 		return nil, errors.ErrClosedConfigSource
 	}
 
-	// Pull the full configuration once to use as the initial watch snapshot and to
-	// record the starting revision of the watch.
-	tctx, cancel := context.WithTimeout(ctx, s.opts.timeout)
-	res, err := s.opts.client.Get(tctx, s.opts.path, clientv3.WithPrefix())
-	cancel()
-	if err != nil {
-		log.Warnf("etcd watch get failed: %v", err)
-		res = nil
-	}
-
-	w := newWatcher(ctx, s, res)
+	w := newWatcher(ctx, s)
 	s.watchers.Store(w, struct{}{})
 
 	// The source may have been closed between the check above and the registration, in which case

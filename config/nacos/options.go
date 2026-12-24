@@ -66,10 +66,7 @@ type options struct {
 	// Group name, defaulting to DEFAULT_GROUP.
 	groupName string
 
-	// List of dataIds to load and listen to, defaulting to empty. When empty, every
-	// configuration under the group is loaded and listened to. An entry without "*" is an
-	// exact dataId; an entry containing "*" is a pattern where "*" matches any sequence of
-	// characters. An explicit load or store of a file outside this list is rejected.
+	// Selected dataIds in the group. An empty list selects nothing.
 	files []string
 
 	// Timeout for requests to the Nacos server, defaulting to 3 seconds.
@@ -168,19 +165,16 @@ func WithGroupName(groupName string) Option {
 	return func(o *options) { o.groupName = groupName }
 }
 
-// WithFiles sets the list of dataIds to load and listen to. When it is empty,
-// every configuration under the group is loaded and listened to.
+// WithFiles selects dataIds in the group for loading, storing and watching.
+// The default list is empty. WithFiles() clears any configured list, selecting
+// no files. Use WithFiles("*") to select all files.
 //
-// An entry is an exact dataId unless it contains "*", in which case it is a
-// pattern where "*" matches any sequence of characters and every other character
-// is literal; only "*" is supported as a wildcard. When the list is not empty, an
-// explicit load or store of a file outside the list is rejected.
+// Entries match literally except for "*", which matches any sequence of characters,
+// including path separators. Empty and duplicate entries are ignored.
+// Explicit loads and stores of files outside the selection are rejected.
 //
-// Exact entries are fetched individually, so the group export shortcut and the
-// md5-based content cache do not apply to them. A list containing a pattern
-// searches the group at start and at every refresh interval, narrowed by the
-// server-side blur pattern of each entry, and only the content of matching items
-// is loaded. Empty and duplicate entries are ignored.
+// Exact lists use point reads. Patterns use group searches and local filtering.
+// Only WithFiles("*") allows a full group export on the first load.
 func WithFiles(files ...string) Option {
 	return func(o *options) { o.files = files }
 }

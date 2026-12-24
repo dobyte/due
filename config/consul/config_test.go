@@ -18,7 +18,7 @@ import (
 )
 
 func init() {
-	source := consul.NewSource(consul.WithMode(config.ReadWrite))
+	source := consul.NewSource(consul.WithMode(config.ReadWrite), consul.WithFiles("*"))
 	config.SetConfigurator(config.NewConfigurator(config.WithSources(source)))
 }
 

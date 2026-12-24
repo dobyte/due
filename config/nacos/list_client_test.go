@@ -585,7 +585,8 @@ func TestSourceLoadUsesSearchContent(t *testing.T) {
 			o.groupName = "test-group"
 			o.openKMS = tt.openKMS
 
-			source := &Source{opts: o}
+			o.files = []string{"*"}
+			source := &Source{patternMode: true, opts: o}
 
 			configs, err := source.Load(context.Background())
 			if err != nil {
@@ -613,7 +614,8 @@ func TestSourceLoadReusesCachedContent(t *testing.T) {
 	o.client = stub
 	o.groupName = "test-group"
 
-	source := &Source{opts: o}
+	o.files = []string{"*"}
+	source := &Source{patternMode: true, opts: o}
 
 	load := func(items ...model.ConfigItem) {
 		t.Helper()
@@ -875,9 +877,11 @@ func TestSearchFailureLogging(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	o.files = []string{"*"}
 	source := &Source{
-		opts: o,
-		ctx:  ctx,
+		patternMode: true,
+		opts:        o,
+		ctx:         ctx,
 	}
 
 	source.applyCatalog(<-source.startScan(), nil)
@@ -1012,7 +1016,7 @@ func TestSourceCloseWaitsForInflightLoad(t *testing.T) {
 // TestSourceCloseStopsWatchers verifies that closing the source stops the registered watchers, so
 // that Next returns instead of blocking forever on a watcher context the caller never cancels.
 func TestSourceCloseStopsWatchers(t *testing.T) {
-	source := NewSource(WithClient(&stubConfigClient{}))
+	source := NewSource(WithClient(&stubConfigClient{}), WithFiles("*"))
 
 	w, err := source.Watch(context.Background())
 	if err != nil {
@@ -1170,7 +1174,8 @@ func TestSourceLoadWithExport(t *testing.T) {
 	o.groupName = "test-group"
 	o.timeout = time.Second
 
-	source := &Source{}
+	o.files = []string{"*"}
+	source := &Source{patternMode: true}
 	source.opts = o
 	source.cache = make(map[string]cachedItem)
 

@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/dobyte/due/v2/config"
 	"github.com/dobyte/due/v2/errors"
@@ -15,7 +16,8 @@ func TestMatchFile(t *testing.T) {
 		value string
 		want  bool
 	}{
-		{name: "no files", files: nil, value: "config.json", want: true},
+		{name: "no files", files: nil, value: "config.json", want: false},
+		{name: "all", files: []string{"*"}, value: "gateway/config.json", want: true},
 		{name: "exact", files: []string{"config.json"}, value: "config.json", want: true},
 		{name: "exact mismatch", files: []string{"config.json"}, value: "gate.json", want: false},
 		{name: "pattern", files: []string{"gateway/*.yaml"}, value: "gateway/gate.yaml", want: true},
@@ -70,5 +72,35 @@ func TestClosedSourceRejectsLoadAndStore(t *testing.T) {
 
 	if err := s.Store(context.Background(), "config.json", []byte(`{}`)); !errors.Is(err, errors.ErrClosedConfigSource) {
 		t.Fatalf("expect ErrClosedConfigSource from Store, actual: %v", err)
+	}
+}
+
+func TestEmptyFileSelection(t *testing.T) {
+	s := NewSource(WithMode(config.ReadWrite)).(*Source)
+	if s.opts.client != nil {
+		t.Fatal("created a client for an empty file list")
+	}
+	defer s.Close()
+	if got, err := s.Load(t.Context()); err != nil || len(got) != 0 {
+		t.Fatalf("Load() = %v, %v", got, err)
+	}
+	if _, err := s.Load(t.Context(), "config.json"); !errors.Is(err, errors.ErrFileNotConfigured) {
+		t.Fatalf("explicit Load error = %v", err)
+	}
+	if err := s.Store(t.Context(), "config.json", []byte("changed")); !errors.Is(err, errors.ErrFileNotConfigured) {
+		t.Fatalf("Store error = %v", err)
+	}
+
+	watchCtx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	w, err := s.Watch(watchCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Next(); !errors.Is(err, context.Canceled) && !errors.Is(err, errors.ErrWatcherStopped) {
+		t.Fatalf("Next error = %v", err)
 	}
 }

@@ -513,12 +513,16 @@ shutdownMaxWaitTime = "0s"
 [config]
     # 文件配置
     [config.file]
+        # 默认不启用任何文件，使用 ["*"] 启用全部文件
+        files = []
         # 配置文件或配置目录路径
         path = "./config"
         # 读写模式。可选：read-only | write-only | read-write，默认为read-only
         mode = "read-only"
     # etcd配置中心
     [config.etcd]
+        # 默认不启用任何文件，使用 ["*"] 启用全部文件
+        files = []
         # 客户端连接地址，默认为["127.0.0.1:2379"]
         addrs = ["127.0.0.1:2379"]
         # 客户端拨号超时时间，支持单位：纳秒（ns）、微秒（us | µs）、毫秒（ms）、秒（s）、分（m）、小时（h）、天（d）。默认为5s
@@ -535,6 +539,8 @@ shutdownMaxWaitTime = "0s"
         timeout = "3s"
     # consul配置中心
     [config.consul]
+        # 默认不启用任何文件，使用 ["*"] 启用全部文件
+        files = []
         # 客户端连接地址
         addr = "127.0.0.1:8500"
         # 路径。默认为config
@@ -543,6 +549,8 @@ shutdownMaxWaitTime = "0s"
         mode = "read-only"
     # nacos配置中心
     [config.nacos]
+        # 默认不启用任何文件，使用 ["*"] 启用全部文件
+        files = []
         # 读写模式。可选：read-only | write-only | read-write，默认为read-only
         mode = "read-only"
         # 服务器地址 [scheme://]ip:port[/nacos]。默认为["http://127.0.0.1:8848/nacos"]

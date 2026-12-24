@@ -71,7 +71,7 @@ func TestConfiguratorQueryBeforeWatch(t *testing.T) {
 				var (
 					calls  atomic.Int32
 					client = &changeClient{stubConfigClient: &stubConfigClient{page: catalog(tc.initial), searchErr: tc.loadErr}, current: tc.initial}
-					source = &delayedWatchSource{Source: newWatchTestSource(t, WithClient(client)), resume: make(chan struct{})}
+					source = &delayedWatchSource{Source: newWatchTestSource(t, WithClient(client), WithFiles("*")), resume: make(chan struct{})}
 					cfg    = config.NewConfigurator(config.WithSources(source))
 				)
 				defer cfg.Close()

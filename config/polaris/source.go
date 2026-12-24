@@ -57,10 +57,8 @@ type Source struct {
 	subscribed     sync.Map           // Config files that have registered a change listener
 }
 
-// NewSource creates a config source. It builds a Polaris config center client from
-// the options and starts the config listen and refresh goroutines. When an
-// external SDK context is supplied it takes precedence, and the caller is
-// responsible for destroying it.
+// NewSource creates a config source. With no selected files, it skips client
+// initialization and background work. The caller owns any supplied client.
 func NewSource(opts ...Option) config.Source {
 	o := defaultOptions()
 	for _, opt := range opts {
@@ -76,6 +74,10 @@ func NewSource(opts ...Option) config.Source {
 	s := &Source{}
 	s.opts = o
 	s.ctx, s.cancel = context.WithCancel(o.ctx)
+	if len(o.files) == 0 {
+		return s
+	}
+
 	s.versions = make(map[string]uint64)
 	s.chListen = make(chan string)
 	s.chCancel = make(chan string)
@@ -104,7 +106,7 @@ func (s *Source) Name() string {
 // Load loads configuration items.
 //
 // When the first entry of file is not empty it loads only that item; otherwise it loads every
-// published item under the group. Further entries are ignored.
+// selected published item under the group. Further entries are ignored.
 func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configuration, error) {
 	if s.err != nil {
 		return nil, s.err
@@ -136,6 +138,10 @@ func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configurat
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+
+	if len(s.opts.files) == 0 {
+		return nil, nil
 	}
 
 	// A fixed file list does not need the group listing, so the files can be loaded directly. This
@@ -329,13 +335,8 @@ func (s *Source) createOrUpdateConfigFile(file, content string) error {
 	return s.configClient.UpdateConfigFile(s.opts.namespace, s.opts.group, file, content)
 }
 
-// matchFile reports whether file is selected by the configured file list. When no
-// file is configured, every file is selected.
+// matchFile reports whether file is selected by the configured file list.
 func (s *Source) matchFile(file string) bool {
-	if len(s.opts.files) == 0 {
-		return true
-	}
-
 	return coreconfig.MatchFile(s.opts.files, file)
 }
 

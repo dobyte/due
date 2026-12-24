@@ -648,6 +648,7 @@ NodeLinker 按 UID 和服务组跟踪在途查询和绑定变更，收到新绑�
 
 `config` 是独立的业务配置中心，支持 File、etcd、Consul、Nacos、Polaris Source，以及 Get/Set/Match/Watch/Load/Store：
 
+- 各业务配置源默认不启用任何文件。省略 `files` 或清单为空时，批量读取返回空结果，指定文件读写受清单限制，监听不产生事件。需要全量时使用 `files = ["*"]` 或 `WithFiles("*")`。框架启动配置 `etc` 仍读取启动路径下的配置文件。
 - 初始加载按 source 参数顺序，同名配置后加载者覆盖前者；同名 Source 保留首个实例。
 - Watch 以新事件合并当前视图，不是持续按静态 source 优先级重算；同名内容可能由后到事件覆盖。
 - Set 修改内存；Store 才尝试写源，仍受读写模式限制。

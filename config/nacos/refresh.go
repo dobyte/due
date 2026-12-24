@@ -103,7 +103,7 @@ type catalogResult struct {
 // At most one scan runs per worker. Only discovery touches the SDK here.
 // The buffered result lets Close join a non-cancellable search after refresh exits.
 func (s *Source) startScan() <-chan catalogResult {
-	if s.ctx.Err() != nil || len(s.opts.files) > 0 && !s.patternMode {
+	if s.ctx.Err() != nil || !s.patternMode {
 		return nil
 	}
 	result := make(chan catalogResult, 1)
@@ -135,7 +135,7 @@ func (s *Source) refreshDirty(changed map[string]struct{}) {
 		}
 		// A delayed callback or Store can revive a file whose listener was
 		// just canceled. Re-register before the point read even if listing is down.
-		if len(s.opts.files) == 0 || s.matchFile(file) {
+		if s.matchFile(file) {
 			s.reconcileItem(model.ConfigItem{DataId: file}, watchers, true)
 		}
 	}

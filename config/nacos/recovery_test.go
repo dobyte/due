@@ -1,6 +1,7 @@
 package nacos
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -36,7 +37,7 @@ func TestExportDigestAndKMS(t *testing.T) {
 		c = &snapshotStub{stubConfigClient: &stubConfigClient{page: &model.ConfigPage{
 			TotalCount: 1, PagesAvailable: 1, PageNumber: 1, PageItems: []model.ConfigItem{{DataId: "app.json", Md5: util.Md5("fetched")}},
 		}}}
-		s = &Source{opts: &options{client: c}}
+		s = &Source{opts: &options{client: c, files: []string{"*"}}, patternMode: true}
 	)
 	for range 2 {
 		configs, err := s.Load(t.Context())
@@ -66,7 +67,7 @@ func TestExportDigestAndKMS(t *testing.T) {
 func TestSnapshotPolicy(t *testing.T) {
 	var (
 		stub   = &stubConfigClient{}
-		source = newWatchTestSource(t, WithGroupName(""), WithClient(stub), WithCacheDir(t.TempDir()))
+		source = newWatchTestSource(t, WithGroupName(""), WithClient(stub), WithCacheDir(t.TempDir()), WithFiles("*"))
 		opts   = *source.opts
 		o      = &opts
 		dir    = filepath.Join(o.cacheDir, "config")
@@ -133,7 +134,10 @@ func TestPublicNamespaceAliases(t *testing.T) {
 		page := catalog("fetched")
 		page.PageItems[0].Tenant = pair[1]
 		page.PageItems[0].Group = defaultGroupName
-		s := &Source{opts: &options{client: &stubConfigClient{page: page}, namespaceId: pair[0]}}
+		s := &Source{
+			opts:        &options{client: &stubConfigClient{page: page}, namespaceId: pair[0], files: []string{"*"}},
+			patternMode: true,
+		}
 		if got, err := s.Load(t.Context()); err != nil || len(got) != 1 {
 			t.Fatalf("public namespace %q: %v, %v", pair, got, err)
 		}
@@ -154,8 +158,8 @@ func TestV3ScopeMismatchRejectsWholePage(t *testing.T) {
 	defer server.Close()
 	var (
 		stub   = &stubConfigClient{}
-		client = NewListConfigClient(stub, WithUrls(server.URL), WithNamespaceId("prod"))
-		s      = newWatchTestSource(t, WithClient(client), WithGroupName("game"), WithNamespaceId("prod"))
+		client = NewListConfigClient(stub, WithUrls(server.URL), WithNamespaceId("prod"), WithFiles("*"))
+		s      = newWatchTestSource(t, WithClient(client), WithGroupName("game"), WithNamespaceId("prod"), WithFiles("*"))
 	)
 	defer s.Close()
 	if got, err := s.Load(t.Context()); err == nil || len(got) > 0 {
@@ -231,7 +235,7 @@ func TestReconcileStartupDelayedCallbackAndDelete(t *testing.T) {
 func TestWriteOnlyNoReadOrListen(t *testing.T) {
 	var (
 		c = &stubConfigClient{}
-		s = NewSource(WithClient(c), WithMode(config.WriteOnly))
+		s = NewSource(WithClient(c), WithMode(config.WriteOnly), WithFiles("*"))
 	)
 	defer s.Close()
 	if _, err := s.Load(t.Context()); !errors.Is(err, errors.ErrNoOperationPermission) {
@@ -255,7 +259,7 @@ func TestIncompleteCatalogKeepsLastState(t *testing.T) {
 			item = model.ConfigItem{DataId: "app.json", Md5: util.Md5(c.current)}
 		)
 		c.page = &model.ConfigPage{PageNumber: 1, PagesAvailable: 1, TotalCount: 1, PageItems: []model.ConfigItem{item}}
-		s := NewSource(WithClient(c)).(*Source)
+		s := NewSource(WithClient(c), WithFiles("*")).(*Source)
 		cfg := config.NewConfigurator(config.WithSources(s))
 		defer cfg.Close()
 		synctest.Wait()
@@ -333,7 +337,7 @@ func TestInitialLoadFailureRecoversThroughWatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var (
 			c   = &changeClient{stubConfigClient: &stubConfigClient{searchErr: errors.New("unavailable")}, current: `{"value":"recovered"}`}
-			s   = NewSource(WithClient(c)).(*Source)
+			s   = NewSource(WithClient(c), WithFiles("*")).(*Source)
 			cfg = config.NewConfigurator(config.WithSources(s))
 		)
 		defer cfg.Close()
@@ -374,7 +378,7 @@ func TestPageDriftPreservesLiveFile(t *testing.T) {
 			}
 			return page, nil
 		}
-		source := newWatchTestSource(t, WithClient(client))
+		source := newWatchTestSource(t, WithClient(client), WithFiles("*"))
 		cfg := config.NewConfigurator(config.WithSources(source))
 		defer cfg.Close()
 		synctest.Wait()
@@ -437,5 +441,41 @@ func TestLoginFailureBackoffAndRecovery(t *testing.T) {
 	client.lastRefresh -= 90
 	if _, err := client.getAccessToken(); err != nil || logins.Load() != 3 {
 		t.Fatalf("ttl refresh: %d, %v", logins.Load(), err)
+	}
+}
+
+func TestEmptyFileSelection(t *testing.T) {
+	var (
+		client      = &snapshotStub{stubConfigClient: &stubConfigClient{}}
+		ctx, cancel = context.WithCancel(t.Context())
+		s           = NewSource(WithMode(config.ReadWrite), WithClient(client), WithContext(ctx))
+	)
+	defer cancel()
+	defer s.Close()
+	if got, err := s.Load(t.Context()); err != nil || len(got) != 0 {
+		t.Fatalf("Load() = %v, %v", got, err)
+	}
+	if _, err := s.Load(t.Context(), "config.json"); !errors.Is(err, errors.ErrFileNotConfigured) {
+		t.Fatalf("explicit Load error = %v", err)
+	}
+	if err := s.Store(t.Context(), "config.json", []byte("changed")); !errors.Is(err, errors.ErrFileNotConfigured) {
+		t.Fatalf("Store error = %v", err)
+	}
+
+	watchCtx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	w, err := s.Watch(watchCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, err := w.Next(); !errors.Is(err, context.Canceled) && !errors.Is(err, errors.ErrWatcherStopped) {
+		t.Fatalf("Next error = %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if client.exports != 0 || client.calls.Load()+client.getCalls.Load()+client.listenCalls.Load() != 0 {
+		t.Fatal("empty selection accessed Nacos")
 	}
 }

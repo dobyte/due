@@ -29,7 +29,7 @@ func init() {
 	path = flag.String(dueEtcArgName, path)
 	globalConfigurator = coreconfig.NewConfigurator(
 		coreconfig.WithLogger(logger{}),
-		coreconfig.WithSources(corefile.NewSource(path, coreconfig.ReadOnly)),
+		coreconfig.WithSources(corefile.NewSource(path, coreconfig.ReadOnly, "*")),
 	)
 }
 

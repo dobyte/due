@@ -102,7 +102,7 @@ func TestDeletionProbesDoNotBlockOrOverwriteUpdates(t *testing.T) {
 		var (
 			restored string
 			client   = &slowDeletionClient{stubConfigClient: &stubConfigClient{}, app: "{\"a\":1}", first: make(chan string, 1)}
-			source   = newWatchTestSource(t, WithClient(client))
+			source   = newWatchTestSource(t, WithClient(client), WithFiles("*"))
 			cfg      = config.NewConfigurator(config.WithSources(source))
 		)
 		defer cfg.Close()
@@ -400,7 +400,7 @@ func TestNewWatcherSkipsOlderRead(t *testing.T) {
 				content = ""
 			}
 			client := &delayedFileClient{stubConfigClient: &stubConfigClient{getContent: content, page: catalog(content)}, blocked: "app.json", release: make(chan struct{})}
-			s := newWatchTestSource(t, WithClient(client))
+			s := newWatchTestSource(t, WithClient(client), WithFiles("*"))
 			defer s.Close()
 			if missing {
 				ctx = s.WithWatchSnapshot(ctx, initial)

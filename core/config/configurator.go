@@ -58,7 +58,7 @@ type Configurator interface {
 	Watch(cb WatchCallbackFunc, names ...string)
 	// Load loads the configurations of the named source and returns them without applying them to
 	// the value store. Only the first non-empty file is loaded; omitting file or passing an empty
-	// string loads every file of the source, and any further entries are ignored.
+	// string loads all files selected by the source, and any further entries are ignored.
 	Load(ctx context.Context, source string, file ...string) ([]*Configuration, error)
 	// Store saves content as file under the named source, merging it with the existing config unless
 	// override is true. An empty file reports [errors.ErrInvalidFilePath].
@@ -1120,7 +1120,7 @@ func (c *defaultConfigurator) Watch(cb WatchCallbackFunc, names ...string) {
 }
 
 // Load loads the configurations of the named source. Only the first non-empty file is loaded;
-// omitting file or passing an empty string loads every file of the source, and any further entries
+// omitting file or passing an empty string loads all files selected by the source, and any further entries
 // are ignored. It reports [errors.ErrClosedConfigurator] once the configurator has been closed.
 func (c *defaultConfigurator) Load(ctx context.Context, source string, file ...string) ([]*Configuration, error) {
 	c.opsMu.RLock()

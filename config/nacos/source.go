@@ -76,10 +76,8 @@ type Source struct {
 	cache        map[string]cachedItem // Content cache of the last full load, keyed by dataId
 }
 
-// NewSource creates a config source. It builds a Nacos config center client from
-// the options and starts the refresh worker for readable sources. When an
-// external client is supplied it takes precedence, and the caller is responsible
-// for closing it.
+// NewSource creates a config source. With no selected files, it skips client
+// initialization and background work. The caller owns any supplied client.
 func NewSource(opts ...Option) config.Source {
 	o := defaultOptions()
 	for _, opt := range opts {
@@ -104,6 +102,12 @@ func NewSource(opts ...Option) config.Source {
 	}
 
 	s.ctx, s.cancel = context.WithCancel(o.ctx)
+	if len(o.files) == 0 {
+		// Without a refresh worker, source cancellation still has to stop watchers.
+		context.AfterFunc(s.ctx, s.stopWatchers)
+		return s
+	}
+
 	s.listening = make(map[string]struct{})
 	s.wake = make(chan struct{}, 1)
 	s.rescan = make(chan struct{}, 1)
@@ -135,19 +139,11 @@ func (s *Source) WriteOnly() bool { return s.opts.mode == config.WriteOnly }
 // worker. The worker reconciles each new watcher against its startup snapshot.
 func (s *Source) ReconcilesOnWatch() bool { return true }
 
-// Load loads configuration items.
-//
-// When the first entry of file is not empty it loads only that item, which must be among the
-// configured files when a fixed file list is set; otherwise it loads the fixed file list when one
-// is configured, or pages through and loads every item under the group. Further entries are
-// ignored. On the very first full load (cache empty) Load asks the client to export all contents
-// in one shot if supported, so N GetConfig calls are replaced by a single ZIP download. Later full
-// loads keep the md5-reuse shortcut.
-//
-// A configured file entry may contain the "*" wildcard. In that case Load searches the group,
-// narrowed by the server-side blur pattern of each entry, keeps only the matching items and never
-// uses the export shortcut, so that the content of unmatched configurations is not loaded into
-// memory.
+// Load loads the first requested dataId, or all selected items if the first
+// argument is empty or omitted. An empty selection returns no items.
+// Exact lists use point reads. Patterns use server-side searches followed by
+// local filtering. WithFiles("*") also permits a group export on a cold cache
+// when KMS is disabled.
 func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configuration, error) {
 	if s.err != nil {
 		return nil, s.err
@@ -173,7 +169,7 @@ func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configurat
 
 		// A configured file list also constrains an explicit load, so that this source only exposes
 		// the configurations it is configured to load and listen to.
-		if len(s.opts.files) > 0 && !s.matchFile(file[0]) {
+		if !s.matchFile(file[0]) {
 			return nil, errors.ErrFileNotConfigured
 		}
 
@@ -185,16 +181,20 @@ func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configurat
 		return []*config.Configuration{configuration}, nil
 	}
 
+	if len(s.opts.files) == 0 {
+		return nil, nil
+	}
+
 	var (
 		items    []model.ConfigItem
 		exported map[string]string
 		err      error
-		fixed    = len(s.opts.files) > 0 && !s.patternMode
+		fixed    = !s.patternMode
 	)
 	if fixed {
 		items = s.fixedItems()
 	} else {
-		if len(s.opts.files) == 0 && !s.opts.openKMS && s.cacheIsEmpty() {
+		if s.allFiles() && !s.opts.openKMS && s.cacheIsEmpty() {
 			if ec, ok := s.opts.client.(exportClient); ok {
 				exported, _ = ec.Export(s.opts.groupName)
 			}
@@ -245,6 +245,11 @@ func (s *Source) matchFile(dataId string) bool {
 	return coreconfig.MatchFile(s.opts.files, dataId)
 }
 
+// allFiles reports whether the list explicitly requests a full group scan.
+func (s *Source) allFiles() bool {
+	return len(s.opts.files) == 1 && s.opts.files[0] == "*"
+}
+
 // fixedItems converts an exact file list into config list items, so that loading reuses the same
 // per-item logic as a full group load. The items carry no md5, so the content of every listed
 // dataId is fetched and the export shortcut is skipped. Wildcard entries are handled separately.
@@ -260,14 +265,10 @@ func (s *Source) fixedItems() []model.ConfigItem {
 	return items
 }
 
-// discover returns the config list items selected by the configured files. A group with no file
-// list yields every item. With a pattern list the candidate set is narrowed by one server-side blur
-// pattern per entry and then filtered by the configured files; exact entries are appended when the
-// search does not return them. The result is deduplicated and sorted by dataId.
+// discover filters server-side search results and adds missing exact entries.
+// The result is deduplicated and sorted by dataId.
 func (s *Source) discover(ctx context.Context) ([]model.ConfigItem, error) {
 	var (
-		terms = s.searchTerms()
-		full  = len(terms) == 0
 		items = make([]model.ConfigItem, 0)
 		seen  = make(map[string]struct{})
 	)
@@ -278,7 +279,7 @@ func (s *Source) discover(ctx context.Context) ([]model.ConfigItem, error) {
 			if _, ok := seen[item.DataId]; ok {
 				continue
 			}
-			if len(s.opts.files) > 0 && !s.matchFile(item.DataId) {
+			if !s.matchFile(item.DataId) {
 				continue
 			}
 
@@ -287,17 +288,9 @@ func (s *Source) discover(ctx context.Context) ([]model.ConfigItem, error) {
 		}
 	}
 
-	// The whole group is scanned when no pattern is configured; otherwise every pattern narrows the
-	// server-side search, which keeps the candidate set small.
-	if full {
-		if err := s.eachSearchPage(ctx, "", collect); err != nil {
+	for _, term := range s.searchTerms() {
+		if err := s.eachSearchPage(ctx, term, collect); err != nil {
 			return nil, err
-		}
-	} else {
-		for _, term := range terms {
-			if err := s.eachSearchPage(ctx, term, collect); err != nil {
-				return nil, err
-			}
 		}
 	}
 
@@ -324,9 +317,13 @@ func (s *Source) discover(ctx context.Context) ([]model.ConfigItem, error) {
 
 // searchTerms returns the deduplicated wildcard entries of the configured files. Nacos matches the
 // dataId of a blur search as a pattern in which "*" is the wildcard, so the entry itself is sent to
-// the server instead of a literal keyword. It returns nil when no pattern is configured, in which
-// case the caller scans the whole group once.
+// the server instead of a literal keyword. A standalone "*" uses the empty dataId to list
+// the whole group once.
 func (s *Source) searchTerms() []string {
+	if s.allFiles() {
+		return []string{""}
+	}
+
 	var (
 		seen  = make(map[string]struct{}, len(s.opts.files))
 		terms = make([]string, 0, len(s.opts.files))
@@ -551,8 +548,8 @@ type exportClient interface {
 // Store stores a configuration item.
 //
 // It supports only the write-only and read-write modes. After a successful
-// publish the server pushes the change to every registered watcher. When a file
-// list is configured, only a file selected by it can be stored.
+// publish the server pushes the change to every registered watcher. Only files
+// selected by the file list can be stored.
 func (s *Source) Store(ctx context.Context, file string, content []byte) error {
 	if s.err != nil {
 		return s.err
@@ -575,7 +572,7 @@ func (s *Source) Store(ctx context.Context, file string, content []byte) error {
 
 	// A configured file list also constrains an explicit store, so that this source only writes the
 	// configurations it is configured to manage.
-	if len(s.opts.files) > 0 && !s.matchFile(file) {
+	if !s.matchFile(file) {
 		return errors.ErrFileNotConfigured
 	}
 
