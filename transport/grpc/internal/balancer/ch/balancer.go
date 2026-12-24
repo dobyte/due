@@ -25,13 +25,14 @@ var _ balancer.Balancer = &Balancer{}
 // It maintains a hash ring so that requests with the same key are always routed to the same
 // sub-connection.
 type Balancer struct {
-	cc       balancer.ClientConn
-	opts     balancer.BuildOptions
-	subConns map[balancer.SubConn]backend.Route
-	scStates map[balancer.SubConn]connectivity.State
-	cse      balancer.ConnectivityStateEvaluator
-	picker   balancer.Picker
-	mu       sync.Mutex
+	cc         balancer.ClientConn
+	opts       balancer.BuildOptions
+	subConns   map[balancer.SubConn]backend.Route
+	scStates   map[balancer.SubConn]connectivity.State
+	reconciler backend.Reconciler
+	cse        balancer.ConnectivityStateEvaluator
+	picker     balancer.Picker
+	mu         sync.Mutex
 }
 
 // UpdateClientConnState updates the client connection state.
@@ -42,7 +43,7 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	backend.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
+	b.reconciler.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
 	b.publishPicker()
 
 	return nil
@@ -161,6 +162,7 @@ func (b *Balancer) Close() {
 
 	b.subConns = nil
 	b.scStates = nil
+	b.reconciler = backend.Reconciler{}
 	b.picker = nil
 }
 
@@ -255,6 +257,11 @@ func sortedPoints(members []*hashSubConn, capacity int) []ringNode {
 // Only sort new members. Merge backwards into the spare capacity of the
 // sorted delta so concurrent calls can keep using the previous ring.
 func (p *Picker) mergeRing(old *Picker, ready []*hashSubConn) *consistentRing {
+	// With a steep shrink, scanning every old point costs more than
+	// sorting the small surviving set, whose hashes are already cached.
+	if len(old.members) > 8*len(p.members) {
+		return newConsistentRing(ready)
+	}
 	added := ready[:0]
 	for _, m := range ready {
 		if old.members[m.sc] != m {
@@ -262,14 +269,38 @@ func (p *Picker) mergeRing(old *Picker, ready []*hashSubConn) *consistentRing {
 		}
 	}
 	var (
-		delta   = sortedPoints(added, len(p.members))
-		nodes   = delta[:cap(delta)]
-		out     = len(nodes)
-		removed = len(old.members)+len(added) != len(p.members)
+		retired    *hashSubConn
+		departures map[*hashSubConn]struct{}
+		delta      = sortedPoints(added, len(p.members))
+		nodes      = delta[:cap(delta)]
+		out        = len(nodes)
+		removed    = len(old.members) + len(added) - len(p.members)
 	)
+	// Resolve the SubConn interface once per member. A replacement on
+	// the same SubConn retires the old member, including its ring points.
+	if removed > 1 {
+		departures = make(map[*hashSubConn]struct{}, removed)
+	}
+	if removed > 0 {
+		for sc, m := range old.members {
+			if p.members[sc] == m {
+				continue
+			}
+			if removed == 1 {
+				retired = m
+				break
+			}
+			departures[m] = struct{}{}
+		}
+	}
 	for _, node := range slices.Backward(old.ring.nodes) {
-		if removed && p.members[node.member.sc] != node.member {
+		if node.member == retired {
 			continue
+		}
+		if departures != nil {
+			if _, ok := departures[node.member]; ok {
+				continue
+			}
 		}
 		for len(delta) > 0 && comparePoint(delta[len(delta)-1], node) > 0 {
 			out--

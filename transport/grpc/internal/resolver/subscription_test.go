@@ -165,3 +165,75 @@ func TestRefreshOnlyChangedTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestRefreshIndexesTargetsAndRetries(t *testing.T) {
+	var (
+		s       resolver.Subscriptions
+		reads   [3]int
+		cc      = &countingConn{reject: true}
+		changed = resolver.Updates{"a": {}}
+	)
+	for i, name := range []string{"a", "b", "c"} {
+		conn := &countingConn{}
+		if i == 1 {
+			conn = cc
+		}
+		watch := s.Watch(name, conn, func() *grpcresolver.State {
+			reads[i]++
+			return nil
+		})
+		t.Cleanup(watch.Close)
+	}
+	cc.reject = false
+	s.Refresh(changed)
+	s.Refresh(changed)
+	s.Refresh(nil)
+	if reads != [3]int{3, 2, 1} || cc.calls != 2 {
+		t.Fatalf("unexpected target reads %v, retry deliveries %d", reads, cc.calls)
+	}
+}
+
+type rejectingConn struct {
+	countingConn
+	duringReject func()
+}
+
+func (c *rejectingConn) UpdateState(state grpcresolver.State) error {
+	if f := c.duringReject; f != nil {
+		c.duringReject = nil
+		c.calls++
+		f()
+		return balancer.ErrBadResolverState
+	}
+	return c.countingConn.UpdateState(state)
+}
+
+func TestRefreshDuringRejectionAndClose(t *testing.T) {
+	var (
+		s     resolver.Subscriptions
+		reads int
+		cc    = &rejectingConn{duringReject: func() { s.Refresh(nil) }}
+		keys  = resolver.Updates{"svc": {}}
+	)
+	watch := s.Watch("svc", cc, func() *grpcresolver.State {
+		reads++
+		if reads > 2 {
+			return &grpcresolver.State{Addresses: []grpcresolver.Address{{Addr: "host:1"}}}
+		}
+		return nil
+	})
+	if cc.calls != 2 {
+		t.Fatalf("refresh racing a rejected update was lost, calls %d", cc.calls)
+	}
+	cc.duringReject = func() {
+		var wg sync.WaitGroup
+		wg.Go(func() { s.Refresh(keys) })
+		wg.Go(watch.Close)
+		wg.Wait()
+	}
+	s.Refresh(keys)
+	s.Refresh(keys)
+	if reads != 3 || cc.calls != 3 {
+		t.Fatalf("closed subscription still active, reads %d, calls %d", reads, cc.calls)
+	}
+}

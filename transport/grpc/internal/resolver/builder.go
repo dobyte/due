@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -31,6 +32,16 @@ func Authority(target resolver.Target) string {
 // InstanceAddress filters malformed registry entries before tier selection.
 // Custom endpoint schemes remain valid, except for the other Due transport.
 func InstanceAddress(raw string) (string, bool) {
+	// Due emits numeric addresses with an optional is_secure query. Only
+	// bypass URL parsing for an unambiguous IPv4 address and valid port.
+	if target, ok := strings.CutPrefix(raw, "grpc://"); ok && len(target) > 0 && target[0] >= '0' && target[0] <= '9' {
+		addr, query, hasQuery := strings.Cut(target, "?")
+		if !hasQuery || query == "is_secure=false" || query == "is_secure=true" {
+			if ap, err := netip.ParseAddrPort(addr); err == nil && ap.Addr().Is4() && ap.Port() != 0 {
+				return addr, true
+			}
+		}
+	}
 	// Routing needs only scheme and host. Avoid decoding the query map.
 	ep, err := url.Parse(raw)
 	if err != nil {

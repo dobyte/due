@@ -13,14 +13,18 @@ import (
 // Subscriptions tracks each connection separately, including overlapping
 // connections to the same service or instance during reconnects.
 type Subscriptions struct {
-	active sync.Map // *subscription -> struct{}
+	// One lock protects membership and delivery scheduling, never gRPC calls.
+	mu         sync.Mutex
+	byTarget   map[string]map[*subscription]struct{}
+	retry      map[*subscription]struct{}
+	generation uint64
 }
 
 type subscription struct {
 	owner   *Subscriptions
 	cc      resolver.ClientConn
 	current func() *resolver.State
-	mu      sync.Mutex
+	target  string
 	sending bool
 	dirty   bool
 	closed  bool
@@ -31,9 +35,17 @@ type subscription struct {
 
 // Watch registers before reading the first snapshot. The initial sender
 // also drains any changes that arrive while gRPC is processing that read.
-func (s *Subscriptions) Watch(cc resolver.ClientConn, current func() *resolver.State) resolver.Resolver {
-	r := &subscription{owner: s, cc: cc, current: current, sending: true}
-	s.active.Store(r, struct{}{})
+func (s *Subscriptions) Watch(target string, cc resolver.ClientConn, current func() *resolver.State) resolver.Resolver {
+	r := &subscription{owner: s, target: target, cc: cc, current: current, sending: true}
+	s.mu.Lock()
+	if s.byTarget == nil {
+		s.byTarget = make(map[string]map[*subscription]struct{})
+	}
+	if s.byTarget[target] == nil {
+		s.byTarget[target] = make(map[*subscription]struct{})
+	}
+	s.byTarget[target][r] = struct{}{}
+	s.mu.Unlock()
 	r.send()
 	return r
 }
@@ -45,32 +57,46 @@ func Fixed(cc resolver.ClientConn, addr string) resolver.Resolver {
 	return r
 }
 
-// Refresh invalidates current reads. Concurrent notifications coalesce and
-// always re-read the builder's latest snapshot instead of replaying an old one.
-func (s *Subscriptions) Refresh() {
-	s.active.Range(func(key, _ any) bool {
-		r := key.(*subscription)
-		r.mu.Lock()
-		if r.closed {
-			r.mu.Unlock()
-			return true
-		}
+// Refresh schedules only changed targets and rejected deliveries. An update
+// racing a rejected callback advances generation before the retry is indexed.
+func (s *Subscriptions) Refresh(keys Updates) {
+	batch := make([]*subscription, 0, 4)
+	s.mu.Lock()
+	s.generation++
+	schedule := func(r *subscription) {
 		if r.sending {
 			r.dirty = true
-			r.mu.Unlock()
-			return true
+			return
 		}
 		r.sending = true
-		r.mu.Unlock()
+		batch = append(batch, r)
+	}
+	for key := range keys {
+		for r := range s.byTarget[key] {
+			schedule(r)
+		}
+	}
+	for r := range s.retry {
+		if !r.sending {
+			schedule(r)
+		}
+	}
+	clear(s.retry)
+	s.mu.Unlock()
+	for _, r := range batch {
 		r.send()
-		return true
-	})
+	}
 }
 
 // Only one sender per connection calls gRPC, with no locks held across
 // callbacks. Marking the sender idle and checking dirty must be atomic.
 func (r *subscription) send() {
-	for {
+	s := r.owner
+	s.mu.Lock()
+	for !r.closed {
+		r.dirty = false
+		generation := s.generation
+		s.mu.Unlock()
 		var addresses []resolver.Address
 		if current := r.current(); current != nil {
 			addresses = current.Addresses
@@ -82,15 +108,19 @@ func (r *subscription) send() {
 			r.last = addresses
 		}
 
-		r.mu.Lock()
-		if r.closed || !r.dirty {
-			r.sending = false
-			r.mu.Unlock()
-			return
+		s.mu.Lock()
+		if !r.dirty && (r.delivered || generation == s.generation) {
+			break
 		}
-		r.dirty = false
-		r.mu.Unlock()
 	}
+	r.sending = false
+	if !r.closed && !r.delivered {
+		if s.retry == nil {
+			s.retry = make(map[*subscription]struct{})
+		}
+		s.retry[r] = struct{}{}
+	}
+	s.mu.Unlock()
 }
 
 // States are immutable. Most targets keep the same slice across updates.
@@ -107,10 +137,16 @@ func (r *subscription) Close() {
 	if r.owner == nil {
 		return
 	}
-	r.mu.Lock()
+	s := r.owner
+	s.mu.Lock()
 	r.closed = true
-	r.mu.Unlock()
-	r.owner.active.Delete(r)
+	delete(s.retry, r)
+	group := s.byTarget[r.target]
+	delete(group, r)
+	if len(group) == 0 {
+		delete(s.byTarget, r.target)
+	}
+	s.mu.Unlock()
 }
 
 func (r *subscription) updateState(state resolver.State) bool {

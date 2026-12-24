@@ -16,7 +16,7 @@ const scheme = "direct"
 // It supports both direct://address and direct://instance_ID forms.
 type Builder struct {
 	rw            sync.RWMutex
-	states        map[string]*resolver.State
+	states        iresolver.Table
 	subscriptions iresolver.Subscriptions
 }
 
@@ -24,7 +24,7 @@ var _ resolver.Builder = &Builder{}
 
 // NewBuilder returns a new builder for the direct connection resolver.
 func NewBuilder() *Builder {
-	return &Builder{states: make(map[string]*resolver.State)}
+	return &Builder{states: make(iresolver.Table)}
 }
 
 // Build builds a resolver.
@@ -36,9 +36,9 @@ func (b *Builder) Build(target resolver.Target, cc resolver.ClientConn, opts res
 		return iresolver.Fixed(cc, target.URL.Host), nil
 	}
 
-	return b.subscriptions.Watch(cc, func() *resolver.State {
+	return b.subscriptions.Watch(target.URL.Host, cc, func() *resolver.State {
 		b.rw.RLock()
-		state := b.states[target.URL.Host]
+		state := b.states.State(target.URL.Host)
 		b.rw.RUnlock()
 		return state
 	}), nil
@@ -64,36 +64,8 @@ func (b *Builder) UpdateStates(instances []*registry.ServiceInstance) {
 }
 
 func (b *Builder) UpdateParsed(instances []iresolver.Instance, changes iresolver.Changes) {
-	n := len(changes.IDs)
-	if changes.Full {
-		n = len(instances)
-	} else if n == 0 {
-		b.subscriptions.Refresh()
-		return
-	}
-	states := make(map[string]*resolver.State, n)
-	for _, instance := range instances {
-		if instance.Address == "" {
-			continue
-		}
-		if _, ok := changes.IDs[instance.ID]; !changes.Full && !ok {
-			continue
-		}
-		state := states[instance.ID]
-		if state == nil {
-			state = &resolver.State{}
-			states[instance.ID] = state
-		}
-		state.Addresses = append(state.Addresses, resolver.Address{Addr: instance.Address})
-	}
-
 	b.rw.Lock()
-	if changes.Full {
-		b.states = states
-	} else {
-		iresolver.Apply(b.states, states, changes.IDs)
-	}
+	keys := b.states.Reconcile(instances, changes, false)
 	b.rw.Unlock()
-
-	b.subscriptions.Refresh()
+	b.subscriptions.Refresh(keys)
 }

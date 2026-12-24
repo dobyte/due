@@ -132,7 +132,7 @@ func TestPickerConcurrentSafe(t *testing.T) {
 			count atomic.Int64
 			first = &mockSubConn{}
 			p     = newPicker([]*weightedSubConn{
-				{sc: first, weight: weight},
+				{sc: first, weight: uint32(weight)},
 				{sc: &mockSubConn{}, weight: 1},
 			})
 		)
@@ -219,6 +219,7 @@ func TestCycleMatchesSmoothPicker(t *testing.T) {
 		{[]int{9, 6, 3}, 6},
 		{[]int{1, 4, 2, 3}, 10},
 		{[]int{70000, 20000, 10000}, 10},
+		{[]int{1024, 1}, 1025},
 		{[]int{maxCycle - 1, 1}, maxCycle},
 		{[]int{maxCycle, 1}, 0},
 	} {
@@ -230,7 +231,7 @@ func TestCycleMatchesSmoothPicker(t *testing.T) {
 		)
 		for i, w := range weights {
 			total += w
-			entries[i] = &weightedSubConn{sc: &mockSubConn{}, weight: w}
+			entries[i] = &weightedSubConn{sc: &mockSubConn{}, weight: uint32(w)}
 		}
 		p := newPicker(entries)
 		for i := range 3 * maxCycle {

@@ -210,8 +210,13 @@ func TestMergeMatchesFullRing(t *testing.T) {
 		initial = []*hashSubConn{b, c, d}
 		old     = picker(initial)
 	)
+	large := slices.Clone(initial)
+	for i := range 16 {
+		large = append(large, &hashSubConn{sc: &mockSubConn{}, key: strconv.Itoa(i)})
+	}
 	old.ring = newConsistentRing(initial)
-	for _, entries := range [][]*hashSubConn{{a, b, c, d}, {a, c, d}, {b, replacement, d}, {d, b, a, c}, {a, b}} {
+	for _, entries := range [][]*hashSubConn{{a, b, c, d}, {a, c, d}, {b, replacement, d}, {d, b, a, c},
+		large, large[2:], large, {a, b, replacement, d}, large, {a, b}} {
 		var (
 			saved = slices.Clone(old.ring.nodes)
 			next  = picker(entries)
@@ -225,5 +230,37 @@ func TestMergeMatchesFullRing(t *testing.T) {
 			t.Fatal("incremental points differ from full sort")
 		}
 		old = next
+	}
+}
+
+func BenchmarkMergeDepartures(b *testing.B) {
+	const n = 256
+	var (
+		members = make([]*hashSubConn, n)
+		old     = &Picker{members: make(map[balancer.SubConn]*hashSubConn, n)}
+	)
+	for i := range members {
+		key := strconv.Itoa(i)
+		members[i] = &hashSubConn{sc: &mockSubConn{}, key: key, hashes: virtualHashes(key)}
+		old.members[members[i].sc] = members[i]
+	}
+	old.ring = newConsistentRing(members)
+	for _, removed := range []int{1, 2, 6, 128, 254} {
+		b.Run(strconv.Itoa(removed), func(b *testing.B) {
+			var (
+				ready = members[removed:]
+				next  = &Picker{members: make(map[balancer.SubConn]*hashSubConn, len(ready))}
+			)
+			for _, m := range ready {
+				next.members[m.sc] = m
+			}
+			if !slices.Equal(next.mergeRing(old, ready).nodes, newConsistentRing(ready).nodes) {
+				b.Fatal("merged ring differs from a full rebuild")
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				next.mergeRing(old, ready)
+			}
+		})
 	}
 }

@@ -62,9 +62,17 @@ func ReadyCount(states map[balancer.SubConn]connectivity.State) int {
 	return n
 }
 
+// Reconciler owns temporary storage under its balancer's lock. Large
+// snapshots still process all endpoints but do not set a permanent high-water mark.
+type Reconciler struct {
+	pending map[string]resolver.Endpoint
+}
+
+const maxCachedEndpoints = 512
+
 // Sync keeps one SubConn and one picker entry per logical backend. The
 // caller serializes changes to the connection and connectivity maps.
-func Sync(
+func (r *Reconciler) Sync(
 	state resolver.State,
 	cc balancer.ClientConn,
 	conns map[balancer.SubConn]Route,
@@ -72,7 +80,27 @@ func Sync(
 	cse *balancer.ConnectivityStateEvaluator,
 ) {
 	state = TransportState(state)
-	pending := make(map[string]resolver.Endpoint, max(len(state.Endpoints), len(state.Addresses)))
+	var (
+		n       = len(state.Endpoints)
+		pending = r.pending
+	)
+	if n == 0 {
+		n = len(state.Addresses)
+	}
+	switch {
+	case n == 0:
+		r.pending = nil
+		pending = nil
+	case n > maxCachedEndpoints:
+		pending = make(map[string]resolver.Endpoint, n)
+	default:
+		if pending == nil {
+			pending = make(map[string]resolver.Endpoint, n)
+			r.pending = pending
+		}
+		// Release borrowed slices even when a SubConn cannot be created.
+		defer clear(pending)
+	}
 	add := func(ep resolver.Endpoint) {
 		if len(ep.Addresses) == 0 {
 			return
@@ -94,7 +122,12 @@ func Sync(
 	}
 	for sc, route := range conns {
 		if ep, ok := pending[route.Key]; ok {
-			if !slices.Equal(route.Endpoint.Addresses, ep.Addresses) {
+			delete(pending, route.Key)
+			if slices.Equal(route.Endpoint.Addresses, ep.Addresses) {
+				if route.Endpoint.Attributes == ep.Attributes {
+					continue
+				}
+			} else {
 				if !slices.EqualFunc(route.Endpoint.Addresses, ep.Addresses, sameTransport) {
 					// Even a pure reorder can make grpc-go drain a healthy
 					// transport. Apply the new priority on its next dial.
@@ -107,7 +140,6 @@ func Sync(
 			}
 			route.Endpoint.Attributes = ep.Attributes
 			conns[sc] = route
-			delete(pending, route.Key)
 			continue
 		}
 		cse.RecordTransition(states[sc], connectivity.Shutdown)

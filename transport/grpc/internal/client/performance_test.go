@@ -4,6 +4,7 @@ import (
 	"context"
 	"hash/maphash"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,12 +88,17 @@ func BenchmarkSnapshot(b *testing.B) {
 		}
 	}
 	builder.updateInstances(list)
-	for _, mode := range []string{"Unchanged", "OneWeight"} {
+	for _, mode := range []string{"Unchanged", "OneWeight", "Swap", "Reverse"} {
 		b.Run(mode, func(b *testing.B) {
 			cc.calls = 0
 			for b.Loop() {
-				if mode == "OneWeight" {
+				switch mode {
+				case "OneWeight":
 					list[0].Weight = 3 - list[0].Weight
+				case "Swap":
+					list[0], list[1] = list[1], list[0]
+				case "Reverse":
+					slices.Reverse(list)
 				}
 				builder.updateInstances(list)
 			}
@@ -155,5 +161,65 @@ func TestCachedAliasReplacesShutdown(t *testing.T) {
 	}
 	if again, err := b.Build(base); err != nil || fresh != again {
 		t.Fatal("replacement not shared", err)
+	}
+}
+
+func BenchmarkSnapshotInstanceLimit(b *testing.B) {
+	for _, n := range []int{4096, 4097, 8192} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			builder, err := NewBuilder(b.Context(), &Options{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { builder.Close() })
+			list := make([]*registry.ServiceInstance, n)
+			for i := range list {
+				name := "svc" + strconv.Itoa(i)
+				list[i] = &registry.ServiceInstance{ID: name, State: cluster.Work.String(), Services: []string{name}, Endpoint: "grpc://127.0.0.1:" + strconv.Itoa(10001+i) + "?is_secure=false"}
+			}
+			builder.updateInstances(list)
+			b.ReportAllocs()
+			for b.Loop() {
+				builder.updateInstances(list)
+			}
+		})
+	}
+}
+
+func BenchmarkSnapshotFieldChanges(b *testing.B) {
+	for _, mode := range []string{"State", "Weight"} {
+		b.Run(mode, func(b *testing.B) {
+			var (
+				builder, err = NewBuilder(b.Context(), &Options{})
+				list         = make([]*registry.ServiceInstance, 1024)
+				state        = cluster.Busy.String()
+				other        = cluster.Work.String()
+			)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { builder.Close() })
+			for i := range list {
+				list[i] = &registry.ServiceInstance{
+					ID: strconv.Itoa(i), Services: []string{"shared"}, State: other, Weight: 1,
+					Endpoint: "grpc://127.0.0.1:" + strconv.Itoa(10001+i),
+				}
+			}
+			builder.updateInstances(list)
+			b.ReportAllocs()
+			for b.Loop() {
+				if mode == "Weight" {
+					for _, s := range list {
+						s.Weight = 3 - s.Weight
+					}
+				} else {
+					for _, s := range list {
+						s.State = state
+					}
+					state, other = other, state
+				}
+				builder.updateInstances(list)
+			}
+		})
 	}
 }

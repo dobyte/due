@@ -1,22 +1,38 @@
 package resolver
 
 import (
+	"iter"
 	"slices"
 	"strings"
 
 	"github.com/dobyte/due/transport/grpc/v2/internal/balancer/backend"
 	"github.com/dobyte/due/v2/registry"
 	"google.golang.org/grpc/attributes"
-	"google.golang.org/grpc/resolver"
 )
 
 // Bound the extra history independently of the active resolver state.
-// Larger lists still route normally through a full rebuild.
+// Overflow rows still participate in ordered comparison against live routes.
 const (
 	maxInstances = 4096
 	maxServices  = 16384
 	maxTextBytes = 1 << 20
 )
+
+// Attributes are immutable. Share only the common weights, without
+// growing a cache for arbitrary registry values.
+var commonWeights = func() (weights [16]*attributes.Attributes) {
+	for i := range weights {
+		weights[i] = attributes.New(backend.WeightAttrKey, uint32(i+1))
+	}
+	return weights
+}()
+
+func weightAttributes(weight uint32) *attributes.Attributes {
+	if weight >= 1 && weight <= uint32(len(commonWeights)) {
+		return commonWeights[weight-1]
+	}
+	return attributes.New(backend.WeightAttrKey, weight)
+}
 
 // Instance is a projection of just the routing fields. The address and
 // immutable weight attributes are shared across targets.
@@ -34,50 +50,70 @@ type Instance struct {
 // its mutable slice or any registry-owned service list.
 type Snapshot struct {
 	rows      []Instance
+	overflow  bool
 	endpoints map[string]string
 }
 
+// Overflow records live for just this update. The position preserves order
+// even if a single record in the middle exceeds the service or text budget.
+type overflowRow struct {
+	position int
+	row      Instance
+}
+
 type Changes struct {
+	overflow []overflowRow
 	Full     bool
 	IDs      map[string]struct{}
 	Services map[string]struct{}
 }
 
-// Apply replaces only affected entries. Caller holds the builder's write lock.
-func Apply(states, next map[string]*resolver.State, keys map[string]struct{}) {
-	for key := range keys {
-		if state := next[key]; state != nil {
-			states[key] = state
-		} else {
-			delete(states, key)
+// instances joins the retained and transient portions without copying the
+// entire prefix when one row spills. The builders consume both synchronously.
+func (c Changes) instances(rows []Instance) iter.Seq[*Instance] {
+	return func(yield func(*Instance) bool) {
+		extra := c.overflow
+		for i := range rows {
+			row := &rows[i]
+			if len(extra) > 0 && extra[0].position == i {
+				row = &extra[0].row
+				extra = extra[1:]
+			}
+			if !yield(row) {
+				return
+			}
+		}
+		for i := range extra {
+			if !yield(&extra[i].row) {
+				return
+			}
 		}
 	}
 }
 
-func cacheable(list []*registry.ServiceInstance) bool {
-	if len(list) > maxInstances {
+// A budget is charged only for retained rows. Oversized records bypass
+// history without evicting smaller records later in the same snapshot.
+type budget struct {
+	names int
+	text  int
+}
+
+func (b *budget) admit(s *registry.ServiceInstance) bool {
+	if s == nil {
+		return true
+	}
+	if len(s.Services) > maxServices-b.names {
 		return false
 	}
-	var (
-		names int
-		size  int
-	)
-	for _, s := range list {
-		if s == nil {
-			continue
-		}
-		names += len(s.Services)
-		if names > maxServices {
-			return false
-		}
-		size += len(s.ID) + len(s.Endpoint) + len(s.State)
-		for _, name := range s.Services {
-			size += len(name)
-		}
-		if size > maxTextBytes {
-			return false
-		}
+	size := len(s.ID) + len(s.Endpoint) + len(s.State)
+	for _, name := range s.Services {
+		size += len(name)
 	}
+	if size > maxTextBytes-b.text {
+		return false
+	}
+	b.names += len(s.Services)
+	b.text += size
 	return true
 }
 
@@ -95,18 +131,22 @@ func ParseInstances(list []*registry.ServiceInstance) []Instance {
 		rows      = make([]Instance, len(list))
 	)
 	for i, item := range list {
-		rows[i] = project(item, addresses, false)
+		rows[i] = project(item, addresses, nil, false)
 	}
 	return rows
 }
 
-func project(s *registry.ServiceInstance, addresses map[string]string, retain bool) Instance {
+// Look in both caches, but never add an overflow endpoint to retained history.
+func project(s *registry.ServiceInstance, addresses, fallback map[string]string, retain bool) Instance {
 	if s == nil {
 		return Instance{}
 	}
 	address, ok := addresses[s.Endpoint]
 	if !ok {
-		address, _ = InstanceAddress(s.Endpoint)
+		address, ok = fallback[s.Endpoint]
+		if !ok {
+			address, _ = InstanceAddress(s.Endpoint)
+		}
 		addresses[s.Endpoint] = address
 	}
 	r := Instance{
@@ -128,43 +168,87 @@ func project(s *registry.ServiceInstance, addresses map[string]string, retain bo
 		}
 	}
 	if r.Address != "" && len(r.Services) > 0 {
-		r.Weight = attributes.New(backend.WeightAttrKey, r.weight)
+		r.Weight = weightAttributes(r.weight)
 	}
 	return r
 }
 
-// Update compares records in registry order. A moved or removed row
-// invalidates both sides, including duplicate IDs and shared services.
-func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes) {
-	if !cacheable(list) {
-		*s = Snapshot{}
-		return ParseInstances(list), Changes{Full: true}
+// Reuse only fields owned by the previous snapshot. A moved instance may
+// also have changed state or weight, even when its identity is unchanged.
+func (r Instance) refresh(item *registry.ServiceInstance, addresses, transient map[string]string) Instance {
+	if item == nil {
+		return Instance{}
 	}
+	if r.ID != item.ID || r.endpoint != item.Endpoint || !slices.Equal(r.Services, item.Services) {
+		return project(item, addresses, transient, true)
+	}
+	if r.State != item.State {
+		r.State = strings.Clone(item.State)
+	}
+	if weight := uint32(max(1, item.Weight)); r.weight != weight {
+		r.weight = weight
+		if r.Address != "" && len(r.Services) > 0 {
+			r.Weight = weightAttributes(weight)
+		}
+	}
+	return r
+}
+
+type identity struct{ id, endpoint string }
+
+// Update reuses positional matches first. On moves, look up an immutable
+// projection by identity and verify every field before reusing it. Duplicate
+// identities can miss the cache but never change multiplicity or order.
+func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes) {
 	var (
-		old     = s.rows
-		next    = old
-		changes = Changes{Full: old == nil}
-		resize  = len(old) != len(list)
-		reindex = resize || changes.Full
+		limit     budget
+		moved     map[identity]Instance
+		transient map[string]string
+		old       = s.rows
+		n         = min(len(list), maxInstances)
+		changes   = Changes{Full: old == nil || s.overflow}
+		resize    = len(old) != n
+		reindex   = resize || old == nil
+		next      = old
 	)
 	if reindex {
-		next = make([]Instance, len(list))
+		next = make([]Instance, n)
 	}
-	if changes.Full {
-		s.endpoints = make(map[string]string, len(list))
-	}
-	// Preserve a common suffix on insertion/removal even when indices shift.
-	if resize {
-		for len(list) > 0 && len(old) > 0 && old[len(old)-1].matches(list[len(list)-1]) {
+	// On an insertion or removal, preserve an unchanged suffix without
+	// indexing shifted rows. Charge it to the same retention budget.
+	if resize && !changes.Full && len(list) == n {
+		for len(old) > 0 && len(list) > 0 {
+			item := list[len(list)-1]
+			if !old[len(old)-1].matches(item) || !limit.admit(item) {
+				break
+			}
 			next[len(list)-1] = old[len(old)-1]
 			old = old[:len(old)-1]
 			list = list[:len(list)-1]
 		}
 	}
+	if s.endpoints == nil {
+		s.endpoints = make(map[string]string, n)
+	}
 	for i, item := range list {
 		var before Instance
 		if i < len(old) {
 			before = old[i]
+		}
+		if i >= n || !limit.admit(item) {
+			if transient == nil {
+				changes.Full = true
+				// The tail always spills. Cap the hint for large batches of duplicate endpoints.
+				transient = make(map[string]string, min(maxInstances, max(0, len(list)-n)))
+				changes.overflow = make([]overflowRow, 0, max(1, len(list)-n))
+			}
+			if i < n {
+				next[i] = Instance{}
+				reindex = true
+			}
+			row := project(item, transient, s.endpoints, false)
+			changes.overflow = append(changes.overflow, overflowRow{position: i, row: row})
+			continue
 		}
 		if before.matches(item) {
 			if resize {
@@ -172,26 +256,63 @@ func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes
 			}
 			continue
 		}
-		next[i] = project(item, s.endpoints, true)
-		if !changes.Full {
-			changes.mark(before, next[i])
+		previous := before
+		if item != nil && (before.ID != item.ID || before.endpoint != item.Endpoint) {
+			if moved == nil && i < len(old) {
+				moved = movedRows(old, list)
+				if len(moved) > len(old)/2 {
+					changes.Full = true
+				}
+			}
+			if moved != nil {
+				previous = moved[identity{item.ID, item.Endpoint}]
+			}
 		}
-		if before.endpoint != next[i].endpoint {
+		after := previous.refresh(item, s.endpoints, transient)
+		if !changes.Full {
+			changes.mark(before, after)
+		}
+		if before.endpoint != after.endpoint {
 			reindex = true
 		}
+		next[i] = after
 	}
-	for _, removed := range old[min(len(list), len(old)):] {
-		changes.mark(removed, Instance{})
+	if !changes.Full {
+		for _, removed := range old[min(len(list), len(old)):] {
+			changes.mark(removed, Instance{})
+		}
 	}
 	if reindex {
-		// Drop retired endpoints and any borrowed keys used during parsing.
 		clear(s.endpoints)
 		for _, row := range next {
 			s.endpoints[row.endpoint] = row.Address
 		}
 	}
 	s.rows = next
+	s.overflow = len(changes.overflow) > 0
 	return next, changes
+}
+
+// Only index displaced identities. A swap in a large list should not require
+// a second copy of the whole cache. Size large permutations in advance.
+func movedRows(old []Instance, list []*registry.ServiceInstance) map[identity]Instance {
+	displaced := func(i int) bool {
+		return i >= len(list) || list[i] == nil || old[i].ID != list[i].ID || old[i].endpoint != list[i].Endpoint
+	}
+	var count int
+	for i := range old {
+		if displaced(i) {
+			count++
+		}
+	}
+	moved := make(map[identity]Instance, count)
+	for i := range old {
+		if displaced(i) {
+			r := old[i]
+			moved[identity{r.ID, r.endpoint}] = r
+		}
+	}
+	return moved
 }
 
 func (c *Changes) mark(a, b Instance) {

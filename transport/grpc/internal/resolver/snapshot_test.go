@@ -1,6 +1,7 @@
 package resolver_test
 
 import (
+	"math/rand/v2"
 	"net/url"
 	"slices"
 	"testing"
@@ -71,10 +72,24 @@ func TestIncrementalMatchesFullUpdate(t *testing.T) {
 			update(nil, c, a, nil)
 			update()
 			large := make([]*registry.ServiceInstance, 4097)
-			large[2000] = b
+			large[2000], large[4096] = b, c
+			update(large...)
+			large[4096] = a
 			update(large...)
 			update(c)
 			update()
+			// Exercise reorders, duplicate identities, empty slots, insertions and removals.
+			var (
+				rng       = rand.New(rand.NewPCG(1, 2))
+				duplicate = *b
+				list      = []*registry.ServiceInstance{nil, a, b, c, b, &duplicate, nil, c}
+			)
+			duplicate.Weight = 7
+			for range 200 {
+				rng.Shuffle(len(list), func(i, j int) { list[i], list[j] = list[j], list[i] })
+				b.Weight = rng.IntN(4)
+				update(list[:rng.IntN(len(list)+1)]...)
+			}
 		})
 	}
 }

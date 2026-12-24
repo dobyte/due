@@ -82,6 +82,7 @@ func TestEndpointUpdates(t *testing.T) {
 			}
 			state.Endpoints[0].Addresses = []resolver.Address{{Addr: "backup"}, {Addr: "a"}}
 			update(state)
+			update(state) // An identical refresh must preserve the deferred reorder.
 			if len(cc.created) != 2 || multi.closed {
 				t.Fatal("address reorder replaced the connection")
 			}
@@ -209,23 +210,24 @@ func TestNonComparableMetadata(t *testing.T) {
 
 func TestSyncOwnsAndReusesAddressCopies(t *testing.T) {
 	var (
-		cse    balancer.ConnectivityStateEvaluator
-		cc     = &channel{}
-		routes = make(map[balancer.SubConn]backend.Route)
-		states = make(map[balancer.SubConn]connectivity.State)
-		input  = resolver.State{Addresses: []resolver.Address{{Addr: "a"}}}
+		reconciler backend.Reconciler
+		cse        balancer.ConnectivityStateEvaluator
+		cc         = &channel{}
+		routes     = make(map[balancer.SubConn]backend.Route)
+		states     = make(map[balancer.SubConn]connectivity.State)
+		input      = resolver.State{Addresses: []resolver.Address{{Addr: "a"}}}
 	)
-	backend.Sync(input, cc, routes, states, &cse)
+	reconciler.Sync(input, cc, routes, states, &cse)
 	var (
 		sc       = cc.created[0]
 		original = routes[sc].Endpoint.Addresses
 	)
-	backend.Sync(input, cc, routes, states, &cse)
+	reconciler.Sync(input, cc, routes, states, &cse)
 	if &original[0] != &routes[sc].Endpoint.Addresses[0] {
 		t.Fatal("replaced identical address slice")
 	}
 	input.Addresses[0].BalancerAttributes = attributes.New(wrr.WeightAttrKey, uint32(2))
-	backend.Sync(input, cc, routes, states, &cse)
+	reconciler.Sync(input, cc, routes, states, &cse)
 	if original[0].BalancerAttributes != nil || routes[sc].Endpoint.Addresses[0].BalancerAttributes == nil {
 		t.Fatal("lost new weight or mutated original state")
 	}
@@ -233,5 +235,39 @@ func TestSyncOwnsAndReusesAddressCopies(t *testing.T) {
 	sc.addresses[0].Addr = "transport"
 	if routes[sc].Endpoint.Addresses[0].Addr != "a" || original[0].Addr != "a" {
 		t.Fatal("borrowed caller or transport slice")
+	}
+}
+
+type failingChannel struct {
+	channel
+	reject bool
+}
+
+func (c *failingChannel) NewSubConn(addrs []resolver.Address, opts balancer.NewSubConnOptions) (balancer.SubConn, error) {
+	if c.reject {
+		return nil, errors.ErrNotFoundEndpoint
+	}
+	return c.channel.NewSubConn(addrs, opts)
+}
+
+func TestFailedSubConnIsNotReplayed(t *testing.T) {
+	for _, builder := range []balancer.Builder{&random.Builder{}, &wrr.Builder{}, &ch.Builder{}} {
+		t.Run(builder.Name(), func(t *testing.T) {
+			var (
+				cc = &failingChannel{reject: true}
+				lb = builder.Build(cc, balancer.BuildOptions{})
+			)
+			defer lb.Close()
+			for _, addr := range []string{"failed", "live", "live"} {
+				state := resolver.State{Addresses: []resolver.Address{{Addr: addr}, {Addr: addr}}}
+				if err := lb.UpdateClientConnState(balancer.ClientConnState{ResolverState: state}); err != nil {
+					t.Fatal(err)
+				}
+				cc.reject = false
+			}
+			if len(cc.created) != 1 || cc.created[0].addresses[0].Addr != "live" {
+				t.Fatal("stale endpoint or duplicate connection after failed creation")
+			}
+		})
 	}
 }

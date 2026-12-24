@@ -16,13 +16,14 @@ var _ balancer.Balancer = &Balancer{}
 //
 // It picks a ready sub-connection at random to handle a request.
 type Balancer struct {
-	cc       balancer.ClientConn
-	opts     balancer.BuildOptions
-	subConns map[balancer.SubConn]backend.Route
-	scStates map[balancer.SubConn]connectivity.State
-	cse      balancer.ConnectivityStateEvaluator
-	picker   balancer.Picker
-	mu       sync.Mutex
+	cc         balancer.ClientConn
+	opts       balancer.BuildOptions
+	subConns   map[balancer.SubConn]backend.Route
+	scStates   map[balancer.SubConn]connectivity.State
+	reconciler backend.Reconciler
+	cse        balancer.ConnectivityStateEvaluator
+	picker     balancer.Picker
+	mu         sync.Mutex
 }
 
 // UpdateClientConnState updates the client connection state.
@@ -33,7 +34,7 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	backend.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
+	b.reconciler.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
 	b.publishPicker()
 
 	return nil
@@ -132,6 +133,7 @@ func (b *Balancer) Close() {
 
 	b.subConns = nil
 	b.scStates = nil
+	b.reconciler = backend.Reconciler{}
 	b.picker = nil
 }
 

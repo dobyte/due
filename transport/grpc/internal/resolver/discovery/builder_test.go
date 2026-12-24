@@ -48,8 +48,8 @@ func addrWeight(addr resolver.Address) uint32 {
 func snapshotStates(b *Builder) map[string][]string {
 	b.rw.RLock()
 	result := make(map[string][]string, len(b.states))
-	for service, state := range b.states {
-		result[service] = stateAddrs(state)
+	for service := range b.states {
+		result[service] = stateAddrs(b.states.State(service))
 	}
 	b.rw.RUnlock()
 	return result
@@ -208,7 +208,7 @@ func TestUpdateStates_WeightPreserved(t *testing.T) {
 			})
 
 			b.rw.RLock()
-			state := b.states["foo"]
+			state := b.states.State("foo")
 			b.rw.RUnlock()
 
 			if state == nil {
@@ -224,5 +224,30 @@ func TestUpdateStates_WeightPreserved(t *testing.T) {
 				t.Errorf("weight mismatch: got %d, want %d", w, tt.wantWeight)
 			}
 		})
+	}
+}
+
+func TestLowerPriorityChangesPreservePublishedState(t *testing.T) {
+	var (
+		b      = NewBuilder()
+		a      = makeInstance("a", "busy", "grpc://a:1", 1, "svc")
+		better = makeInstance("b", "work", "grpc://b:1", 2, "svc")
+		list   = []*registry.ServiceInstance{a, better}
+	)
+	b.UpdateStates(list)
+	old := b.states.State("svc")
+	a.Weight = 7
+	a.Endpoint = "grpc://a:2"
+	b.UpdateStates(list)
+	if old == nil || b.states.State("svc") != old {
+		t.Fatal("lower tier replaced the published state")
+	}
+	b.UpdateStates(list[:1])
+	current := b.states.State("svc")
+	if current == nil || len(current.Addresses) != 1 || current.Addresses[0].Addr != "a:2" || addrWeight(current.Addresses[0]) != 7 {
+		t.Fatalf("stale fallback state %v", current)
+	}
+	if len(old.Addresses) != 1 || old.Addresses[0].Addr != "b:1" || addrWeight(old.Addresses[0]) != 2 {
+		t.Fatal("mutated published state")
 	}
 }
