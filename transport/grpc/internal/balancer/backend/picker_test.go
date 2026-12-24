@@ -310,3 +310,17 @@ func BenchmarkReadyTransitions(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkReadyRefresh(b *testing.B) {
+	for _, builder := range []balancer.Builder{&ch.Builder{}, &random.Builder{}, &wrr.Builder{}} {
+		b.Run(builder.Name(), func(b *testing.B) {
+			_, lb, state := pickerFixture(b, builder, 256)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := lb.UpdateClientConnState(state); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

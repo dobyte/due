@@ -2,6 +2,7 @@ package resolver_test
 
 import (
 	"net/url"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -169,11 +170,11 @@ func TestRefreshOnlyChangedTargets(t *testing.T) {
 func TestRefreshIndexesTargetsAndRetries(t *testing.T) {
 	var (
 		s       resolver.Subscriptions
-		reads   [3]int
+		reads   [4]int
 		cc      = &countingConn{reject: true}
 		changed = resolver.Updates{"a": {}}
 	)
-	for i, name := range []string{"a", "b", "c"} {
+	for i, name := range []string{"a", "b", "c", "a"} {
 		conn := &countingConn{}
 		if i == 1 {
 			conn = cc
@@ -185,10 +186,11 @@ func TestRefreshIndexesTargetsAndRetries(t *testing.T) {
 		t.Cleanup(watch.Close)
 	}
 	cc.reject = false
-	s.Refresh(changed)
+	// More changes than watched targets: include both watchers of a and retry b.
+	s.Refresh(resolver.Updates{"a": {}, "x": {}, "y": {}, "z": {}})
 	s.Refresh(changed)
 	s.Refresh(nil)
-	if reads != [3]int{3, 2, 1} || cc.calls != 2 {
+	if reads != [4]int{3, 2, 1, 3} || cc.calls != 2 {
 		t.Fatalf("unexpected target reads %v, retry deliveries %d", reads, cc.calls)
 	}
 }
@@ -235,5 +237,25 @@ func TestRefreshDuringRejectionAndClose(t *testing.T) {
 	s.Refresh(keys)
 	if reads != 3 || cc.calls != 3 {
 		t.Fatalf("closed subscription still active, reads %d, calls %d", reads, cc.calls)
+	}
+}
+
+func BenchmarkRefreshSubscriptions(b *testing.B) {
+	rows := make([]resolver.Instance, 4096)
+	for i := range rows {
+		rows[i] = resolver.Instance{ID: strconv.Itoa(i), Address: "host:1"}
+	}
+	keys := make(resolver.Table).Reconcile(rows, resolver.Changes{Full: true}, false)
+	for _, n := range []int{0, 16, 256, 4096} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			var s resolver.Subscriptions
+			for i := range n {
+				s.Watch(strconv.Itoa(i), &countingConn{}, func() *grpcresolver.State { return nil })
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				s.Refresh(keys)
+			}
+		})
 	}
 }

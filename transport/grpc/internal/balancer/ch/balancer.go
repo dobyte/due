@@ -46,7 +46,11 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.reconciler.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
+	changes := b.reconciler.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
+	if !changes.ReadyRemoved && b.cse.CurrentState() == connectivity.Ready {
+		b.prior = nil // Resolver refreshes always invalidate the previous ring.
+		return nil
+	}
 	b.publishPicker(false)
 
 	return nil

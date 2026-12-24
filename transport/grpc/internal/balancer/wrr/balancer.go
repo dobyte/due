@@ -39,7 +39,10 @@ func (b *Balancer) UpdateClientConnState(s balancer.ClientConnState) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	b.reconciler.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
+	changes := b.reconciler.Sync(s.ResolverState, b.cc, b.subConns, b.scStates, &b.cse)
+	if !changes.ReadyUpdated && !changes.ReadyRemoved && b.cse.CurrentState() == connectivity.Ready {
+		return nil
+	}
 	b.publishPicker(0)
 
 	return nil
@@ -205,7 +208,8 @@ type Picker struct {
 	mu       sync.Mutex
 	// The first smooth cycle fills the bounded table under mu. After
 	// publication the table is immutable, including its slice header.
-	cycle     []uint16
+	cycle8    []uint8
+	cycle16   []uint16
 	published atomic.Bool
 
 	// Keep the contended counter off the 64-byte cache lines containing
@@ -214,9 +218,8 @@ type Picker struct {
 	next    atomic.Uint64
 }
 
-// Store at most 8 KiB of indices. With positive weights, the normalized
-// period is at least the number of members, so each index fits in uint16.
-const maxCycle = 4096
+// Only one table is allocated. A byte can address slots 0 through 255.
+const maxCycleBytes = 8 << 10
 
 func newPicker(entries []weightedSubConn) *Picker {
 	var (
@@ -233,11 +236,20 @@ func newPicker(entries []weightedSubConn) *Picker {
 			p.equal = false
 		}
 	}
-	if !p.equal && divisor > 0 && p.total/divisor <= maxCycle {
-		p.cycle = make([]uint16, 0, p.total/divisor)
-		for i := range entries {
-			entries[i].slot = uint16(i)
-		}
+	if p.equal || divisor == 0 {
+		return p
+	}
+	period := p.total / divisor
+	switch {
+	case len(entries) <= 256 && period <= maxCycleBytes:
+		p.cycle8 = make([]uint8, 0, period)
+	case period <= maxCycleBytes/2:
+		p.cycle16 = make([]uint16, 0, period)
+	default:
+		return p
+	}
+	for i := range entries {
+		entries[i].slot = uint16(i)
 	}
 	return p
 }
@@ -281,7 +293,7 @@ func (p *Picker) Pick(_ balancer.PickInfo) (balancer.PickResult, error) {
 		}
 	}
 	best.currentWeight -= p.total
-	if p.cycle != nil {
+	if p.cycle8 != nil || p.cycle16 != nil {
 		p.record(best.slot)
 	}
 	p.mu.Unlock()
@@ -290,13 +302,21 @@ func (p *Picker) Pick(_ balancer.PickInfo) (balancer.PickResult, error) {
 
 // Caller holds mu. Only repeat an exact return to the initial state.
 func (p *Picker) record(slot uint16) {
-	p.cycle = append(p.cycle, slot)
-	if len(p.cycle) < cap(p.cycle) {
-		return
+	if p.cycle8 != nil {
+		p.cycle8 = append(p.cycle8, uint8(slot))
+		if len(p.cycle8) < cap(p.cycle8) {
+			return
+		}
+	} else {
+		p.cycle16 = append(p.cycle16, slot)
+		if len(p.cycle16) < cap(p.cycle16) {
+			return
+		}
 	}
 	for _, entry := range p.subConns {
 		if entry.currentWeight != 0 {
-			p.cycle = nil
+			p.cycle8 = nil
+			p.cycle16 = nil
 			return
 		}
 	}
@@ -304,6 +324,11 @@ func (p *Picker) record(slot uint16) {
 }
 
 func (p *Picker) rotate() balancer.PickResult {
-	idx := (p.next.Add(1) - 1) % uint64(len(p.cycle))
-	return balancer.PickResult{SubConn: p.subConns[p.cycle[idx]].sc}
+	i := p.next.Add(1) - 1
+	if p.cycle8 != nil {
+		slot := p.cycle8[i%uint64(len(p.cycle8))]
+		return balancer.PickResult{SubConn: p.subConns[slot].sc}
+	}
+	slot := p.cycle16[i%uint64(len(p.cycle16))]
+	return balancer.PickResult{SubConn: p.subConns[slot].sc}
 }

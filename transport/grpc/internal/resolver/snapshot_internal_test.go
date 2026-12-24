@@ -324,3 +324,86 @@ func TestOverflowAddressCache(t *testing.T) {
 		t.Fatal("nonstandard endpoints not cached once per batch")
 	}
 }
+
+func TestEmptySnapshotAndRecovery(t *testing.T) {
+	var (
+		s     Snapshot
+		table = make(Table)
+		list  = []*registry.ServiceInstance{
+			{ID: "a", State: "work", Endpoint: "grpc://a:1", Services: []string{"foo", "bar"}},
+		}
+	)
+	check := func(list []*registry.ServiceInstance, full bool, count int) {
+		t.Helper()
+		rows, changes := s.Update(list)
+		if rows == nil || changes.Full != full || changes.IDs != nil || changes.Services != nil {
+			t.Fatalf("unexpected snapshot changes %+v", changes)
+		}
+		updates := table.Reconcile(rows, changes, true)
+		if len(updates) != count || len(table) != 2*len(list) || len(s.endpoints) != len(list) {
+			t.Fatalf("unexpected updates %v, routes %v, index %v", updates, table, s.endpoints)
+		}
+		for _, name := range []string{"foo", "bar"} {
+			entry, ok := updates[name]
+			if ok != (count > 0) || (ok && entry.state != table.State(name)) {
+				t.Fatalf("incorrect update for %s", name)
+			}
+		}
+	}
+	check(nil, true, 0)
+	check(nil, false, 0)
+	check(list, true, 2)
+	original := table.State("foo")
+	check(nil, true, 2)
+	check(nil, false, 0)
+	check(list, true, 2)
+	check(list, false, 0)
+	if original.Addresses[0].Addr != "a:1" || table.State("foo").Addresses[0].Addr != "a:1" {
+		t.Fatal("lost published route on recovery")
+	}
+}
+
+func TestSingleTargetWinner(t *testing.T) {
+	var (
+		s                Snapshot
+		direct, services = make(Table), make(Table)
+		a                = &registry.ServiceInstance{ID: "a", State: "busy", Endpoint: "grpc://a:1", Services: []string{"svc"}}
+		b                = &registry.ServiceInstance{ID: "b", State: "work", Endpoint: "grpc://b:1", Services: []string{"svc"}, Weight: 17}
+		c                = &registry.ServiceInstance{ID: "c", State: "hang", Endpoint: "grpc://c:1", Services: []string{"svc"}}
+	)
+	update := func() {
+		t.Helper()
+		rows, changes := s.Update([]*registry.ServiceInstance{a, b, c})
+		if !changes.Full && len(changes.Services) != 1 {
+			t.Fatal("expected one changed service")
+		}
+		direct.Reconcile(rows, changes, false)
+		services.Reconcile(rows, changes, true)
+	}
+	update()
+	b.Endpoint = "grpc://b:2"
+	update()
+	before := services.State("svc")
+	if got := before.Addresses; len(got) != 1 || got[0].Addr != "b:2" || got[0].BalancerAttributes.Value(backend.WeightAttrKey) != uint32(17) {
+		t.Fatalf("wrong winner %v", got)
+	}
+	if got := direct.State("b").Addresses; len(got) != 1 || got[0].Addr != "b:2" || got[0].BalancerAttributes != nil {
+		t.Fatalf("wrong direct address %v", got)
+	}
+	c.Weight = 21
+	update()
+	if services.State("svc") != before {
+		t.Fatal("lower tier replaced immutable state")
+	}
+	a.State = "work"
+	a.Services = []string{"svc", "svc"}
+	update()
+	if got := services.State("svc").Addresses; len(got) != 3 || got[0].Addr != "a:1" || got[1].Addr != "a:1" || got[2].Addr != "b:2" {
+		t.Fatalf("lost ordered duplicates %v", got)
+	}
+	a.State, b.State, c.State = "down", "down", "down"
+	update()
+	if services.State("svc") != nil || before.Addresses[0].Addr != "b:2" {
+		t.Fatal("incorrect removal or mutated old state")
+	}
+}

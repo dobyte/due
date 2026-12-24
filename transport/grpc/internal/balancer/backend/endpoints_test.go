@@ -296,3 +296,32 @@ func TestSyncFirstEndpointPerBatch(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncReadyChanges(t *testing.T) {
+	var (
+		r      backend.Reconciler
+		cse    balancer.ConnectivityStateEvaluator
+		cc     = &channel{}
+		routes = make(map[balancer.SubConn]backend.Route)
+		states = make(map[balancer.SubConn]connectivity.State)
+		ready  = resolver.Address{Addr: "a"}
+		idle   = resolver.Address{Addr: "b"}
+	)
+	check := func(want backend.SyncResult, addresses ...resolver.Address) {
+		t.Helper()
+		got := r.Sync(resolver.State{Addresses: addresses}, cc, routes, states, &cse)
+		if got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	}
+	check(backend.SyncResult{}, ready)
+	backend.Transition(cc.created[0], connectivity.Ready, routes, states, &cse)
+	check(backend.SyncResult{}, ready, idle)
+	idle.BalancerAttributes = attributes.New(wrr.WeightAttrKey, uint32(3))
+	check(backend.SyncResult{}, ready, idle)
+	check(backend.SyncResult{}, ready)
+	ready.BalancerAttributes = idle.BalancerAttributes
+	check(backend.SyncResult{ReadyUpdated: true}, ready)
+	check(backend.SyncResult{}, ready)
+	check(backend.SyncResult{ReadyRemoved: true}, idle)
+}

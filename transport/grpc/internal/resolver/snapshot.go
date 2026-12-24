@@ -295,11 +295,18 @@ func (s *Snapshot) Update(list []*registry.ServiceInstance) ([]Instance, Changes
 		moved   map[identity]Instance
 		old     = s.rows
 		n       = min(len(list), maxInstances)
-		changes = Changes{Full: old == nil || s.overflow}
+		changes = Changes{Full: old == nil || s.overflow || (len(old) == 0) != (n == 0)}
 		resize  = len(old) != n
 		reindex bool
 		next    = old
 	)
+	if n == 0 {
+		// A non-nil empty slice distinguishes repeated empties from the first update.
+		s.rows = []Instance{}
+		s.overflow = false
+		clear(s.endpoints)
+		return s.rows, changes
+	}
 	if resize || old == nil {
 		next = resizeRows(old, n)
 	}

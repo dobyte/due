@@ -176,13 +176,15 @@ func BenchmarkSnapshotInstanceLimit(b *testing.B) {
 	for _, tc := range []struct {
 		name      string
 		n, weight int
-		resize    bool
 	}{
-		{"4096", 4096, 1, false},
-		{"4097", 4097, 1, false},
-		{"8192", 8192, 1, false},
-		{"8192Weight100", 8192, 100, false},
-		{"ResizeMiddle", 4096, 1, true},
+		{"4096", 4096, 1},
+		{"4097", 4097, 1},
+		{"8192", 8192, 1},
+		{"8192Weight100", 8192, 100},
+		{"ResizeMiddle", 4096, 1},
+		{"EmptyAndRecover", 4096, 1},
+		{"SingleWeight", 4096, 1},
+		{"SingleAddress", 4096, 1},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			builder, err := NewBuilder(b.Context(), &Options{})
@@ -197,8 +199,20 @@ func BenchmarkSnapshotInstanceLimit(b *testing.B) {
 			}
 			builder.updateInstances(list)
 			next := list
-			if tc.resize {
+			switch tc.name {
+			case "ResizeMiddle":
 				next = slices.Delete(slices.Clone(list), tc.n/2, tc.n/2+1)
+			case "EmptyAndRecover":
+				next = nil
+			case "SingleWeight", "SingleAddress":
+				next = slices.Clone(list)
+				item := *next[tc.n/2]
+				if tc.name == "SingleWeight" {
+					item.Weight++
+				} else {
+					item.Endpoint = "grpc://127.0.0.1:9000"
+				}
+				next[tc.n/2] = &item
 			}
 			b.ReportAllocs()
 			for b.Loop() {

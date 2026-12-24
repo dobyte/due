@@ -71,9 +71,20 @@ func (s *Subscriptions) Refresh(keys Updates) {
 		r.sending = true
 		batch = append(batch, r)
 	}
-	for key := range keys {
-		for r := range s.byTarget[key] {
-			schedule(r)
+	// Intersect the smaller set with the larger one while holding mu.
+	if len(s.byTarget) < len(keys) {
+		for key, group := range s.byTarget {
+			if _, ok := keys[key]; ok {
+				for r := range group {
+					schedule(r)
+				}
+			}
+		}
+	} else {
+		for key := range keys {
+			for r := range s.byTarget[key] {
+				schedule(r)
+			}
 		}
 	}
 	for r := range s.retry {

@@ -96,6 +96,13 @@ type Reconciler struct {
 
 const maxCachedEndpoints = 512
 
+// SyncResult describes changes to existing ready members. Newly created
+// connections enter Idle and cannot affect a ready picker until Transition.
+type SyncResult struct {
+	ReadyRemoved bool
+	ReadyUpdated bool
+}
+
 // Sync keeps one SubConn and one picker entry per logical backend. The
 // caller serializes changes to the connection and connectivity maps.
 func (r *Reconciler) Sync(
@@ -104,9 +111,10 @@ func (r *Reconciler) Sync(
 	conns map[balancer.SubConn]Route,
 	states map[balancer.SubConn]connectivity.State,
 	cse *balancer.ConnectivityStateEvaluator,
-) {
+) SyncResult {
 	state = TransportState(state)
 	var (
+		result  SyncResult
 		n       = len(state.Endpoints)
 		pending = r.pending
 	)
@@ -163,11 +171,18 @@ func (r *Reconciler) Sync(
 				}
 				route.Endpoint.Addresses = slices.Clone(ep.Addresses)
 			}
+			if states[sc] == connectivity.Ready {
+				result.ReadyUpdated = true
+			}
 			route.Endpoint.Attributes = ep.Attributes
 			conns[sc] = route
 			continue
 		}
-		cse.RecordTransition(states[sc], connectivity.Shutdown)
+		old := states[sc]
+		if old == connectivity.Ready {
+			result.ReadyRemoved = true
+		}
+		cse.RecordTransition(old, connectivity.Shutdown)
 		sc.Shutdown()
 		delete(conns, sc)
 		delete(states, sc)
@@ -185,6 +200,7 @@ func (r *Reconciler) Sync(
 		cse.RecordTransition(connectivity.Shutdown, connectivity.Idle)
 		sc.Connect()
 	}
+	return result
 }
 
 // Keep the original ring keys for single-address Due instances. An address

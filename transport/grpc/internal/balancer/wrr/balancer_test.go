@@ -1,6 +1,7 @@
 package wrr
 
 import (
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -126,16 +127,20 @@ func TestPickerConcurrentSafe(t *testing.T) {
 		workers = 8
 		picks   = 20000
 	)
-	for _, weight := range []int{1, 3} {
+	for _, tc := range []struct{ members, weight int }{
+		{2, 1}, {2, 3}, {2, 4999}, {257, 64},
+	} {
 		var (
-			wg    sync.WaitGroup
-			count atomic.Int64
-			first = &mockSubConn{}
-			p     = newPicker([]weightedSubConn{
-				{sc: first, weight: uint32(weight)},
-				{sc: &mockSubConn{}, weight: 1},
-			})
+			wg      sync.WaitGroup
+			count   atomic.Int64
+			first   = &mockSubConn{}
+			entries = make([]weightedSubConn, tc.members)
 		)
+		entries[0] = weightedSubConn{sc: first, weight: uint32(tc.weight)}
+		for i := range entries[1:] {
+			entries[i+1] = weightedSubConn{sc: &mockSubConn{}, weight: 1}
+		}
+		p := newPicker(entries)
 		for range workers {
 			wg.Go(func() {
 				var hits int64
@@ -153,8 +158,8 @@ func TestPickerConcurrentSafe(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		if got, want := count.Load(), int64(workers*picks*weight/(weight+1)); got != want {
-			t.Fatalf("weight %d: got %d picks, want %d", weight, got, want)
+		if got, want := count.Load(), int64(workers*picks*tc.weight/(tc.weight+tc.members-1)); got != want {
+			t.Fatalf("weight %d: got %d picks, want %d", tc.weight, got, want)
 		}
 	}
 }
@@ -212,6 +217,15 @@ func TestRepeatedSnapshotsPreserveWeights(t *testing.T) {
 }
 
 func TestCycleMatchesSmoothPicker(t *testing.T) {
+	// Give the last slot most of the weight to exercise both index widths.
+	weightsFor := func(n, period int) []int {
+		weights := make([]int, n)
+		for i := range weights {
+			weights[i] = 1
+		}
+		weights[n-1] = period - n + 1
+		return weights
+	}
 	for _, tc := range []struct {
 		weights []int
 		period  int
@@ -220,8 +234,12 @@ func TestCycleMatchesSmoothPicker(t *testing.T) {
 		{[]int{1, 4, 2, 3}, 10},
 		{[]int{70000, 20000, 10000}, 10},
 		{[]int{1024, 1}, 1025},
-		{[]int{maxCycle - 1, 1}, maxCycle},
-		{[]int{maxCycle, 1}, 0},
+		{[]int{4095, 1}, 4096},
+		{[]int{4096, 1}, 4097},
+		{weightsFor(256, 8192), 8192},
+		{weightsFor(256, 8193), 0},
+		{weightsFor(257, 4096), 4096},
+		{weightsFor(257, 4097), 0},
 	} {
 		var (
 			total   int
@@ -234,7 +252,7 @@ func TestCycleMatchesSmoothPicker(t *testing.T) {
 			entries[i] = weightedSubConn{sc: &mockSubConn{}, weight: uint32(w)}
 		}
 		p := newPicker(entries)
-		for i := range 3 * maxCycle {
+		for i := range 3 * maxCycleBytes {
 			best := 0
 			for j, w := range weights {
 				current[j] += w
@@ -248,8 +266,10 @@ func TestCycleMatchesSmoothPicker(t *testing.T) {
 				t.Fatalf("%v pick %d diverged from smooth rotation", weights, i)
 			}
 		}
-		if p.published.Load() != (tc.period != 0) || len(p.cycle) != tc.period {
-			t.Fatalf("unexpected cycle for %v: %d", weights, len(p.cycle))
+		if p.published.Load() != (tc.period != 0) || len(p.cycle8)+len(p.cycle16) != tc.period ||
+			cap(p.cycle8)+2*cap(p.cycle16) > maxCycleBytes ||
+			(tc.period > 0 && (len(weights) <= 256) != (p.cycle8 != nil)) {
+			t.Fatalf("%d members, want period %d, got %d byte and %d wide slots", len(weights), tc.period, len(p.cycle8), len(p.cycle16))
 		}
 	}
 }
@@ -259,7 +279,7 @@ func TestRefreshDuringSmoothRotation(t *testing.T) {
 		cc    = &mockClientConn{conns: make(map[string]balancer.SubConn)}
 		b     = (&Builder{}).Build(cc, balancer.BuildOptions{})
 		state = balancer.ClientConnState{ResolverState: resolver.State{Addresses: []resolver.Address{
-			{Addr: "a", BalancerAttributes: attributes.New(WeightAttrKey, uint32(maxCycle))},
+			{Addr: "a", BalancerAttributes: attributes.New(WeightAttrKey, uint32(maxCycleBytes))},
 			{Addr: "b"}, {Addr: "idle"},
 		}}}
 		wg sync.WaitGroup
@@ -275,7 +295,7 @@ func TestRefreshDuringSmoothRotation(t *testing.T) {
 	if len(p.subConns) != 2 || cap(p.subConns) != 2 {
 		t.Fatal("allocated slots for idle members")
 	}
-	// The normalized period exceeds maxCycle so every pick mutates weights.
+	// The normalized period exceeds maxCycleBytes so every pick mutates weights.
 	wg.Go(func() {
 		for range 10000 {
 			if _, err := p.Pick(balancer.PickInfo{}); err != nil {
@@ -285,6 +305,8 @@ func TestRefreshDuringSmoothRotation(t *testing.T) {
 		}
 	})
 	for range 500 {
+		// Force weight validation even though the effective value is unchanged.
+		state.ResolverState.Addresses[0].BalancerAttributes = attributes.New(WeightAttrKey, uint32(maxCycleBytes))
 		if err := b.UpdateClientConnState(state); err != nil {
 			t.Error(err)
 			break
@@ -293,5 +315,33 @@ func TestRefreshDuringSmoothRotation(t *testing.T) {
 	wg.Wait()
 	if cc.state.Picker != p {
 		t.Fatal("refresh reset the active rotation")
+	}
+}
+
+func BenchmarkLongCycle(b *testing.B) {
+	for _, n := range []int{8, 64, 256} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			entries := make([]weightedSubConn, n)
+			for i := range entries {
+				entries[i] = weightedSubConn{sc: &mockSubConn{}, weight: uint32(6000/n + i%3)}
+			}
+			p := newPicker(entries)
+			// Finish the first smooth cycle before measuring steady-state picks.
+			for range maxCycleBytes {
+				p.Pick(balancer.PickInfo{})
+			}
+			b.Run("Serial", func(b *testing.B) {
+				for b.Loop() {
+					p.Pick(balancer.PickInfo{})
+				}
+			})
+			b.Run("Parallel", func(b *testing.B) {
+				b.RunParallel(func(pb *testing.PB) {
+					for pb.Next() {
+						p.Pick(balancer.PickInfo{})
+					}
+				})
+			})
+		})
 	}
 }

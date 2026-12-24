@@ -43,30 +43,34 @@ func (t Table) Reconcile(rows []Instance, changes Changes, byService bool) Updat
 	if !changes.Full && len(keys) == 0 {
 		return nil
 	}
-	// Count and compare the winning tier in registry order. A better tier
-	// supersedes all earlier candidates, including any mismatches.
-	for row := range changes.instances(rows) {
-		if row.Address == "" {
-			continue
+	if changes.Full && len(rows) == 0 && len(changes.overflow) == 0 {
+		if len(t) == 0 {
+			return nil
 		}
-		if !byService {
-			if _, ok := keys[row.ID]; changes.Full || ok {
-				t.compare(row.ID, 1, row.Address, nil)
-			}
-			continue
+		removed := make(Updates, len(t))
+		for name := range t {
+			removed[name] = route{}
 		}
-		priority := tier(row.State)
-		if priority == 0 {
-			continue
-		}
-		for _, name := range row.Services {
-			if _, ok := keys[name]; changes.Full || ok {
-				t.compare(name, priority, row.Address, row)
-			}
-		}
+		clear(t)
+		return removed
 	}
 
-	var changed Updates
+	var (
+		wasEmpty = len(t) == 0
+		winner   *Instance
+		changed  Updates
+		needFill bool
+	)
+	if !changes.Full && len(keys) == 1 && len(changes.overflow) == 0 {
+		for key := range keys {
+			winner = t.compareOne(rows, key, byService)
+		}
+	} else {
+		t.compareMany(rows, changes, keys, byService)
+	}
+	if wasEmpty && len(t) > 0 {
+		changed = make(Updates, len(t))
+	}
 	finish := func(name string, entry *target) {
 		if entry == nil {
 			return
@@ -80,7 +84,12 @@ func (t Table) Reconcile(rows []Instance, changes Changes, byService bool) Updat
 			if !entry.changed && len(entry.state.Addresses) == count {
 				return
 			}
-			entry.state = &resolver.State{Addresses: make([]resolver.Address, 0, count)}
+			if count == 1 && winner != nil {
+				entry.state = singleState(winner, byService)
+			} else {
+				needFill = true
+				entry.state = &resolver.State{Addresses: make([]resolver.Address, 0, count)}
+			}
 		}
 		if changed == nil {
 			changed = make(Updates)
@@ -96,8 +105,8 @@ func (t Table) Reconcile(rows []Instance, changes Changes, byService bool) Updat
 			finish(name, t[name])
 		}
 	}
-	if len(changed) == 0 {
-		return nil
+	if !needFill {
+		return changed
 	}
 	for row := range changes.instances(rows) {
 		if row.Address == "" {
@@ -124,6 +133,81 @@ func (t Table) Reconcile(rows []Instance, changes Changes, byService bool) Updat
 		}
 	}
 	return changed
+}
+
+// Match a single key directly before looking up its target. Keep the winner
+// local to this update: a later snapshot can overwrite its storage.
+func (t Table) compareOne(rows []Instance, key string, byService bool) *Instance {
+	var (
+		winner *Instance
+		best   int
+	)
+	for i := range rows {
+		row := &rows[i]
+		if row.Address == "" {
+			continue
+		}
+		if !byService {
+			if row.ID == key {
+				t.compare(key, 1, row.Address, nil)
+				winner = row
+			}
+			continue
+		}
+		priority := tier(row.State)
+		if priority == 0 || priority < best {
+			continue
+		}
+		for _, name := range row.Services {
+			if name == key {
+				t.compare(key, priority, row.Address, row)
+				best, winner = priority, row
+			}
+		}
+	}
+	return winner
+}
+
+// Allocate the immutable state and its only address together.
+func singleState(row *Instance, byService bool) *resolver.State {
+	one := new(struct {
+		state resolver.State
+		addr  [1]resolver.Address
+	})
+	one.addr[0].Addr = row.Address
+	if byService {
+		one.addr[0].BalancerAttributes = row.Weight
+		if row.Weight == nil {
+			one.addr[0].BalancerAttributes = weightAttributes(row.weight)
+		}
+	}
+	one.state.Addresses = one.addr[:]
+	return &one.state
+}
+
+func (t Table) compareMany(rows []Instance, changes Changes, keys map[string]struct{}, byService bool) {
+	// Count and compare the winning tier in registry order. A better tier
+	// supersedes all earlier candidates, including any mismatches.
+	for row := range changes.instances(rows) {
+		if row.Address == "" {
+			continue
+		}
+		if !byService {
+			if _, ok := keys[row.ID]; changes.Full || ok {
+				t.compare(row.ID, 1, row.Address, nil)
+			}
+			continue
+		}
+		priority := tier(row.State)
+		if priority == 0 {
+			continue
+		}
+		for _, name := range row.Services {
+			if _, ok := keys[name]; changes.Full || ok {
+				t.compare(name, priority, row.Address, row)
+			}
+		}
+	}
 }
 
 func (r *Instance) matchesWeight(prev *attributes.Attributes) bool {
