@@ -32,8 +32,8 @@ type Context interface {
 	// Parse parses the message.
 	//
 	// By default it deserializes into the target value; when an encryptor is present and the
-	// message comes from a gateway, it decrypts the message before deserializing. It reports an
-	// error when the payload is empty, or when decryption or deserialization fails.
+	// message comes from a gateway, it decrypts the message before deserializing. An empty
+	// request payload leaves the target unchanged. Decryption and decoding errors are returned.
 	Parse(v any) error
 	// Defer adds a deferred call to the call stack.
 	//
@@ -51,12 +51,11 @@ type Context interface {
 	Clone() Context
 	// Task submits a task.
 	//
-	// It is recommended over task.Add and go func; calling it automatically cancels every function
-	// in the defer call stack.
+	// An accepted task cancels the current defer stack. A shut node leaves it intact.
 	//
-	// Task must be called at most once per context and must not be combined with Next. The task
-	// shares the context object, which is recycled and has its fields cleared once the latest
-	// stage finishes; overlapping stages would otherwise observe a cleared context.
+	// Task must be called at most once per context and must not be combined with Next.
+	// It transfers the context to the task except in pre- and post-route hooks, where
+	// the task receives a copy. Always use the callback argument inside the task.
 	Task(fn func(ctx Context))
 	// Proxy returns the node proxy.
 	Proxy() *Proxy
@@ -108,8 +107,9 @@ type Context interface {
 	UnbindActor(kind string)
 	// Next dispatches the message down to the node.
 	//
-	// It hands the current message to the node's scheduler for a second dispatch. Calling it
-	// automatically cancels every function in the defer call stack.
+	// It hands the current message to the node's scheduler for a second dispatch.
+	// A successful transfer cancels the defer stack. Route hooks and their tasks
+	// cannot transfer the request and return ErrIllegalOperation.
 	Next() error
 	// Spawn derives a new actor.
 	//

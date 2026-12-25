@@ -270,7 +270,7 @@ sequenceDiagram
 2. Gate 使用连接对象的 CID/UID，提取 Route/Seq 并转发完整 packet。UID 不由玩家包自行声明。
 3. NodeLinker 使用发现路由和用户归属解析 endpoint，按地址取得连接池；Deliver 使用 CID 选择池内连接。
 4. Node provider 解包并对 Stateful 校验 `UID + 当前服务组 + 当前 NID`；成功后进入 Router。
-5. handler 通过 `Context.Parse` 解密/反序列化；Gate 来源才执行相应公网解密路径。
+5. handler 通过 `Context.Parse` 解密/反序列化；Gate 来源才执行相应公网解密路径。[类型化路由处理器](../../cluster/node/README-ZH.md)可按函数签名自动解析请求并在正常返回后回复，原有 `RouteHandler` 仍由业务自行控制。
 6. `Response` 复用原 Route/Seq，通常按 GID+CID 回原连接，再由客户端路由回调处理。
 
 `Reply` 不总是回玩家：它按请求来源选择 Gate、源 Actor 或源 Node。`Response` 也不是框架自动维护的同步 Promise；业务要自行决定应答时机、错误格式及超时处理。投递错误可能仅在转发侧记录日志，不自动转换为可供玩家理解的错误包。
@@ -323,7 +323,9 @@ flowchart LR
 
 request、event、middleware 使用对象池。Context version 标记执行阶段，避免旧阶段在对象已经转交后重复回收；它不是任意并发读写的安全屏障。
 
-- `ctx.Task` 交出同一个 Context，不自动复制。每个 Context 最多一次 Task，不能与 Next 混用。Task 不返回提交状态，Node 已进入 Shut 时不会调度任务；调用后原 handler 应立即返回，不能依据返回值确认执行。
+- `node.Handle` 在注册时按消息类型或有序请求响应类型对取得共享池，自动回复完成后清零回收。`node.Async` 将解析、业务调用、响应和回收一并交给 `ctx.Task`。`node.NoPool` 分开分配请求和响应，不延长 Context 或接收缓冲区的生命周期。
+- 普通处理器调用 `ctx.Task` 交出同一个 Context，随后应立即返回。每个 Context 最多一次 Task，不能与 Next 混用。任务被接受时取消原阶段的延迟回调。Task 不返回提交状态，Node 已进入 Shut 时不调度任务，原延迟回调保留。
+- 前置和后置路由钩子只借用请求。钩子内的 Task 使用独立的 Context 副本，副本回收时跳过后置钩子。钩子和它们的任务不能通过 `ctx.Next` 或 `Actor.Next` 转交请求。异步前置任务可能和主路由并发执行。
 - `Actor.Next` 成功后 Context 归 mailbox；失败时撤销阶段变更，所有权仍在调用方。成功后不得继续访问或自行释放原 Context。
 - `Clone` 复制请求元数据；字节与 Buffer 复制内容，普通对象可能通过 JSON 序列化路径克隆；标准 `context.Context` 引用仍共享。
 - Node Context 内部请求消息可能持有池化 Buffer，处理阶段结束时会释放。异步持有 Context 必须采用受支持的转交或复制方式，不能只把接口变量存入业务对象；解析后的业务值是否独立仍需按 codec 和字段类型判断。Client Context 另提供 Data，它返回的内容也受接收 Buffer 生命周期限制。

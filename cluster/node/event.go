@@ -96,7 +96,7 @@ func (e *event) Cancel() {
 
 // compareVersionExecDefer executes the defer call stack when the version matches.
 func (e *event) compareVersionExecDefer(version int32) {
-	if e.chain != nil && e.version.Load() == version {
+	if e.version.Load() == version && e.chain != nil {
 		e.chain.FireHead()
 	}
 }
@@ -128,7 +128,7 @@ func (e *event) Task(fn func(ctx Context)) {
 
 	version := e.incrVersion()
 
-	e.recoverDefer()
+	e.releaseDefer()
 
 	taskpool.Add(func() {
 		defer func() {
@@ -443,7 +443,8 @@ func (e *event) releaseDefer() {
 
 // compareVersionRecycle recycles the object when the version matches.
 func (e *event) compareVersionRecycle(version int32) {
-	if e.version.CompareAndSwap(version, 0) {
+	// Keep old stages from matching a new delivery after an early task return.
+	if e.version.CompareAndSwap(version, version+1) {
 		e.release()
 	}
 }
@@ -455,7 +456,6 @@ func (e *event) release() {
 	e.cid = 0
 	e.uid = 0
 	e.event = 0
-	e.version.Store(0)
 	e.actor.Store(nil)
 
 	if e.chain != nil {

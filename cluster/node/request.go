@@ -37,6 +37,7 @@ type request struct {
 	plaintext []byte                // Message plaintext
 	cache     []byte                // Serialized message cache, reused across clones to avoid re-serializing
 	version   atomic.Int32          // Version number
+	routeHook bool                  // Hook or its detached task, never owns the main route
 	chain     *chains.Chain         // Call chain
 	actor     atomic.Pointer[Actor] // Current actor
 }
@@ -158,13 +159,18 @@ func (r *request) Cancel() {
 // compareVersionExecDefer fires the head of the defer call chain when the given version is still
 // current.
 func (r *request) compareVersionExecDefer(version int32) {
-	if r.chain != nil && r.loadVersion() == version {
+	// A task can already be installing its own chain on the same request.
+	if r.loadVersion() == version && r.chain != nil {
 		r.chain.FireHead()
 	}
 }
 
 // Clone clones the Context.
 func (r *request) Clone() Context {
+	return r.clone()
+}
+
+func (r *request) clone() *request {
 	c := r.node.reqPool.Get().(*request)
 	c.ctx = r.ctx
 	c.gid = r.gid
@@ -219,17 +225,27 @@ func (r *request) Clone() Context {
 // It is recommended over taskpool.Add and go func. Calling it cancels every function of the defer
 // call chain automatically.
 //
-// Task must be called at most once per context and must not be combined with Next. The task
-// shares the context object, which is recycled and has its fields cleared once the latest stage
-// finishes; overlapping stages would otherwise observe a cleared context.
+// Task must be called at most once per context and must not be combined with Next.
+// A route hook borrows the request, so only its task receives a private copy.
 func (r *request) Task(fn func(ctx Context)) {
 	if !r.node.doAddWait() {
 		return
 	}
 
-	version := r.incrVersion()
+	// Drop the previous stage's callbacks only after the node accepts the task.
+	r.releaseDefer()
+	if r.routeHook {
+		// The router still needs the original request. A hook task must not
+		// invoke the post-route hook again when its copy is recycled.
+		r = r.clone()
+		r.routeHook = true
+	}
 
-	r.recoverDefer()
+	r.submitTask(fn)
+}
+
+func (r *request) submitTask(fn func(Context)) {
+	version := r.incrVersion()
 
 	taskpool.Add(func() {
 		defer func() {
@@ -248,6 +264,9 @@ func (r *request) Task(fn func(ctx Context)) {
 //
 // Calling it cancels every function of the defer call chain automatically.
 func (r *request) Next() error {
+	if r.routeHook {
+		return errors.ErrIllegalOperation
+	}
 	return r.node.scheduler.dispatch(r)
 }
 
@@ -561,8 +580,11 @@ func (r *request) releaseDefer() {
 
 // compareVersionRecycle recycles the request object after comparing the version number.
 func (r *request) compareVersionRecycle(version int32) {
-	if r.version.CompareAndSwap(version, 0) {
-		if r.node.router.postRouteHandler != nil {
+	// A task may finish and return r to the pool before its caller unwinds.
+	// Advance the version so an old stage cannot match the next request.
+	if r.version.CompareAndSwap(version, version+1) {
+		if !r.routeHook && r.node.router.postRouteHandler != nil {
+			r.routeHook = true
 			safeCallContextHandler(r.node.router.postRouteHandler, r)
 		}
 
@@ -572,10 +594,7 @@ func (r *request) compareVersionRecycle(version int32) {
 
 // release releases the request object.
 //
-// The version is already zero here: compareVersionRecycle resets it through the successful
-// compare-and-swap, and the enqueue paths that release an unhandled request either never
-// increment it or decrement it again on failure. The chain object is retained for reuse by the
-// next pooled request.
+// Keep the version across pool cycles. The chain object is retained for reuse.
 func (r *request) release() {
 	if b, ok := r.message.(buffer.Buffer); ok {
 		b.Release()
@@ -589,6 +608,7 @@ func (r *request) release() {
 	r.nid = ""
 	r.seq = 0
 	r.route = 0
+	r.routeHook = false
 	r.message = nil
 	r.plaintext = nil
 	r.cache = nil

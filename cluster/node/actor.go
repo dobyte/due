@@ -248,8 +248,12 @@ func (a *Actor) AddEventHandler(event cluster.Event, handler EventHandler) {
 // Next delivers ctx to the actor for processing.
 //
 // The context is written to the actor's message queue and processed serially. It reports an error
-// when the actor has not been started or when enqueuing the message fails.
+// when called on a route hook's request, the actor has not started or enqueuing fails.
 func (a *Actor) Next(ctx Context) error {
+	if req, ok := ctx.(*request); ok && req.routeHook {
+		return errors.ErrIllegalOperation
+	}
+
 	a.rw.RLock()
 
 	if a.state.Load() != started {

@@ -109,7 +109,8 @@ func (r *Router) HasDefaultRouteHandler() bool {
 	return r.defaultRouteHandler != nil
 }
 
-// SetPreRouteHandler sets the pre-route handler.
+// SetPreRouteHandler sets the pre-route handler. The hook borrows the request.
+// Task runs on a copy and Next cannot transfer the original request.
 func (r *Router) SetPreRouteHandler(handler RouteHandler) {
 	if r.node.isShut() {
 		r.preRouteHandler = handler
@@ -118,7 +119,8 @@ func (r *Router) SetPreRouteHandler(handler RouteHandler) {
 	}
 }
 
-// SetPostRouteHandler sets the post-route handler.
+// SetPostRouteHandler sets the post-route handler. Task runs on a copy that
+// does not invoke the hook again. Next cannot transfer the original request.
 func (r *Router) SetPostRouteHandler(handler RouteHandler) {
 	if r.node.isShut() {
 		r.postRouteHandler = handler
@@ -211,7 +213,9 @@ func (r *Router) handle(req *request) {
 	}
 
 	if r.preRouteHandler != nil {
+		req.routeHook = true
 		safeCallContextHandler(r.preRouteHandler, req)
+		req.routeHook = false
 	}
 
 	if ok {
