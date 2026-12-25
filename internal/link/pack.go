@@ -1,25 +1,36 @@
 package link
 
 import (
+	"sync/atomic"
+
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/crypto"
 	"github.com/dobyte/due/v2/encoding"
+	"github.com/dobyte/due/v2/encoding/proto"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/packet"
+	pb "google.golang.org/protobuf/proto"
 )
 
-// defaultMessageCapacity is the payload capacity reserved for codecs that cannot report their
-// encoded size in advance. Larger payloads fall back to the segmented packer.
-const defaultMessageCapacity = 1024
+const (
+	defaultMessageCapacity = 1024
+	maxSizedBuffer         = 64 << 10
+)
+
+// Each linker remembers routes that outgrew the default buffer, not their
+// largest payload. A collision only evicts a hint. Zero denotes an empty slot.
+type sizeHints [256]atomic.Uint64
 
 // packMessage packs a message, encoding directly into a pooled buffer when possible. extraHeadroom
 // reserves space for a transport header prepended after the message packet header.
-func packMessage(codec encoding.Codec, encryptor crypto.Encryptor, message *Message, encrypt bool, extraHeadroom int) (buffer.Buffer, error) {
+func (h *sizeHints) packMessage(codec encoding.Codec, encryptor crypto.Encryptor,
+	message *Message, encrypt bool, extraHeadroom int,
+) (buffer.Buffer, error) {
 	headroom := packet.MessageBufferHeadroom() + extraHeadroom
 
 	if headroom > 0 && canPackInPlace(message.Data, encryptor, encrypt) {
 		if appender, ok := codec.(encoding.Appender); ok {
-			if packed, ok, err := packMessageInPlace(appender, message, headroom); ok || err != nil {
+			if packed, ok, err := h.packMessageInPlace(appender, message, headroom); ok || err != nil {
 				return packed, err
 			}
 		}
@@ -44,27 +55,37 @@ func canPackInPlace(data any, encryptor crypto.Encryptor, encrypt bool) bool {
 	return !isBytes
 }
 
-// packMessageInPlace encodes into a pooled buffer and prepends the header in place. It reports false
-// without an error when the codec grew the slice outside the pooled buffer.
-func packMessageInPlace(appender encoding.Appender, message *Message, headroom int) (buffer.Buffer, bool, error) {
-	payload := buffer.MallocBytesWithHeadroom(headroom, estimatePayloadSize(message.Data))
+// packMessageInPlace encodes into a pooled buffer. If Append grows the slice,
+// pack the existing encoding as segments without invoking the codec again.
+func (h *sizeHints) packMessageInPlace(appender encoding.Appender, message *Message,
+	headroom int,
+) (buffer.Buffer, bool, error) {
+	var (
+		dst     []byte
+		slot    = &h[uint8(message.Route)]
+		key     = uint64(uint32(message.Route)) + 1
+		size    = estimatePayloadSize(message.Data, headroom, appender == proto.DefaultCodec && slot.Load() == key)
+		payload = buffer.MallocBytesWithHeadroom(headroom, size)
+	)
 	if payload == nil {
 		return nil, false, nil
 	}
 
-	dst := payload.Bytes()[:0]
-	capacity := cap(dst)
-
+	dst = payload.Bytes()[:0]
 	encoded, err := appender.Append(dst, message.Data)
 	if err != nil {
 		payload.Release()
 		return nil, true, err
 	}
 
-	if len(encoded) > capacity || !sameBuffer(dst, encoded) {
+	if len(encoded) > cap(dst) || !sameBuffer(dst, encoded) {
 		payload.Release()
 
 		packed, err := packet.PackMessage(message.Route, message.Seq, encoded)
+		if err == nil && appender == proto.DefaultCodec && len(encoded) > cap(dst) &&
+			len(encoded) <= maxSizedBuffer-headroom {
+			slot.Store(key)
+		}
 
 		return packed, true, err
 	}
@@ -84,7 +105,14 @@ func packMessageInPlace(appender encoding.Appender, message *Message, headroom i
 }
 
 // estimatePayloadSize returns the capacity hint used to select the pooled buffer grade.
-func estimatePayloadSize(data any) int {
+func estimatePayloadSize(data any, headroom int, measureProto bool) int {
+	if measureProto {
+		if msg, ok := data.(pb.Message); ok {
+			if n := pb.Size(msg); n <= maxSizedBuffer-headroom {
+				return n
+			}
+		}
+	}
 	if s, ok := data.(string); ok {
 		return max(len(s)+2, defaultMessageCapacity)
 	}

@@ -2,16 +2,20 @@ package node
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/dobyte/due/v2/cluster"
+	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/core/queue"
+	"github.com/dobyte/due/v2/encoding/proto"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/utils/xcall"
 	"github.com/petermattis/goid"
+	pb "google.golang.org/protobuf/proto"
 )
 
 // Creator is the function that creates an actor processor.
@@ -284,7 +288,7 @@ func (a *Actor) Next(ctx Context) error {
 //
 // It reports an error when packing the message or delivering it fails.
 func (a *Actor) Deliver(uid int64, message *cluster.Message) error {
-	buf, err := a.scheduler.node.proxy.PackBuffer(message.Data)
+	buf, err := a.packLocal(message.Data)
 	if err != nil {
 		return err
 	}
@@ -315,12 +319,49 @@ func (a *Actor) Deliver(uid int64, message *cluster.Message) error {
 //
 // It reports an error when packing the message fails.
 func (a *Actor) Push(uid int64, message *cluster.Message) error {
-	buf, err := a.scheduler.node.proxy.PackBuffer(message.Data)
+	buf, err := a.packLocal(message.Data)
 	if err != nil {
 		return err
 	}
 
 	return a.scheduler.node.router.deliver("", a.scheduler.node.opts.id, a.PID(), 0, uid, message.Seq, message.Route, buf)
+}
+
+// packLocal keeps the serialization boundary between dispatchers. Only the
+// built-in protobuf codec can use its exact size and append directly here.
+// The receiving request owns the buffer, including on enqueue failure.
+func (a *Actor) packLocal(data any) (any, error) {
+	var (
+		size    int
+		n       = a.scheduler.node
+		msg, ok = data.(pb.Message)
+	)
+	if ok && n.opts.encryptor == nil && n.opts.codec == proto.DefaultCodec {
+		size = pb.Size(msg)
+	}
+	if size <= 0 || size > maxPooledPayload {
+		return n.proxy.PackBuffer(data)
+	}
+	return packLocalProto(msg, size)
+}
+
+func packLocalProto(msg pb.Message, size int) (any, error) {
+	var (
+		buf          = buffer.MallocBytes(size)
+		dst          = buf.Bytes()
+		encoded, err = proto.DefaultCodec.Append(dst[:0], msg)
+	)
+	if err != nil {
+		buf.Release()
+		return nil, err
+	}
+	if (len(encoded) > 0 && &encoded[0] != &dst[0]) || !buf.Resize(len(encoded)) {
+		// A custom protobuf marshaler may return a different view of dst.
+		data := slices.Clone(encoded)
+		buf.Release()
+		return data, nil
+	}
+	return buf, nil
 }
 
 // Destroy destroys the actor. It reports false when the actor does not exist or has already been

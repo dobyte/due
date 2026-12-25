@@ -8,6 +8,7 @@ package node
 import (
 	"context"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +22,9 @@ import (
 	"github.com/dobyte/due/v2/transport"
 	"github.com/jinzhu/copier"
 )
+
+// Bound the pool grades used for local messages and private hook snapshots.
+const maxPooledPayload = 64 << 10
 
 // request is a request context.
 type request struct {
@@ -167,10 +171,10 @@ func (r *request) compareVersionExecDefer(version int32) {
 
 // Clone clones the Context.
 func (r *request) Clone() Context {
-	return r.clone()
+	return r.clone(false)
 }
 
-func (r *request) clone() *request {
+func (r *request) clone(hook bool) *request {
 	c := r.node.reqPool.Get().(*request)
 	c.ctx = r.ctx
 	c.gid = r.gid
@@ -180,9 +184,12 @@ func (r *request) clone() *request {
 	c.pid = r.pid
 	c.seq = r.seq
 	c.route = r.route
+	c.routeHook = hook
 	c.actor.Store(r.actor.Load())
 
 	switch m := r.message.(type) {
+	case *buffer.Bytes:
+		c.message = clonePayload(m.Bytes(), hook)
 	case buffer.Buffer:
 		message := make([]byte, m.Len())
 		offset := 0
@@ -192,9 +199,7 @@ func (r *request) clone() *request {
 		})
 		c.message = message
 	case []byte:
-		message := make([]byte, len(m))
-		copy(message, m)
-		c.message = message
+		c.message = clonePayload(m, hook)
 	default:
 		// Cache the serialization result on the request so that repeated clones (for example when
 		// forwarding a message to multiple actors) serialize only once.
@@ -220,6 +225,17 @@ func (r *request) clone() *request {
 	return c
 }
 
+// A hook task always releases its private request. Public clones retain
+// their independent byte slices and segmented buffers still use VisitBytes.
+func clonePayload(data []byte, hook bool) any {
+	if hook && len(data) > 0 && len(data) <= maxPooledPayload {
+		buf := buffer.MallocBytes(len(data))
+		copy(buf.Bytes(), data)
+		return buf
+	}
+	return slices.Clone(data)
+}
+
 // Task submits a task.
 //
 // It is recommended over taskpool.Add and go func. Calling it cancels every function of the defer
@@ -237,27 +253,54 @@ func (r *request) Task(fn func(ctx Context)) {
 	if r.routeHook {
 		// The router still needs the original request. A hook task must not
 		// invoke the post-route hook again when its copy is recycled.
-		r = r.clone()
-		r.routeHook = true
+		r = r.clone(true)
 	}
 
 	r.submitTask(fn)
 }
 
+// requestTask binds a worker entry point once instead of allocating a closure
+// per submission. The task pool owns the descriptor until the worker starts.
+type requestTask struct {
+	run     func()
+	req     *request
+	fn      func(Context)
+	version int32
+}
+
+var requestTasks sync.Pool
+
 func (r *request) submitTask(fn func(Context)) {
-	version := r.incrVersion()
+	task, _ := requestTasks.Get().(*requestTask)
+	if task == nil {
+		task = new(requestTask)
+		task.run = task.execute
+	}
+	task.req = r
+	task.fn = fn
+	task.version = r.incrVersion()
+	taskpool.Add(task.run)
+}
 
-	taskpool.Add(func() {
-		defer func() {
-			r.compareVersionExecDefer(version)
+func (task *requestTask) execute() {
+	var (
+		r       = task.req
+		fn      = task.fn
+		version = task.version
+		node    = r.node
+	)
+	// Only use locals after Put. Another worker may reuse the descriptor
+	// while this callback is blocked or unwinding a panic.
+	task.req = nil
+	task.fn = nil
+	requestTasks.Put(task)
 
-			r.compareVersionRecycle(version)
-
-			r.node.doDoneWait()
-		}()
-
-		fn(r)
-	})
+	defer func() {
+		r.compareVersionExecDefer(version)
+		r.compareVersionRecycle(version)
+		node.doDoneWait()
+	}()
+	fn(r)
 }
 
 // Next dispatches the message to the next stage.
@@ -478,11 +521,7 @@ func (r *request) Reply(message *cluster.Message) error {
 			Message: message,
 		})
 	case r.pid != "": // From an actor
-		if actor, ok := r.node.scheduler.doLoad(r.pid); ok {
-			return actor.Deliver(r.uid, message)
-		}
-
-		return nil
+		return r.replyActor(message)
 	case r.nid != "": // From another node
 		if r.nid == r.node.opts.id {
 			return nil
@@ -498,8 +537,19 @@ func (r *request) Reply(message *cluster.Message) error {
 	}
 }
 
+func (r *request) replyActor(message *cluster.Message) error {
+	if actor, ok := r.node.scheduler.doLoad(r.pid); ok {
+		return actor.Deliver(r.uid, message)
+	}
+	return nil
+}
+
 // Response responds with a message.
 func (r *request) Response(message any) error {
+	// Keep the local envelope on the stack without changing gateway precedence.
+	if r.gid == "" && r.pid != "" {
+		return r.replyActor(&cluster.Message{Route: r.route, Seq: r.seq, Data: message})
+	}
 	return r.Reply(&cluster.Message{
 		Route: r.route,
 		Seq:   r.seq,

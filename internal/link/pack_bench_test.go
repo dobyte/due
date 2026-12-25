@@ -4,11 +4,49 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/dobyte/due/v2/encoding/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 type benchPayload struct {
 	Message string `json:"message"`
 	SentAt  int64  `json:"sentAt"`
+}
+
+// Exercise both fixed payloads and a single route that alternates buffer grades.
+func BenchmarkProtobufPack(b *testing.B) {
+	for _, test := range []struct {
+		name  string
+		every int
+	}{
+		{"small", 0},
+		{"4KiB", 1},
+		{"10pctLarge", 10},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			var (
+				i      int
+				linker = &GateLinker{opts: &Options{Codec: proto.DefaultCodec}}
+				small  = &Message{Route: 1, Seq: 1, Data: wrapperspb.Bytes(make([]byte, 8))}
+				large  = &Message{Route: 1, Seq: 1, Data: wrapperspb.Bytes(make([]byte, 4096))}
+			)
+			b.ReportAllocs()
+			for b.Loop() {
+				msg := small
+				i++
+				if i == test.every {
+					msg = large
+					i = 0
+				}
+				buf, err := linker.PackMessage(msg, true)
+				if err != nil {
+					b.Fatal(err)
+				}
+				buf.Release()
+			}
+		})
+	}
 }
 
 // BenchmarkGateLinkerPackMessage measures the JSON pack path for a typical business payload.
