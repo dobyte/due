@@ -154,16 +154,7 @@ func StartDelivery(ctx context.Context, fn eventbus.ReliableEventHandler, event 
 			}
 			done <- err
 		}()
-		for i := range attempts {
-			if i > 0 && !Wait(ctx, time.Duration(i)*100*time.Millisecond) {
-				err = ctx.Err()
-				break
-			}
-			err = Invoke(ctx, fn, event)
-			if err == nil || ctx.Err() != nil {
-				break
-			}
-		}
+		err = invokeAttempts(ctx, fn, event, attempts)
 		completed = true
 	}()
 	return done
@@ -188,4 +179,19 @@ func Wait(ctx context.Context, delay time.Duration) bool {
 	case <-time.After(delay):
 		return true
 	}
+}
+
+func invokeAttempts(ctx context.Context, fn eventbus.ReliableEventHandler, event *eventbus.Event, attempts int) error {
+	var err error
+	for i := range attempts {
+		if i > 0 && !Wait(ctx, time.Duration(i)*100*time.Millisecond) {
+			err = ctx.Err()
+			break
+		}
+		err = Invoke(ctx, fn, event)
+		if err == nil || ctx.Err() != nil {
+			break
+		}
+	}
+	return err
 }

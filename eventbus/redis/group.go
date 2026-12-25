@@ -16,6 +16,7 @@ import (
 const (
 	claimIdle          = 5 * time.Second
 	emptyClaimInterval = 250 * time.Millisecond
+	maxClaimBurst      = 8
 )
 
 // Return codes for ownerScript's renew operation.
@@ -35,6 +36,8 @@ type groupReader struct {
 	initialID  string // only for a newly created group before successful startup
 	claimRetry time.Time
 	claimDelay time.Duration
+	claimBurst int
+	worker     driver.DeliveryWorker
 	renewal    *time.Ticker // Used only by the serial delivery loop.
 }
 
@@ -50,6 +53,7 @@ func (c *consumer) watchGroup() {
 			cursor:   "0-0",
 		}
 	)
+	defer r.worker.Close()
 	if c.mode == driver.Reliable {
 		start = "0"
 	}
@@ -79,6 +83,8 @@ func (c *consumer) watchGroup() {
 			if err = r.create("0"); err == nil {
 				r.cursor = "0-0"
 				r.claimRetry = time.Time{}
+				r.claimBurst = 0
+				r.claimDelay = 0
 				continue
 			}
 		}
@@ -213,6 +219,7 @@ func (r *groupReader) processBatch(pending []redis.XMessage, fresh []redis.XStre
 
 // A transient reclaim error must not starve new deliveries.
 func (r *groupReader) read() error {
+	block := 500 * time.Millisecond
 	if !time.Now().Before(r.claimRetry) {
 		pending, err := r.claim()
 		if err != nil {
@@ -225,12 +232,24 @@ func (r *groupReader) read() error {
 		} else {
 			r.claimDelay = 0
 			r.processBatch(pending, nil)
+			// Poll for fresh work between pages, including empty pages with
+			// a continuation cursor. Bound bursts on long or sparse lists.
+			if r.cursor != "0-0" {
+				r.claimBurst++
+				block = -1
+				if r.claimBurst >= maxClaimBurst {
+					block = 50 * time.Millisecond
+				}
+			}
 		}
 	}
 	if r.ctx.Err() != nil {
 		return r.ctx.Err()
 	}
-	fresh, err := r.fresh(500 * time.Millisecond)
+	if block >= 0 {
+		r.claimBurst = 0
+	}
+	fresh, err := r.fresh(block)
 	if err != nil && !errors.Is(err, redis.Nil) {
 		return err
 	}
@@ -382,24 +401,14 @@ func (r *groupReader) deliver(id string, sub *subscription, event *eventbus.Even
 		r.renewal.Reset(claimIdle / 3)
 	}
 	defer r.renewal.Stop()
-	done := driver.StartDelivery(ctx, sub.handler, event, 3)
-	for {
-		select {
-		case <-ctx.Done():
-			return false, nil
-		case <-r.renewal.C:
-			n, err := r.tryOwner(ctx, id, "renew")
-			if err != nil {
-				// Stop the callback promptly before waiting for the store to recover.
-				cancel()
-				r.ownerState(r.ctx, id, "renew")
-				return false, nil
-			}
-			if n == ownerLost {
-				return false, nil
-			}
-		case err := <-done:
-			return ctx.Err() == nil, err
+	return r.worker.DeliverWithRenewal(ctx, sub.handler, event, 3, r.renewal.C, func() bool {
+		n, err := r.tryOwner(ctx, id, "renew")
+		if err != nil {
+			// Stop the callback promptly before waiting for the store to recover.
+			cancel()
+			r.ownerState(r.ctx, id, "renew")
+			return false
 		}
-	}
+		return n != ownerLost
+	})
 }

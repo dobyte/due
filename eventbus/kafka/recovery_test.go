@@ -422,13 +422,13 @@ func TestRemovedHandlerDoesNotRetryOrCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.dispatch(c.ctx, raw) {
+	if dispatchOnce(c, c.ctx, raw) {
 		t.Fatal("marked canceled delivery")
 	}
 	if calls.Load() != 1 || len(b.producer.(*producerStub).messages) != 0 {
 		t.Fatal(calls.Load())
 	}
-	if !c.dispatch(c.ctx, raw) {
+	if !dispatchOnce(c, c.ctx, raw) {
 		t.Fatal("remaining handler did not receive redelivery")
 	}
 }
@@ -462,7 +462,7 @@ func TestDeadTopicIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.dispatch(c.ctx, raw) || called.Load() {
+	if !dispatchOnce(c, c.ctx, raw) || called.Load() {
 		t.Fatal("mismatched topic reached business handler")
 	}
 	if len(b.producer.(*producerStub).messages) != 1 {
@@ -569,7 +569,7 @@ func TestExpiredReliableRedeliveryAfterFailedDeadLetter(t *testing.T) {
 		t.Fatal("dead letter lost original event", err)
 	}
 	c.mode = driver.Balanced
-	if !c.dispatch(c.ctx, raw) || len(p.messages) != 2 {
+	if !dispatchOnce(c, c.ctx, raw) || len(p.messages) != 2 {
 		t.Fatal("legacy expiry changed")
 	}
 }
@@ -646,7 +646,7 @@ func TestBalancedNoResponseUsesConfirmedDeadProducer(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, 3*time.Second)
 	defer cancel()
-	if !c.dispatch(ctx, []byte("bad")) || client.Config().Producer.RequiredAcks != sarama.NoResponse {
+	if !dispatchOnce(c, ctx, []byte("bad")) || client.Config().Producer.RequiredAcks != sarama.NoResponse {
 		t.Fatal("failed to isolate DLQ acknowledgements")
 	}
 	if err = b.Close(); err != nil || client.Closed() {
@@ -784,7 +784,7 @@ func TestBroadcastActivatesOnlyAfterAllPartitionsRecover(t *testing.T) {
 			if len(c.pending) != 1 {
 				t.Fatal("new subscriber did not wait")
 			}
-			c.dispatch(c.ctx, raw)
+			dispatchOnce(c, c.ctx, raw)
 			if added.Load() != 0 {
 				t.Fatal("pending subscriber received broadcast")
 			}
@@ -795,7 +795,7 @@ func TestBroadcastActivatesOnlyAfterAllPartitionsRecover(t *testing.T) {
 				if err := <-done; err != nil {
 					t.Fatal(err)
 				}
-				c.dispatch(c.ctx, raw)
+				dispatchOnce(c, c.ctx, raw)
 			} else {
 				cancel()
 				if err := <-done; !errors.Is(err, context.Canceled) {
@@ -905,4 +905,51 @@ func TestPublishDisablesBrokerAutoCreation(t *testing.T) {
 		}
 	}
 	t.Fatal("no topic metadata request")
+}
+
+// dispatchOnce simulates one delivery followed by reader shutdown.
+func dispatchOnce(c *consumer, ctx context.Context, raw []byte) bool {
+	var worker driver.DeliveryWorker
+	defer worker.Close()
+	return c.dispatch(ctx, raw, &worker)
+}
+
+func TestBroadcastSnapshot(t *testing.T) {
+	var (
+		b     = testBus(t)
+		c     = newConsumer(b, "a", driver.Broadcast)
+		one   = newSubscription(c, nil)
+		two   = newSubscription(c, nil)
+		three = newSubscription(c, nil)
+		add   = func(sub *subscription) {
+			t.Helper()
+			b.mu.Lock()
+			err := c.subscribeLocked(t.Context(), sub)
+			b.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	)
+	defer c.cancel()
+	c.signal(nil)
+	add(one)
+	add(two)
+	old, _ := c.subscriptions()
+	again, _ := c.subscriptions()
+	if len(old) != 2 || len(again) != 2 || &old[0] != &again[0] {
+		t.Fatal("snapshot was not reused")
+	}
+	if err := one.Unsubscribe(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	remaining, _ := c.subscriptions()
+	if len(remaining) != 1 || remaining[0] != two {
+		t.Fatal("removed subscription still visible")
+	}
+	add(three)
+	current, _ := c.subscriptions()
+	if len(current) != 2 || current[0] != two || current[1] != three || old[0] != one || old[1] != two {
+		t.Fatal("unexpected mutation of broadcast snapshot")
+	}
 }

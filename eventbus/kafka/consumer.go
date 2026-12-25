@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +32,7 @@ type consumer struct {
 	claims      atomic.Int32
 	assigned    chan struct{}   // replaced in Setup after the previous session has drained
 	subs        []*subscription // guarded by eb.mu
+	snapshot    []*subscription // Immutable broadcast view, guarded by eb.mu.
 	idx         uint64
 }
 
@@ -74,6 +76,7 @@ func (c *consumer) activateLocked() {
 		if sub.wait.Err() == nil && c.ctx.Err() == nil {
 			sub.wait = nil
 			c.subs = append(c.subs, sub)
+			c.snapshot = nil
 		}
 	}
 	c.pending = nil
@@ -99,6 +102,7 @@ func (c *consumer) subscribeLocked(ctx context.Context, sub *subscription) error
 	select {
 	case <-ready:
 		c.subs = append(c.subs, sub)
+		c.snapshot = nil
 		return nil
 	default:
 	}
@@ -166,31 +170,25 @@ func (c *consumer) openPartition(p int32) (partitionStart, error) {
 	return partitionStart{reader: reader, offset: offset}, err
 }
 
-// Each worker owns one result slot at a time. On failure, stop assigning
-// partitions and join the other opens before releasing their readers.
-func (c *consumer) openPartitions(partitions []int32, limit int) ([]partitionStart, error) {
+// Each worker owns one result slot at a time. Stop assigning work on the
+// first fatal failure and join in-flight opens before returning.
+func (c *consumer) parallelOpen(count, limit int, open func(int) error) error {
 	var (
 		wg       sync.WaitGroup
 		mu       sync.Mutex
 		firstErr error
 		next     int
-		starts   = make([]partitionStart, len(partitions))
-		open     = func() {
+		worker   = func() {
 			for c.ctx.Err() == nil {
 				mu.Lock()
-				if next == len(partitions) || firstErr != nil {
+				if next == count || firstErr != nil {
 					mu.Unlock()
 					return
 				}
-				var (
-					err error
-					i   = next
-				)
+				i := next
 				next++
 				mu.Unlock()
-
-				starts[i], err = c.openPartition(partitions[i])
-				if err != nil {
+				if err := open(i); err != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -201,21 +199,30 @@ func (c *consumer) openPartitions(partitions []int32, limit int) ([]partitionSta
 			}
 		}
 	)
-	for range min(limit, len(partitions)) - 1 {
-		wg.Go(open)
+	for range min(limit, count) - 1 {
+		wg.Go(worker)
 	}
-	open()
+	worker()
 	wg.Wait()
-	if firstErr == nil {
-		firstErr = c.ctx.Err()
-	}
 	if firstErr != nil {
+		return firstErr
+	}
+	return c.ctx.Err()
+}
+
+func (c *consumer) openPartitions(partitions []int32, limit int) ([]partitionStart, error) {
+	starts := make([]partitionStart, len(partitions))
+	if err := c.parallelOpen(len(partitions), limit, func(i int) error {
+		start, err := c.openPartition(partitions[i])
+		starts[i] = start
+		return err
+	}); err != nil {
 		for _, start := range starts {
 			if start.reader != nil {
 				_ = start.reader.Close()
 			}
 		}
-		return nil, firstErr
+		return nil, err
 	}
 	return starts, nil
 }
@@ -271,28 +278,43 @@ func (c *consumer) refreshPartitions(readers map[int32]sarama.PartitionConsumer,
 		log.Warnf("list Kafka partitions for %s: %v", c.channel, err)
 		return
 	}
-	// Invalidate the entire newly discovered set before opening its first
-	// reader. A fast open must not briefly signal readiness between opens.
+	// Mark the entire expansion unavailable before any worker can signal
+	// readiness. A failed open stays unavailable until the next refresh.
+	var (
+		missing []int32
+		opened  []sarama.PartitionConsumer
+	)
 	for _, p := range partitions {
 		if _, ok := readers[p]; !ok {
 			c.partitionState(p, false)
+			readers[p] = nil // Reserve the partition only once in this refresh.
+			missing = append(missing, p)
 		}
 	}
-	for _, p := range partitions {
-		if c.ctx.Err() != nil {
-			return
-		}
-		if _, ok := readers[p]; ok {
-			continue
-		}
-		pc, err := c.eb.consumer.ConsumePartition(c.channel, p, sarama.OffsetOldest)
+	if len(missing) == 0 {
+		return
+	}
+	opened = make([]sarama.PartitionConsumer, len(missing))
+	_ = c.parallelOpen(len(missing), partitionOpenLimit, func(i int) error {
+		var (
+			p       = missing[i]
+			pc, err = c.eb.consumer.ConsumePartition(c.channel, p, sarama.OffsetOldest)
+		)
 		if err != nil {
 			log.Warnf("open Kafka partition %s/%d: %v", c.channel, p, err)
-			continue
+			return nil
 		}
-		readers[p] = pc
+		opened[i] = pc
 		c.partitionState(p, true)
 		wg.Go(func() { c.watchPartition(p, pc, sarama.OffsetOldest) })
+		return nil
+	})
+	for i, p := range missing {
+		if opened[i] == nil {
+			delete(readers, p)
+		} else {
+			readers[p] = opened[i]
+		}
 	}
 }
 
@@ -338,9 +360,11 @@ func (c *consumer) recoverOffset(p int32, next int64) (int64, error) {
 // its own EOF and keep the next offset for this partition across retries.
 func (c *consumer) watchPartition(p int32, pc sarama.PartitionConsumer, next int64) {
 	var (
-		errs  <-chan *sarama.ConsumerError
-		delay = 100 * time.Millisecond
+		worker driver.DeliveryWorker
+		errs   <-chan *sarama.ConsumerError
+		delay  = 100 * time.Millisecond
 	)
+	defer worker.Close()
 	if pc != nil {
 		errs = pc.Errors()
 	}
@@ -377,7 +401,7 @@ func (c *consumer) watchPartition(p int32, pc sarama.PartitionConsumer, next int
 				continue
 			}
 			next = msg.Offset + 1
-			c.dispatch(c.ctx, msg.Value)
+			c.dispatch(c.ctx, msg.Value, &worker)
 		case err, ok := <-errs:
 			if !ok {
 				c.partitionState(p, false)
@@ -481,7 +505,11 @@ func (c *consumer) Cleanup(sarama.ConsumerGroupSession) error {
 }
 
 func (c *consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
-	ctx := session.Context()
+	var (
+		worker driver.DeliveryWorker
+		ctx    = session.Context()
+	)
+	defer worker.Close()
 	if c.claims.Add(-1) == 0 {
 		if ctx.Err() != nil || c.ctx.Err() != nil {
 			return nil
@@ -504,7 +532,7 @@ func (c *consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim saram
 			if !ok {
 				return nil
 			}
-			if !c.dispatch(ctx, msg.Value) || ctx.Err() != nil {
+			if !c.dispatch(ctx, msg.Value, &worker) || ctx.Err() != nil {
 				return nil
 			}
 			session.MarkMessage(msg, "")
@@ -512,21 +540,26 @@ func (c *consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim saram
 	}
 }
 
-func (c *consumer) subscriptions() []*subscription {
+// subscriptions returns either an immutable broadcast snapshot or the
+// next group member. Both are selected under the activation lock.
+func (c *consumer) subscriptions() ([]*subscription, *subscription) {
 	c.eb.mu.Lock()
 	defer c.eb.mu.Unlock()
 	if len(c.subs) == 0 {
-		return nil
+		return nil, nil
 	}
 	if c.mode != driver.Broadcast {
 		sub := c.subs[c.idx%uint64(len(c.subs))]
 		c.idx++
-		return []*subscription{sub}
+		return nil, sub
 	}
-	return append([]*subscription(nil), c.subs...)
+	if c.snapshot == nil {
+		c.snapshot = slices.Clone(c.subs)
+	}
+	return c.snapshot, nil
 }
 
-func (c *consumer) dispatch(ctx context.Context, raw []byte) bool {
+func (c *consumer) dispatch(ctx context.Context, raw []byte, worker *driver.DeliveryWorker) bool {
 	event, err := driver.Decode(raw)
 	if err == nil && event.Topic != c.topic {
 		err = errors.ErrInvalidMessage
@@ -543,30 +576,30 @@ func (c *consumer) dispatch(ctx context.Context, raw []byte) bool {
 		}
 		return true
 	}
-	subs := c.subscriptions()
-	if len(subs) == 0 {
+	subs, sub := c.subscriptions()
+	if c.mode == driver.Broadcast {
+		for _, member := range subs {
+			_ = worker.Deliver(member.ctx, member.handler, event, 1)
+		}
+		return len(subs) > 0 && ctx.Err() == nil
+	}
+	if sub == nil {
 		return false
 	}
-	for _, sub := range subs {
-		if c.mode == driver.Broadcast {
-			_ = driver.Deliver(sub.ctx, sub.handler, event, 1)
-			continue
-		}
-		// Rebalance and unsubscribe independently end a delivery.
-		delivery, cancel := context.WithCancel(sub.ctx)
-		stop := context.AfterFunc(ctx, cancel)
-		if ctx.Err() == nil && sub.ctx.Err() == nil {
-			err = driver.Deliver(delivery, sub.handler, event, 3)
-		}
-		stop()
-		cancel()
-		if ctx.Err() != nil || sub.ctx.Err() != nil {
-			return false
-		}
-		if err != nil {
-			log.Errorf("Kafka event %s/%s failed: %v", event.Topic, event.ID, err)
-			return c.deadLetter(ctx, raw)
-		}
+	// Rebalance and unsubscribe independently end a delivery.
+	delivery, cancel := context.WithCancel(sub.ctx)
+	stop := context.AfterFunc(ctx, cancel)
+	if ctx.Err() == nil && sub.ctx.Err() == nil {
+		err = worker.Deliver(delivery, sub.handler, event, 3)
+	}
+	stop()
+	cancel()
+	if ctx.Err() != nil || sub.ctx.Err() != nil {
+		return false
+	}
+	if err != nil {
+		log.Errorf("Kafka event %s/%s failed: %v", event.Topic, event.ID, err)
+		return c.deadLetter(ctx, raw)
 	}
 	return ctx.Err() == nil
 }

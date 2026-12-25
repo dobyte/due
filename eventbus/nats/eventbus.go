@@ -17,17 +17,18 @@ import (
 
 // Eventbus delivers events through NATS.
 type Eventbus struct {
-	opts     *options
-	life     *driver.Lifetime
-	current  atomic.Pointer[nats.Conn]
-	replay   atomic.Pointer[replayState]
-	restored atomic.Pointer[nats.Conn] // all active subscriptions are on this connection
-	dial     chan struct{}
-	setup    chan struct{}
-	mu       sync.Mutex
-	active   map[string]map[*subscription]*nats.Conn // exact subject, or "" for wildcards
-	bindings map[*nats.Conn]int                      // nil counts subscriptions awaiting a new handshake
-	changed  chan struct{}
+	opts      *options
+	life      *driver.Lifetime
+	current   atomic.Pointer[nats.Conn]
+	replay    atomic.Pointer[replayState]
+	restored  atomic.Pointer[nats.Conn] // all active subscriptions are on this connection
+	dial      chan struct{}
+	setup     chan struct{}
+	mu        sync.Mutex
+	active    map[string]map[*subscription]*nats.Conn // exact subjects
+	wildcards map[string]map[*subscription]*nats.Conn // fixed prefix through the last dot before a wildcard
+	bindings  map[*nats.Conn]int                      // nil counts subscriptions awaiting a new handshake
+	changed   chan struct{}
 	// Only the dial owner changes the cooldown and the last error.
 	retry   time.Time
 	dialErr error
@@ -99,12 +100,22 @@ func (b *Eventbus) connection(ctx context.Context) (*nats.Conn, error) {
 // Record the binding only after the server has processed SUB. Keep the old
 // binding during recovery so a publisher cannot race ahead on a new socket.
 func (b *Eventbus) setBinding(s *subscription, conn *nats.Conn, remove bool) {
-	key := s.channel
-	if strings.ContainsAny(key, "*>") {
-		key = ""
-	}
 	b.mu.Lock()
-	subs := b.active[key]
+	var (
+		subs  map[*subscription]*nats.Conn
+		key   = s.channel
+		index = b.active
+	)
+	if i := strings.IndexAny(key, "*>"); i >= 0 {
+		// Include only complete literal tokens. A leading wildcard has
+		// an empty prefix and is considered for every published subject.
+		key = key[:strings.LastIndexByte(key[:i], '.')+1]
+		if b.wildcards == nil {
+			b.wildcards = make(map[string]map[*subscription]*nats.Conn)
+		}
+		index = b.wildcards
+	}
+	subs = index[key]
 	if previous, ok := subs[s]; ok {
 		b.bindings[previous]--
 		if b.bindings[previous] == 0 {
@@ -114,12 +125,12 @@ func (b *Eventbus) setBinding(s *subscription, conn *nats.Conn, remove bool) {
 	if remove {
 		delete(subs, s)
 		if len(subs) == 0 {
-			delete(b.active, key)
+			delete(index, key)
 		}
 	} else {
 		if subs == nil {
 			subs = make(map[*subscription]*nats.Conn)
-			b.active[key] = subs
+			index[key] = subs
 		}
 		subs[s] = conn
 		b.bindings[conn]++
@@ -144,19 +155,31 @@ func (b *Eventbus) restoring(conn *nats.Conn, channel string) (<-chan struct{}, 
 		b.restored.Store(conn)
 		return nil, nil
 	}
-	for _, key := range [...]string{channel, ""} {
-		for sub, bound := range b.active[key] {
-			if (verified && bound == conn) || sub.ctx.Err() != nil {
-				continue
-			}
-			if key == "" && !sub.matches(channel) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			return b.changed, nil
+	changed := b.changed
+	if err != nil {
+		changed = nil
+	}
+	for sub, bound := range b.active[channel] {
+		if (!verified || bound != conn) && sub.ctx.Err() == nil {
+			return changed, err
 		}
+	}
+	if len(b.wildcards) == 0 {
+		return nil, nil
+	}
+	// Check only prefixes ending at token boundaries, then validate the
+	// full pattern so "*" and ">" retain their distinct semantics.
+	for start := 0; start < len(channel); {
+		for sub, bound := range b.wildcards[channel[:start]] {
+			if (!verified || bound != conn) && sub.ctx.Err() == nil && sub.matches(channel) {
+				return changed, err
+			}
+		}
+		i := strings.IndexByte(channel[start:], '.')
+		if i < 0 {
+			break
+		}
+		start += i + 1
 	}
 	return nil, nil
 }

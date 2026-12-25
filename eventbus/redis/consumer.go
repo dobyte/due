@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ type consumer struct {
 	cancel context.CancelFunc
 	// All subscription and readiness changes are protected by eb.mu.
 	subs      []*subscription
+	snapshot  []*subscription // Immutable broadcast view, guarded by eb.mu.
 	pending   []*subscription // waiting for activation, guarded by eb.mu
 	ready     chan struct{}
 	startErr  error
@@ -85,6 +87,7 @@ func (c *consumer) activateLocked() {
 		if sub.wait.Err() == nil && c.ctx.Err() == nil {
 			sub.wait = nil
 			c.subs = append(c.subs, sub)
+			c.snapshot = nil
 		}
 	}
 	c.pending = nil
@@ -107,6 +110,7 @@ func (c *consumer) subscribeLocked(ctx context.Context, sub *subscription) error
 	select {
 	case <-ready:
 		c.subs = append(c.subs, sub)
+		c.snapshot = nil
 		return nil
 	default:
 	}
@@ -189,6 +193,16 @@ func (c *consumer) listen() (bool, error) {
 	}
 }
 
+func (c *consumer) subscriptions() []*subscription {
+	c.eb.mu.Lock()
+	if c.snapshot == nil {
+		c.snapshot = slices.Clone(c.subs)
+	}
+	subs := c.snapshot
+	c.eb.mu.Unlock()
+	return subs
+}
+
 func (c *consumer) dispatch(raw string) {
 	event, err := driver.DecodeString(raw)
 	if err == nil && event.Topic != c.key.topic {
@@ -199,12 +213,14 @@ func (c *consumer) dispatch(raw string) {
 		log.Errorf("invalid Redis event: %v", err)
 		return
 	}
-	c.eb.mu.Lock()
 	var (
-		subs      = append([]*subscription(nil), c.subs...)
-		submitted = make(chan struct{})
+		submitted chan struct{}
+		subs      = c.subscriptions()
 	)
-	c.eb.mu.Unlock()
+	if len(subs) == 0 {
+		return
+	}
+	submitted = make(chan struct{})
 	// A blocking task pool may be waiting on a callback that calls Close.
 	// Keep at most one batch of submissions outstanding per reader.
 	go func() {

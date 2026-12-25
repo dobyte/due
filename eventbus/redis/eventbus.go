@@ -121,10 +121,21 @@ var publishScript = redis.NewScript(`
      local upper = cutoff
      if cursor~='' and less(oldest,cursor) and less(cursor,cutoff) then upper=cursor end
      local expired = redis.call('XREVRANGE', KEYS[1], '(' .. upper, oldest, 'COUNT', 16)
-     for _, entry in ipairs(expired) do
-       local id = entry[1]
-       local owner = redis.call('XPENDING', KEYS[1], ARGV[4], id, id, 1)
-       if not owner or #owner == 0 then redis.call('XDEL', KEYS[1], id) end
+     if #expired > 0 then
+       local owners = redis.call('XPENDING', KEYS[1], ARGV[4], expired[#expired][1], expired[1][1], 17)
+       local pendingIDs, remove = {}, {}
+       for _, item in ipairs(owners) do pendingIDs[item[1]] = true end
+       for _, entry in ipairs(expired) do
+         local id = entry[1]
+         if not pendingIDs[id] then
+           -- Deleted entries may still have PEL records. A truncated range
+           -- cannot prove that an unseen ID has already been acknowledged.
+           if #owners < 17 or #redis.call('XPENDING', KEYS[1], ARGV[4], id, id, 1) == 0 then
+             remove[#remove+1] = id
+           end
+         end
+       end
+       if #remove > 0 then redis.call('XDEL', KEYS[1], unpack(remove)) end
      end
      if #expired == 16 then nextCursor=expired[16][1] end
      cutoff = oldest

@@ -181,8 +181,12 @@ func (s *subscription) run(sub *nats.Subscription, first *nats.Msg) {
 }
 
 func (s *subscription) receive(sub *nats.Subscription, msg *nats.Msg) error {
-	// NextMsg also observes the SDK subscription error channel on reconnect.
-	stop := sync.OnceFunc(func() { _ = sub.Unsubscribe() })
+	var (
+		worker driver.DeliveryWorker
+		// NextMsg also observes the SDK subscription error channel on reconnect.
+		stop = sync.OnceFunc(func() { _ = sub.Unsubscribe() })
+	)
+	defer worker.Close()
 	defer stop()
 	defer context.AfterFunc(s.ctx, stop)()
 	for s.ctx.Err() == nil {
@@ -210,7 +214,7 @@ func (s *subscription) receive(sub *nats.Subscription, msg *nats.Msg) error {
 			log.Errorf("invalid NATS event: %v", err)
 			continue
 		}
-		_ = driver.Deliver(s.ctx, s.handler, event, 1)
+		_ = worker.Deliver(s.ctx, s.handler, event, 1)
 	}
 	return s.ctx.Err()
 }

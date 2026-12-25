@@ -1045,3 +1045,47 @@ func TestIndependentStreamPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestBroadcastSnapshot(t *testing.T) {
+	var (
+		old       []*subscription
+		again     []*subscription
+		remaining []*subscription
+		current   []*subscription
+		b, _, _   = testBus(t)
+		c         = newConsumer(b, topicKey{topic: "a"})
+		one       = newSubscription(c, nil)
+		two       = newSubscription(c, nil)
+		three     = newSubscription(c, nil)
+		add       = func(sub *subscription) {
+			t.Helper()
+			b.mu.Lock()
+			err := c.subscribeLocked(t.Context(), sub)
+			b.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	)
+	defer c.cancel()
+	c.signalReady()
+	add(one)
+	add(two)
+	old = c.subscriptions()
+	again = c.subscriptions()
+	if len(old) != 2 || len(again) != 2 || &old[0] != &again[0] {
+		t.Fatal("snapshot was not reused")
+	}
+	if err := one.Unsubscribe(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	remaining = c.subscriptions()
+	if len(remaining) != 1 || remaining[0] != two {
+		t.Fatal("removed subscription still visible")
+	}
+	add(three)
+	current = c.subscriptions()
+	if len(current) != 2 || current[0] != two || current[1] != three || old[0] != one || old[1] != two {
+		t.Fatal("unexpected mutation of broadcast snapshot")
+	}
+}

@@ -44,6 +44,27 @@ func TestBindingIndex(t *testing.T) {
 	check("a.two", true)
 	check("a.two.more", false)
 	b.setBinding(wild, nil, true)
+	for _, tc := range []struct{ pattern, match, miss string }{
+		{"a.two.*.paid", "a.two.x.paid", "a.two.x.more.paid"},
+		{"a.two.>", "a.two.x.more", "a.two"},
+		{"a.two.>", "a.two.extra", "a.twos.extra"},
+		{"*.paid", "order.paid", "order.x.paid"},
+		{"*", "order", "order.paid"},
+		{">", "order.paid", ""},
+	} {
+		sub := &subscription{ctx: t.Context(), channel: tc.pattern}
+		b.setBinding(sub, nil, false)
+		check(tc.match, true)
+		if tc.miss != "" {
+			check(tc.miss, false)
+		}
+		b.setBinding(sub, conn, false)
+		check(tc.match, false)
+		b.setBinding(sub, nil, true)
+		if len(b.wildcards) != 0 {
+			t.Fatal("stale wildcard binding", tc.pattern)
+		}
+	}
 	check("a.one", false)
 	if b.restored.Load() != conn || b.bindings[conn] != 2 {
 		t.Fatal("missing completed bindings")
@@ -59,6 +80,14 @@ func TestBindingIndex(t *testing.T) {
 }
 
 func BenchmarkRestoringUnrelated(b *testing.B) {
+	benchmarkRestoring(b, "")
+}
+
+func BenchmarkRestoringUnrelatedWildcards(b *testing.B) {
+	benchmarkRestoring(b, ".*")
+}
+
+func benchmarkRestoring(b *testing.B, suffix string) {
 	for _, n := range []int{1, 100, 1000, 10000} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
 			var (
@@ -70,7 +99,7 @@ func BenchmarkRestoringUnrelated(b *testing.B) {
 				}
 			)
 			for i := range n {
-				bus.setBinding(&subscription{ctx: b.Context(), channel: "due:eventbus:room." + strconv.Itoa(i)}, conn, false)
+				bus.setBinding(&subscription{ctx: b.Context(), channel: "due:eventbus:room." + strconv.Itoa(i) + suffix}, nil, false)
 			}
 			for b.Loop() {
 				if ch, err := bus.restoring(conn, "due:eventbus:order.paid"); err != nil || ch != nil {

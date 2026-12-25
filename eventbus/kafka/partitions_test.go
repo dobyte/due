@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -104,4 +105,75 @@ func BenchmarkOpenPartitions(b *testing.B) {
 			}
 		})
 	}
+}
+
+type expansionReader struct {
+	*openingReader
+	parts []int32
+}
+
+func (r *expansionReader) Partitions(string) ([]int32, error) { return r.parts, nil }
+
+func (r *expansionReader) ConsumePartition(_ string, p int32, offset int64) (sarama.PartitionConsumer, error) {
+	if offset != sarama.OffsetOldest {
+		return nil, sarama.ErrOffsetOutOfRange
+	}
+	time.Sleep(time.Second)
+	if p == r.fail {
+		return nil, sarama.ErrUnknownTopicOrPartition
+	}
+	r.opened.Add(1)
+	return &trackedReader{partitionStub: &partitionStub{}, owner: r.openingReader}, nil
+}
+
+func TestRefreshParallelRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const count = partitionOpenLimit * 2
+		var (
+			wg sync.WaitGroup
+			b  = testBus(t)
+			c  = newConsumer(b, "a", driver.Broadcast)
+			r  = &expansionReader{
+				openingReader: &openingReader{readerStub: &readerStub{}, fail: 1},
+				parts:         make([]int32, count+1),
+			}
+			readers = make(map[int32]sarama.PartitionConsumer)
+			start   = time.Now()
+		)
+		defer func() { c.cancel(); wg.Wait() }()
+		b.client = &refreshClient{b.client.(*clientStub)}
+		b.consumer = r
+		for i := range count {
+			r.parts[i] = int32(i)
+		}
+		// A repeated metadata entry must not start an extra reader.
+		r.parts[count] = 0
+		c.signal(nil)
+		c.refreshPartitions(readers, &wg)
+		if time.Since(start) != 2*time.Second || len(readers) != count-1 || r.opened.Load() != count-1 {
+			t.Fatal(time.Since(start), len(readers), r.opened.Load())
+		}
+		select {
+		case <-c.ready:
+			t.Fatal("partial expansion reported ready")
+		default:
+		}
+		r.fail = -1
+		c.refreshPartitions(readers, &wg)
+		if len(readers) != count || r.opened.Load() != count || time.Since(start) != 3*time.Second {
+			t.Fatal("retry reopened healthy partitions", len(readers), r.opened.Load())
+		}
+		select {
+		case <-c.ready:
+		default:
+			t.Fatal("retry did not restore readiness")
+		}
+		r.parts = append(r.parts, count)
+		time.AfterFunc(time.Second/2, c.cancel)
+		c.refreshPartitions(readers, &wg)
+		wg.Wait()
+		if r.closed.Load() != count+1 {
+			t.Fatal("reader leaked after cancellation", r.opened.Load(), r.closed.Load())
+		}
+	})
 }

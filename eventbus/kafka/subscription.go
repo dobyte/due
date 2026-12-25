@@ -28,6 +28,7 @@ func (s *subscription) Unsubscribe(_ context.Context) error {
 		c.pending = slices.DeleteFunc(c.pending, func(other *subscription) bool { return s == other })
 	}
 	c.subs = slices.DeleteFunc(c.subs, func(other *subscription) bool { return s == other })
+	c.snapshot = nil
 	if len(c.subs) == 0 && len(c.pending) == 0 {
 		c.cancel()
 	}
