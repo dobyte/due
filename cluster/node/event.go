@@ -147,7 +147,12 @@ func (e *event) Task(fn func(ctx Context)) {
 //
 // It automatically cancels every function in the defer call stack.
 func (e *event) Next() error {
-	return e.node.scheduler.dispatch(e)
+	if err := e.node.scheduler.dispatch(e); err != nil {
+		return err
+	}
+	// Actors receive independent clones, so no Actor.Next cancels the source.
+	e.releaseDefer()
+	return nil
 }
 
 // Proxy returns the node proxy.
@@ -451,6 +456,12 @@ func (e *event) compareVersionRecycle(version int32) {
 
 // release releases the event object.
 func (e *event) release() {
+	e.reset()
+	e.node.evtPool.Put(e)
+}
+
+// reset retains the empty chain for the next delivery.
+func (e *event) reset() {
 	e.ctx = context.Background()
 	e.gid = ""
 	e.cid = 0
@@ -458,10 +469,5 @@ func (e *event) release() {
 	e.event = 0
 	e.actor.Store(nil)
 
-	if e.chain != nil {
-		e.chain.Release()
-		e.chain = nil
-	}
-
-	e.node.evtPool.Put(e)
+	e.releaseDefer()
 }

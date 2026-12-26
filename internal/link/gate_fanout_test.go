@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -209,5 +210,47 @@ func TestGateLinkerMulticastIndirectFanOut(t *testing.T) {
 				t.Fatalf("push counts = (%d, %d), want (1, 1)", first.pushCount.Load(), second.pushCount.Load())
 			}
 		})
+	}
+}
+
+func TestIndirectMulticastTargetCounts(t *testing.T) {
+	const n = 96
+	var (
+		visits   [n]atomic.Int32
+		linker   = newGateLinker()
+		targets  = make([]int64, 0, n+1)
+		provider = &gateProviderStub{pushFn: func(_ context.Context, _ cluster.Session, uid int64, _ bool, _ buffer.Buffer) error {
+			if uid < 1 || uid > n {
+				t.Errorf("unexpected target %d", uid)
+				return nil
+			}
+			visits[uid-1].Add(1)
+			return nil
+		}}
+	)
+	_, addr := startGateServer(t, provider)
+	t.Cleanup(func() { _ = linker.Close() })
+	linker.dispatcher.ReplaceServices(gateService("gate-1", addr))
+	for i := range n {
+		uid := int64(i + 1)
+		linker.sources.Store(uid, "gate-1")
+		targets = append(targets, uid)
+	}
+	// Each occurrence is an independent delivery, including duplicate UIDs.
+	targets = append(targets, 1)
+	total, err := linker.Multicast(t.Context(), &MulticastArgs{
+		Kind: cluster.User, Targets: targets, Ack: true, Message: &Message{Route: 1, Data: []byte("hello")},
+	})
+	if err != nil || total != n+1 {
+		t.Fatal(total, err)
+	}
+	for i := range visits {
+		want := int32(1)
+		if i == 0 {
+			want++
+		}
+		if got := visits[i].Load(); got != want {
+			t.Errorf("target %d received %d, want %d", i+1, got, want)
+		}
 	}
 }

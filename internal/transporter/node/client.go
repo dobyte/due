@@ -32,6 +32,11 @@ func (c *Client) Trigger(ctx context.Context, event cluster.Event, cid, uid int6
 	return c.cli.Push(ctx, protocol.EncodeTriggerReq(0, event, cid, uid), cid)
 }
 
+// DeliverReqHeadroom returns the space needed to prepend the deliver header.
+func DeliverReqHeadroom() int {
+	return protocol.DeliverReqHeadroom()
+}
+
 // Deliver delivers a message to the node.
 func (c *Client) Deliver(ctx context.Context, cid, uid int64, buf buffer.Buffer) error {
 	if payload, ok := buf.(*buffer.Bytes); ok {

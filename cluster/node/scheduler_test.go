@@ -1,6 +1,7 @@
 package node
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -184,4 +185,122 @@ func BenchmarkSchedulerLoadActor(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestSchedulerRebindIndexes(t *testing.T) {
+	var (
+		s       = newTestScheduler()
+		old     = registerTestActor(s, "room", "old")
+		current = registerTestActor(s, "room", "new")
+		player  = registerTestActor(s, "player", "1")
+	)
+	for i := range 1024 {
+		uid := int64(i + 1)
+		for _, act := range []*Actor{old, player, current, current} {
+			if err := s.bindActor(uid, act.Kind(), act.ID()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, ok := old.binds.Load(uid); ok || s.doUnbindActor(uid, "room", old) {
+			t.Fatal("previous actor retained or removed the new binding")
+		}
+		if _, ok := current.binds.Load(uid); !ok {
+			t.Fatal("replacement is missing its reverse binding")
+		}
+		if err := s.unbindActor(uid, "room"); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := current.binds.Load(uid); ok {
+			t.Fatal("reverse binding survived unbind")
+		}
+		if got, _ := s.loadActor(uid, "player"); got != player {
+			t.Fatal("other kind was removed")
+		}
+	}
+}
+
+func TestSchedulerConcurrentRebindDestroy(t *testing.T) {
+	var (
+		wg   sync.WaitGroup
+		s    = newTestScheduler()
+		old  = registerTestActor(s, "room", "old")
+		next = registerTestActor(s, "room", "next")
+	)
+	const count = 128
+	for i := range count {
+		if err := s.bindActor(int64(i+1), "room", "old"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, act := range []*Actor{old, next, next} {
+		wg.Go(func() {
+			for i := range count {
+				uid := int64(i + 1)
+				if err := s.bindActor(uid, "room", act.ID()); err != nil && (act != old || !errors.Is(err, errors.ErrActorNotStarted)) {
+					t.Error(err)
+				}
+				if i%2 == 0 {
+					_ = s.unbindActor(uid, "room")
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		old.state.Store(destroyed)
+		s.unbindAllActor(old)
+	})
+	wg.Wait()
+	for i := range count {
+		uid := int64(i + 1)
+		current, bound := s.loadActor(uid, "room")
+		_, retained := old.binds.Load(uid)
+		_, indexed := next.binds.Load(uid)
+		if retained || indexed != bound || (bound && current != next) || (i%2 == 1 && !bound) {
+			t.Fatalf("inconsistent binding for uid %d: retained=%t bound=%t indexed=%t", uid, retained, bound, indexed)
+		}
+	}
+}
+
+func TestEventSnapshotMembership(t *testing.T) {
+	var (
+		wg     sync.WaitGroup
+		both   []*Actor
+		a      = &Actor{}
+		b      = &Actor{}
+		entity = newEventEntity(a)
+		before = entity.snapshot()
+	)
+	entity.add(a)
+	if &before[0] != &entity.snapshot()[0] {
+		t.Fatal("duplicate subscription invalidated snapshot")
+	}
+	entity.add(b)
+	both = entity.snapshot()
+	entity.remove(a)
+	if len(before) != 1 || before[0] != a || len(both) != 2 || !slices.Contains(both, a) || !slices.Contains(both, b) {
+		t.Fatal("a published snapshot was mutated")
+	}
+	for range 4 {
+		wg.Go(func() {
+			for range 500 {
+				got := entity.snapshot()
+				if len(got) > 2 || !slices.Contains(got, b) {
+					t.Error("lost permanent subscriber")
+					return
+				}
+			}
+		})
+	}
+	for range 500 {
+		entity.add(a)
+		entity.remove(a)
+	}
+	wg.Wait()
+	if got := entity.snapshot(); len(got) != 1 || got[0] != b {
+		t.Fatal("removed actor still subscribed")
+	}
+	entity.remove(b)
+	if len(entity.snapshot()) != 0 {
+		t.Fatal("last subscriber retained")
+	}
 }

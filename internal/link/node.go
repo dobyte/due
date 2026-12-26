@@ -9,9 +9,11 @@ import (
 	"github.com/dobyte/due/v2/core/endpoint"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/internal/dispatcher"
+	"github.com/dobyte/due/v2/internal/packetbuf"
 	"github.com/dobyte/due/v2/internal/transporter/node"
 	"github.com/dobyte/due/v2/locate"
 	"github.com/dobyte/due/v2/log"
+	"github.com/dobyte/due/v2/packet"
 	"github.com/dobyte/due/v2/registry"
 	"golang.org/x/sync/errgroup"
 )
@@ -52,7 +54,7 @@ type nodeChange struct {
 }
 
 type NodeLinker struct {
-	hints      sizeHints
+	encoder    packetbuf.Encoder
 	watches    *watchGroup                 // Watch lifetime
 	opts       *Options                    // Options
 	builder    *node.Builder               // Builder
@@ -517,7 +519,12 @@ func (l *NodeLinker) doBuildClient(nid string) (*node.Client, error) {
 
 // PackMessage packs a message into a buffer, optionally encrypting its payload.
 func (l *NodeLinker) PackMessage(message *Message, encrypt bool) (buffer.Buffer, error) {
-	return l.hints.packMessage(l.opts.Codec, l.opts.Encryptor, message, encrypt, 0)
+	headroom := packet.MessageBufferHeadroom()
+	if headroom > 0 {
+		// Packers without in-place support keep the original Marshal path.
+		headroom += node.DeliverReqHeadroom()
+	}
+	return packMessage(&l.encoder, l.opts.Codec, l.opts.Encryptor, message, encrypt, headroom)
 }
 
 // doPackBuffer encodes message, encrypting the encoded bytes when encrypt is true.

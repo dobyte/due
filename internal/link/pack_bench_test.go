@@ -23,13 +23,15 @@ func BenchmarkProtobufPack(b *testing.B) {
 		{"small", 0},
 		{"4KiB", 1},
 		{"10pctLarge", 10},
+		{"alternatingRoutes", 1},
 	} {
 		b.Run(test.name, func(b *testing.B) {
 			var (
-				i      int
-				linker = &GateLinker{opts: &Options{Codec: proto.DefaultCodec}}
-				small  = &Message{Route: 1, Seq: 1, Data: wrapperspb.Bytes(make([]byte, 8))}
-				large  = &Message{Route: 1, Seq: 1, Data: wrapperspb.Bytes(make([]byte, 4096))}
+				i         int
+				linker    = &GateLinker{opts: &Options{Codec: proto.DefaultCodec}}
+				small     = &Message{Route: 1, Seq: 1, Data: wrapperspb.Bytes(make([]byte, 8))}
+				large     = &Message{Route: 1, Seq: 1, Data: wrapperspb.Bytes(make([]byte, 4096))}
+				alternate = test.name == "alternatingRoutes"
 			)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -37,6 +39,9 @@ func BenchmarkProtobufPack(b *testing.B) {
 				i++
 				if i == test.every {
 					msg = large
+					if alternate {
+						msg.Route ^= 256
+					}
 					i = 0
 				}
 				buf, err := linker.PackMessage(msg, true)
@@ -52,11 +57,13 @@ func BenchmarkProtobufPack(b *testing.B) {
 // BenchmarkGateLinkerPackMessage measures the JSON pack path for a typical business payload.
 func BenchmarkGateLinkerPackMessage(b *testing.B) {
 	linker := NewGateLinker(context.Background(), baseLinkOptions())
+	defer linker.Close()
 
 	tests := []struct {
 		name string
 		size int
 	}{
+		{name: "small", size: 8},
 		{name: "1KB", size: 1024},
 		{name: "4KB", size: 4 * 1024},
 	}

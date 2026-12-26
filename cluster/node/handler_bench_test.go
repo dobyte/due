@@ -9,12 +9,51 @@ import (
 	"github.com/dobyte/due/v2/encoding"
 	"github.com/dobyte/due/v2/encoding/json"
 	"github.com/dobyte/due/v2/encoding/proto"
+	"github.com/dobyte/due/v2/errors"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 // Exercise the normal codec and packet writer without a live gateway.
 type handlerBenchContext struct {
 	*request
+}
+
+// Exercise request.Response up to endpoint resolution without a live gateway.
+func BenchmarkGatewayResponseLookup(b *testing.B) {
+	var (
+		n   = NewNode(WithCodec(proto.DefaultCodec))
+		r   = &request{node: n, ctx: b.Context(), gid: "missing-gate", cid: 42, route: 1, seq: 1}
+		msg = wrapperspb.Int64(42)
+	)
+	defer n.cancel()
+	setWorking(n)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := r.Response(msg); err != errors.ErrNotFoundEndpoint {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkHookSnapshot(b *testing.B) {
+	for _, kind := range []string{"contiguous", "segmented", "decrypted"} {
+		b.Run(kind, func(b *testing.B) {
+			var (
+				raw = make([]byte, 4096)
+				r   = &request{node: newTestRequestNode(), message: raw}
+			)
+			if kind == "segmented" {
+				r.message = buffer.NewNocopyBuffer(raw[:2048], raw[2048:])
+			} else if kind == "decrypted" {
+				r.plaintext = make([]byte, len(raw))
+			}
+			defer r.release()
+			b.ReportAllocs()
+			for b.Loop() {
+				r.clone(true).release()
+			}
+		})
+	}
 }
 
 // Round-trip a typed payload through both local queues with one request in flight.

@@ -57,6 +57,7 @@ type securityState struct {
 // of that connection.
 type securedConn struct {
 	network.Conn
+	cid     int64
 	manager *securityManager
 	state   *securityState
 	pushMu  sync.Mutex
@@ -64,11 +65,25 @@ type securedConn struct {
 
 // Push seals the payload of buf with the session key and pushes the result.
 func (c *securedConn) Push(buf buffer.Buffer) error {
-	c.pushMu.Lock()
-	err := c.manager.push(c.Conn, c.state, buf)
-	c.pushMu.Unlock()
+	return c.PushIf(c.cid, buf)
+}
 
-	return err
+// PushIf preserves the ID through encryption and checks it at the actual enqueue.
+func (c *securedConn) PushIf(id int64, buf buffer.Buffer) error {
+	if id != c.cid {
+		return errors.ErrConnectionClosed
+	}
+	c.pushMu.Lock()
+	defer c.pushMu.Unlock()
+	return c.manager.push(newConnRef(id, c.Conn), c.state, buf)
+}
+
+// GraceCloseIf drains only the connection for which this session was created.
+func (c *securedConn) GraceCloseIf(id int64) error {
+	if id != c.cid {
+		return errors.ErrConnectionClosed
+	}
+	return newConnRef(id, c.Conn).graceClose()
 }
 
 // newSecurityManager creates a security manager from the gate options.
@@ -91,7 +106,7 @@ func (m *securityManager) wrap(conn network.Conn) network.Conn {
 	state := &securityState{}
 	value, loaded := m.states.LoadOrStore(cid, state)
 	state = value.(*securityState)
-	wrapped := &securedConn{Conn: conn, manager: m, state: state}
+	wrapped := &securedConn{Conn: conn, cid: cid, manager: m, state: state}
 	m.conns.Store(cid, wrapped)
 	if !loaded && m.timeout > 0 {
 		state.mu.Lock()
@@ -501,7 +516,7 @@ func (m *securityManager) pushFrame(conn network.Conn, frame []byte) {
 //
 // The original buffer is released only after the encrypted frame is pushed successfully. On any
 // failure it is left to the caller, which owns it until the push succeeds.
-func (m *securityManager) push(conn network.Conn, state *securityState, buf buffer.Buffer) error {
+func (m *securityManager) push(ref connRef, state *securityState, buf buffer.Buffer) error {
 	session := state.session.Load()
 
 	if session == nil {
@@ -526,7 +541,7 @@ func (m *securityManager) push(conn network.Conn, state *securityState, buf buff
 		return err
 	}
 
-	if err = conn.Push(packed); err != nil {
+	if err = ref.push(packed); err != nil {
 		packed.Release()
 		return err
 	}

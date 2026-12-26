@@ -207,8 +207,9 @@ func (r *Router) handle(req *request) {
 
 	route, ok := r.routes[req.route]
 	if !ok && r.defaultRouteHandler == nil {
+		id := req.route
 		req.compareVersionRecycle(version)
-		log.Warnf("message routing does not register handler function, route: %v", req.route)
+		log.Warnf("message routing does not register handler function, route: %v", id)
 		return
 	}
 

@@ -76,9 +76,10 @@ proxy.AddRouteHandler(105, node.Handle(increment, node.Async, onError))
 
 ## 本地验证
 
-在仓库根目录执行以下命令。基准分别测量处理器、Actor 本地往返、异步任务、钩子、中间件和 Protobuf 打包，不包含网络 I/O。打包基准同时覆盖小包、4 KiB 消息和同一路由每 10 条消息含 1 条大包的场景。
+在仓库根目录执行以下命令。基准覆盖处理器、Actor 本地往返、异步任务、钩子快照、中间件、Protobuf 和 JSON 打包，以及跨 Node 投递的传输头编码。网关回复查找基准执行到找不到网关端点为止，可单独观察响应对象的分配。所有基准均不包含网络 I/O。
 
 ```shell
-go test -race ./cluster/node ./internal/link
-go test -run '^$' -bench '^Benchmark(RouteHandler|TypedActorRoundTrip|RouteStages|ProtobufPack)$' -benchmem ./cluster/node ./internal/link
+go test -race ./cluster/node ./internal/link ./internal/transporter/node
+go test -run '^$' -bench '^Benchmark(RouteHandler|TypedActorRoundTrip|RouteStages|GatewayResponseLookup|HookSnapshot)$' -benchmem ./cluster/node
+go test -run '^$' -bench '^Benchmark(ProtobufPack|GateLinkerPackMessage|NodeDeliverFrame)$' -benchmem ./internal/link ./internal/transporter/node
 ```

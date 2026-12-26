@@ -13,6 +13,7 @@ import (
 	"github.com/dobyte/due/v2/core/info"
 	"github.com/dobyte/due/v2/core/security/handshake"
 	"github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/internal/packetbuf"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/mode"
 	"github.com/dobyte/due/v2/network"
@@ -39,6 +40,7 @@ type EventHandler func(conn *Conn)
 // well as message sending and receiving.
 type Client struct {
 	component.Base
+	encoder             packetbuf.Encoder  // shared by all connections of this client
 	opts                *options           // options
 	ctx                 context.Context    // context
 	cancel              context.CancelFunc // cancel function

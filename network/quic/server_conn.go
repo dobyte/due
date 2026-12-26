@@ -95,12 +95,25 @@ func (c *serverConn) Unbind() error {
 // The message is written to the send queue. Ownership of buf is transferred to the network layer
 // only when Push returns nil; otherwise releasing the buffer is left to the caller.
 func (c *serverConn) Push(buf buffer.Buffer) error {
+	return c.push(nil, buf)
+}
+
+// PushIf enqueues only for the captured generation. A failed call leaves buf
+// with the caller. The read lock excludes reuse until the write completes.
+func (c *serverConn) PushIf(id int64, buf buffer.Buffer) error {
+	return c.push(&id, buf)
+}
+
+func (c *serverConn) push(expected *int64, buf buffer.Buffer) error {
 	if buf == nil || buf.Len() == 0 {
 		return errors.ErrInvalidMessage
 	}
 
 	c.rw.RLock()
-
+	if expected != nil && c.id != *expected {
+		c.rw.RUnlock()
+		return errors.ErrConnectionClosed
+	}
 	if err := c.checkState(); err != nil {
 		c.rw.RUnlock()
 		return err
@@ -126,7 +139,7 @@ func (c *serverConn) Close(force ...bool) error {
 	if len(force) > 0 && force[0] {
 		return c.forceClose()
 	}
-	return c.graceClose()
+	return c.graceClose(nil)
 }
 
 // CloseIf closes the connection forcibly when it is still the connection with the given ID.
@@ -322,27 +335,39 @@ func (c *serverConn) uncheckAuthorize() {
 	}
 }
 
+// GraceCloseIf drains the write queue only for the captured connection ID.
+func (c *serverConn) GraceCloseIf(id int64) error {
+	return c.graceClose(&id)
+}
+
 // graceClose closes the connection gracefully.
 //
 // It writes the close signal, waits for the write queue to drain and then closes the connection,
 // so that as many buffered messages as possible are delivered. When a graceful close timeout is
 // configured, a queue that has not drained in time disconnects the underlying connection directly
 // to end the wait forcibly.
-func (c *serverConn) graceClose() error {
+func (c *serverConn) graceClose(expected *int64) error {
+	c.rw.RLock()
+	if expected != nil && c.id != *expected {
+		c.rw.RUnlock()
+		return errors.ErrConnectionClosed
+	}
 	if !c.state.CompareAndSwap(int32(network.ConnOpened), int32(network.ConnHanged)) {
+		c.rw.RUnlock()
 		return errors.ErrConnectionNotOpened
 	}
-
 	c.uncheckAuthorize()
-
-	c.rw.RLock()
 	if c.qc == nil {
 		c.rw.RUnlock()
 		return errors.ErrConnectionClosed
 	}
-	qc := c.qc
-	q := c.queue
-	err := q.Write(buffer.NewBytes(nil))
+	var (
+		claimed bool
+		id      = c.id
+		qc      = c.qc
+		q       = c.queue
+		err     = q.Write(buffer.NewBytes(nil))
+	)
 	c.rw.RUnlock()
 
 	if err == nil {
@@ -357,7 +382,11 @@ func (c *serverConn) graceClose() error {
 		}
 	}
 
-	if c.state.Swap(int32(network.ConnClosed)) == int32(network.ConnClosed) {
+	// A force close can finish and recycle the object during the drain.
+	c.rw.RLock()
+	claimed = c.id == id && c.state.CompareAndSwap(int32(network.ConnHanged), int32(network.ConnClosed))
+	c.rw.RUnlock()
+	if !claimed {
 		return errors.ErrConnectionClosed
 	}
 
@@ -390,7 +419,7 @@ func (c *serverConn) recycleClose(stream *quic.Stream, id int64) {
 	c.rw.RUnlock()
 
 	if match {
-		c.forceClose()
+		_ = c.CloseIf(id)
 	}
 }
 

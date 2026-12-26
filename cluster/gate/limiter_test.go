@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/dobyte/due/v2/cluster"
+	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/packet"
 )
 
@@ -588,4 +589,12 @@ func BenchmarkConnLimiterLazyCreate(b *testing.B) {
 		r.allow(cid)
 		r.remove(cid)
 	}
+}
+
+// CloseIf preserves the mock's synchronous close callback.
+func (c *deferredCloseConn) CloseIf(id int64) error {
+	if c.ID() != id {
+		return errors.ErrConnectionClosed
+	}
+	return c.Close(true)
 }

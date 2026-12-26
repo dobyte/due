@@ -973,13 +973,12 @@ func TestStatTracksMutations(t *testing.T) {
 	assertStat(cluster.User, 0)
 }
 
-// TestDoBatchPushEmpty verifies the defensive empty-input branch of doBatchPush, which is not
-// reachable through the exported batch helpers because they all return early for an empty set.
+// TestDoBatchPushEmpty verifies that an empty snapshot releases its buffer.
 func TestDoBatchPushEmpty(t *testing.T) {
 	s := newSession()
 	buf := buffer.NewBytes([]byte("data"))
 
-	n, err := s.doBatchPush(false, buf, 0)
+	n, err := s.doBatchPush(false, buf, nil)
 	if n != 0 || err != nil {
 		t.Errorf("doBatchPush() = (%d, %v), want (0, nil)", n, err)
 	}
@@ -1026,14 +1025,14 @@ func TestDoBatchPushBoundedFanOut(t *testing.T) {
 		peak     atomic.Int64
 	)
 
-	conns := make([]network.Conn, 0, total)
+	conns := make([]connRef, 0, total)
 	for range total {
-		conns = append(conns, &blockingPushConn{
+		conns = append(conns, newConnRef(0, &blockingPushConn{
 			release:  release,
 			started:  &started,
 			inFlight: &inFlight,
 			peak:     &peak,
-		})
+		}))
 	}
 
 	s := newSession()
@@ -1047,7 +1046,7 @@ func TestDoBatchPushBoundedFanOut(t *testing.T) {
 
 	go func() {
 		defer close(done)
-		n, pushE = s.doBatchPush(false, buf, total, conns)
+		n, pushE = s.doBatchPush(false, buf, conns)
 	}()
 
 	waitForCondition(t, 2*time.Second, func() bool {
@@ -1134,5 +1133,92 @@ func TestPublishSnapshotInvalidatesOnSubscriptionChange(t *testing.T) {
 	}
 	if first.pushes != 2 || second.pushes != 2 {
 		t.Fatalf("push counts = (%d, %d), want (2, 2)", first.pushes, second.pushes)
+	}
+}
+
+// countedBatchBuffer tracks ownership without examining a released pooled buffer.
+type countedBatchBuffer struct {
+	buffer.Buffer
+	delayed  int
+	releases atomic.Int64
+}
+
+func (b *countedBatchBuffer) Delay(n int) { b.delayed = n }
+func (b *countedBatchBuffer) Release()    { b.releases.Add(1) }
+
+type batchTestConn struct {
+	stubConn
+	panicPush  bool
+	panicClose bool
+	attempts   atomic.Int64
+}
+
+func (c *batchTestConn) Push(buf buffer.Buffer) error {
+	c.attempts.Add(1)
+	if c.panicPush {
+		panic("push")
+	}
+	return c.stubConn.Push(buf)
+}
+
+func (c *batchTestConn) Close(force ...bool) error {
+	if c.panicClose {
+		panic("close")
+	}
+	return c.stubConn.Close(force...)
+}
+
+func TestBatchPushOwnership(t *testing.T) {
+	const n = defaultBatchPushConcurrency * 4
+	for _, allFail := range []bool{false, true} {
+		var (
+			buf   countedBatchBuffer
+			conns = make([]connRef, n)
+		)
+		for i := range conns {
+			c := &batchTestConn{}
+			switch {
+			case allFail || i%4 == 0:
+				c.pushErr = errors.ErrConnectionClosed
+			case i%4 == 1:
+				c.panicPush = true
+			case i == 2:
+				c.panicClose = true
+			}
+			conns[i] = newConnRef(c.ID(), c)
+		}
+		sent, err := newSession().doBatchPush(true, &buf, conns)
+		if allFail {
+			if sent != 0 || !errors.Is(err, errors.ErrConnectionClosed) {
+				t.Fatal(sent, err)
+			}
+		} else if sent != n/2 || err != nil {
+			t.Fatal(sent, err)
+		}
+		if buf.delayed != n || buf.releases.Load() != n {
+			t.Fatal("incorrect release count", buf.delayed, buf.releases.Load())
+		}
+		for _, conn := range conns {
+			c := conn.conn.(*batchTestConn)
+			if c.attempts.Load() != 1 || (!c.panicClose && c.closes != c.pushes) {
+				t.Fatal("incorrect delivery or disconnect count")
+			}
+		}
+	}
+}
+
+func TestBroadcastUsesSnapshotLength(t *testing.T) {
+	var (
+		s   = newSession()
+		buf countedBatchBuffer
+	)
+	for i := range 80 {
+		s.addConn(newMockConn(int64(i + 1)))
+	}
+	// Simulate a stale capacity estimate while shards are being copied.
+	s.connCount.Store(3)
+	count, err := s.broadcast(cluster.Conn, false, &buf)
+	if err != nil || count != 80 || buf.delayed != 80 || buf.releases.Load() != 80 {
+		t.Fatal(count, err, buf.delayed, buf.releases.Load())
 	}
 }

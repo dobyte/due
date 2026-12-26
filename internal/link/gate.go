@@ -10,8 +10,10 @@ import (
 	"github.com/dobyte/due/v2/core/endpoint"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/internal/dispatcher"
+	"github.com/dobyte/due/v2/internal/packetbuf"
 	"github.com/dobyte/due/v2/internal/transporter/gate"
 	"github.com/dobyte/due/v2/locate"
+	"github.com/dobyte/due/v2/packet"
 	"github.com/dobyte/due/v2/registry"
 	"golang.org/x/sync/errgroup"
 )
@@ -19,7 +21,7 @@ import (
 const gateRPCAttempts = 2
 
 type GateLinker struct {
-	hints      sizeHints
+	encoder    packetbuf.Encoder
 	watches    *watchGroup // Watch lifetime
 	opts       *Options    // Options
 	bindMu     sync.Mutex
@@ -619,20 +621,21 @@ func (l *GateLinker) doIndirectMulticast(ctx context.Context, args *MulticastArg
 // doMulticast pushes a message to each target concurrently and reports how many succeeded.
 func (l *GateLinker) doMulticast(ctx context.Context, kind cluster.Session, targets []int64, disconnect bool, message buffer.Buffer, ack bool) (total int64, err error) {
 	// A missing session must not cancel delivery to the other recipients.
-	var eg errgroup.Group
-
-	for i := range targets {
-		target := targets[i]
-
-		eg.Go(func() error {
+	var (
+		eg   errgroup.Group
+		next atomic.Int64
+		// Share one closure but keep independent RPCs, including each target's ACK retries.
+		push = func() error {
+			target := targets[next.Add(1)-1]
 			if err := l.doPush(ctx, kind, target, disconnect, message, ack); err != nil {
 				return err
 			}
-
 			atomic.AddInt64(&total, 1)
-
 			return nil
-		})
+		}
+	)
+	for range targets {
+		eg.Go(push)
 	}
 
 	if err = eg.Wait(); err != nil && total == 0 {
@@ -944,7 +947,8 @@ func (l *GateLinker) doBuildClient(gid string) (*gate.Client, error) {
 
 // PackMessage packs a message into a buffer, optionally encrypting its payload.
 func (l *GateLinker) PackMessage(message *Message, encrypt bool) (buffer.Buffer, error) {
-	return l.hints.packMessage(l.opts.Codec, l.opts.Encryptor, message, encrypt, gate.PushReqHeadroom())
+	headroom := packet.MessageBufferHeadroom() + gate.PushReqHeadroom()
+	return packMessage(&l.encoder, l.opts.Codec, l.opts.Encryptor, message, encrypt, headroom)
 }
 
 // PackBuffer encodes message, encrypting the encoded bytes when encrypt is true.

@@ -39,9 +39,11 @@ type request struct {
 	route     int32                 // Message route number
 	message   any                   // Message data
 	plaintext []byte                // Message plaintext
+	plainBuf  *buffer.Bytes         // Owned only by an asynchronous hook snapshot
 	cache     []byte                // Serialized message cache, reused across clones to avoid re-serializing
 	version   atomic.Int32          // Version number
 	routeHook bool                  // Hook or its detached task, never owns the main route
+	hookCopy  bool                  // Only detached hook tasks own their snapshot bytes
 	chain     *chains.Chain         // Call chain
 	actor     atomic.Pointer[Actor] // Current actor
 }
@@ -185,11 +187,14 @@ func (r *request) clone(hook bool) *request {
 	c.seq = r.seq
 	c.route = r.route
 	c.routeHook = hook
+	c.hookCopy = hook
 	c.actor.Store(r.actor.Load())
 
 	switch m := r.message.(type) {
 	case *buffer.Bytes:
 		c.message = clonePayload(m.Bytes(), hook)
+	case *buffer.NocopyBuffer:
+		c.message = cloneSegments(m, hook)
 	case buffer.Buffer:
 		message := make([]byte, m.Len())
 		offset := 0
@@ -220,13 +225,46 @@ func (r *request) clone(hook bool) *request {
 
 	// The plaintext may share its backing array with the message of this request, and the message is
 	// released once the request is recycled; copy it to keep the clone independent.
-	c.plaintext = slices.Clone(r.plaintext)
+	if hook && len(r.plaintext) > 0 && len(r.plaintext) <= maxPooledPayload {
+		c.plainBuf = buffer.MallocBytes(len(r.plaintext))
+		c.plaintext = c.plainBuf.Bytes()[:len(r.plaintext):len(r.plaintext)]
+		copy(c.plaintext, r.plaintext)
+	} else {
+		c.plaintext = slices.Clone(r.plaintext)
+	}
 
 	return c
 }
 
+// Keep the concrete receiver so the visitor and its cursor can stay on the stack.
+func cloneSegments(src *buffer.NocopyBuffer, hook bool) any {
+	var (
+		buf  *buffer.Bytes
+		data []byte
+		dst  []byte
+		size = src.Len()
+	)
+	if hook && size > 0 && size <= maxPooledPayload {
+		buf = buffer.MallocBytes(size)
+		data = buf.Bytes()
+	} else {
+		data = make([]byte, size)
+	}
+	dst = data
+	src.VisitBytes(func(part []byte) bool {
+		dst = dst[copy(dst, part):]
+		return true
+	})
+	if buf != nil {
+		// Match the zero-filled slice fallback even for a short visit.
+		clear(dst)
+		return buf
+	}
+	return data
+}
+
 // A hook task always releases its private request. Public clones retain
-// their independent byte slices and segmented buffers still use VisitBytes.
+// their independent byte slices.
 func clonePayload(data []byte, hook bool) any {
 	if hook && len(data) > 0 && len(data) <= maxPooledPayload {
 		buf := buffer.MallocBytes(len(data))
@@ -514,12 +552,7 @@ func (r *request) Deliver(args *cluster.DeliverArgs) error {
 func (r *request) Reply(message *cluster.Message) error {
 	switch {
 	case r.gid != "": // From a gateway
-		return r.node.proxy.Push(r.ctx, &cluster.PushArgs{
-			GID:     r.gid,
-			Kind:    cluster.Conn,
-			Target:  r.cid,
-			Message: message,
-		})
+		return r.replyGate(message)
 	case r.pid != "": // From an actor
 		return r.replyActor(message)
 	case r.nid != "": // From another node
@@ -537,6 +570,15 @@ func (r *request) Reply(message *cluster.Message) error {
 	}
 }
 
+func (r *request) replyGate(message *cluster.Message) error {
+	return r.node.proxy.Push(r.ctx, &cluster.PushArgs{
+		GID:     r.gid,
+		Kind:    cluster.Conn,
+		Target:  r.cid,
+		Message: message,
+	})
+}
+
 func (r *request) replyActor(message *cluster.Message) error {
 	if actor, ok := r.node.scheduler.doLoad(r.pid); ok {
 		return actor.Deliver(r.uid, message)
@@ -546,8 +588,11 @@ func (r *request) replyActor(message *cluster.Message) error {
 
 // Response responds with a message.
 func (r *request) Response(message any) error {
-	// Keep the local envelope on the stack without changing gateway precedence.
-	if r.gid == "" && r.pid != "" {
+	// Keep gateway and actor envelopes on the stack, separate from remote delivery.
+	if r.gid != "" {
+		return r.replyGate(&cluster.Message{Route: r.route, Seq: r.seq, Data: message})
+	}
+	if r.pid != "" {
 		return r.replyActor(&cluster.Message{Route: r.route, Seq: r.seq, Data: message})
 	}
 	return r.Reply(&cluster.Message{
@@ -646,7 +691,16 @@ func (r *request) compareVersionRecycle(version int32) {
 //
 // Keep the version across pool cycles. The chain object is retained for reuse.
 func (r *request) release() {
+	if r.plainBuf != nil {
+		clear(r.plainBuf.Bytes())
+		r.plainBuf.Release()
+		r.plainBuf = nil
+	}
 	if b, ok := r.message.(buffer.Buffer); ok {
+		// In-place decryption may also have left plaintext in the snapshot body.
+		if r.hookCopy && r.plaintext != nil {
+			clear(b.Bytes())
+		}
 		b.Release()
 	}
 
@@ -659,6 +713,7 @@ func (r *request) release() {
 	r.seq = 0
 	r.route = 0
 	r.routeHook = false
+	r.hookCopy = false
 	r.message = nil
 	r.plaintext = nil
 	r.cache = nil

@@ -90,12 +90,25 @@ func (c *serverConn) Unbind() error {
 //
 // The caller controls when buf is released when the send fails.
 func (c *serverConn) Push(buf buffer.Buffer) error {
+	return c.push(nil, buf)
+}
+
+// PushIf enqueues only for the captured generation. A failed call leaves buf
+// with the caller. The read lock excludes reuse until the write completes.
+func (c *serverConn) PushIf(id int64, buf buffer.Buffer) error {
+	return c.push(&id, buf)
+}
+
+func (c *serverConn) push(expected *int64, buf buffer.Buffer) error {
 	if buf.Len() == 0 {
 		return errors.ErrInvalidMessage
 	}
 
 	c.rw.RLock()
-
+	if expected != nil && c.id != *expected {
+		c.rw.RUnlock()
+		return errors.ErrConnectionClosed
+	}
 	if err := c.checkState(); err != nil {
 		c.rw.RUnlock()
 		return err
@@ -122,7 +135,7 @@ func (c *serverConn) Close(force ...bool) error {
 	if len(force) > 0 && force[0] {
 		return c.forceClose()
 	} else {
-		return c.graceClose()
+		return c.graceClose(nil)
 	}
 }
 
@@ -305,27 +318,39 @@ func (c *serverConn) uncheckAuthorize() {
 	}
 }
 
+// GraceCloseIf drains the write queue only for the captured connection ID.
+func (c *serverConn) GraceCloseIf(id int64) error {
+	return c.graceClose(&id)
+}
+
 // graceClose closes the connection gracefully.
 //
 // It writes a close signal and waits for the write queue to drain before closing the connection, so
 // that buffered messages can be delivered as far as possible. When a graceful close timeout is
 // configured, the underlying connection is closed once the timeout elapses before the queue drains,
 // which forces the wait to end.
-func (c *serverConn) graceClose() error {
+func (c *serverConn) graceClose(expected *int64) error {
+	c.rw.RLock()
+	if expected != nil && c.id != *expected {
+		c.rw.RUnlock()
+		return errors.ErrConnectionClosed
+	}
 	if !c.state.CompareAndSwap(int32(network.ConnOpened), int32(network.ConnHanged)) {
+		c.rw.RUnlock()
 		return errors.ErrConnectionNotOpened
 	}
-
 	c.uncheckAuthorize()
-
-	c.rw.RLock()
 	if c.conn == nil {
 		c.rw.RUnlock()
 		return errors.ErrConnectionClosed
 	}
-	conn := c.conn
-	q := c.queue
-	err := q.Write(buffer.NewBytes(nil))
+	var (
+		claimed bool
+		id      = c.id
+		conn    = c.conn
+		q       = c.queue
+		err     = q.Write(buffer.NewBytes(nil))
+	)
 	c.rw.RUnlock()
 
 	if err == nil {
@@ -339,7 +364,11 @@ func (c *serverConn) graceClose() error {
 		}
 	}
 
-	if c.state.Swap(int32(network.ConnClosed)) == int32(network.ConnClosed) {
+	// A force close can finish and recycle the object during the drain.
+	c.rw.RLock()
+	claimed = c.id == id && c.state.CompareAndSwap(int32(network.ConnHanged), int32(network.ConnClosed))
+	c.rw.RUnlock()
+	if !claimed {
 		return errors.ErrConnectionClosed
 	}
 
@@ -372,7 +401,7 @@ func (c *serverConn) recycleClose(conn net.Conn, id int64) {
 	c.rw.RUnlock()
 
 	if match {
-		c.forceClose()
+		_ = c.CloseIf(id)
 	}
 }
 

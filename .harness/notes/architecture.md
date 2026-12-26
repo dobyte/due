@@ -14,7 +14,7 @@
 | Go 要求 | 当前根模块与子模块声明 `go 1.27.0` |
 | 组织方式 | 多 Go module 单仓库；本次快照包含 30 个 `go.mod` |
 | 分析方法 | 静态阅读入口、集群、协议、并发及插件实现，并对照相关回归测试；未执行部署、测试或性能测量 |
-| 第 8.3 节路由补充 | 2026-12-22，基于 `v2-feature-route-handler` 的 `b94a5eb5` 及本轮优化，`due.Version = v2.6.8`，根模块与 30 个 `go.mod` 的仓库结构不变 |
+| 第 8.3 节路由补充 | 2026-12-22，基于 `v2-feature-route-handler` 的 `a68a2e89` 及本轮优化，`due.Version = v2.6.8`，全仓库共 30 个 `go.mod` |
 
 文中的“已实现”表示源码中存在相应路径，不等同于对所有故障条件给出保证。README 中的吞吐数字不作为本项目容量预算，旧指南里的默认值也不覆盖当前代码。
 
@@ -216,7 +216,11 @@ Gate Destroy 先切换 Shut 以拒绝新业务请求；内部断连清理仍可�
 
 Gate 内部的 session 支持 push、multicast、broadcast、subscribe、unsubscribe、publish。频道成员存储在具体 Gate 的内存中，断开连接时移除；跨 Gate 发布由链接器扇出，不是持久消息订阅系统。
 
-批量发送会共享缓冲区并增加释放计数。返回成功或成功数量通常表示相应入队路径成功，不代表所有玩家已经读取或处理。部分失败应结合成功计数和日志判断；需要业务确认的房间指令或资产通知应另建应用层 ACK/补拉协议。
+同一频道的 CID 和 UID 订阅操作在频道分片锁内同步更新连接属性和成员表。成员表保留订阅时的 CID。Gate 单播、多播、广播和频道发布都携带捕获的 CID，避免连接对象复用后将旧消息发送给新连接。广播逐个读取会话分片，把连接和 CID 追加到同一个切片。会话计数只用于预估容量，缓冲区的释放次数以实际快照长度为准。多播、广播和频道发布在锁外发送，单连接直接推送，多个连接由每批最多 64 个任务动态领取。每个目标消费一次缓冲区引用，推送失败时由 Gate 释放，成功时由网络层释放。只有推送成功才执行请求的断开操作。
+
+内置 TCP、KCP、WebSocket 和 QUIC 服务端连接提供可选的 `PushIf(id, buf)` 和 `GraceCloseIf(id)`。传输层在锁内核对 CID 后入队，优雅关闭在等待写队列排空后再次核对 CID。加密连接将原 CID 传递到密文入队步骤。强制关闭使用 `CloseIf(id)`。这些可选方法不改变 `network.Conn` 接口。未实现可选方法的插件只能在调用前检查 CID。若插件会复用连接对象，须实现相应方法才能消除检查与操作之间的竞态。
+
+返回成功或成功数量通常表示相应入队路径成功，不代表所有玩家已经读取或处理。部分失败应结合成功计数和日志判断；需要业务确认的房间指令或资产通知应另建应用层 ACK/补拉协议。
 
 源码：[cluster/gate/gate.go](../../cluster/gate/gate.go)、[cluster/gate/proxy.go](../../cluster/gate/proxy.go)、[cluster/gate/provider.go](../../cluster/gate/provider.go)、[cluster/gate/session.go](../../cluster/gate/session.go)。
 
@@ -290,7 +294,7 @@ sequenceDiagram
 
 按 UID 间接调用 Gate 时，若发送前找不到网关端点，调用方会清除仍指向该网关的位置缓存，再定位一次。若新位置也没有端点，同样清除失效缓存并返回错误。端点缺失、会话不存在和按 UID 查询得到离线结果共用一次重新定位机会。在线查询回查到同一 Gate 或无绑定时保留离线结果，定位到其他 Gate 才再次查询。ACK 推送收到会话不存在时，只有目标 Gate 改变才重发，定位到原 Gate 时保留本次推送的会话错误。超时或断链不会触发重新投递。显式指定 GID 的调用不会自动切换网关。
 
-间接多播独立处理各目标，单个目标失败不会取消其他推送。开启 ACK 后，部分成功时只计成功数，全部失败时返回 0 和错误。解绑仍允许同一 Gate 上的会话已不存在。
+Node 和 Mesh 间接多播共享一个投递函数，每个目标仍独立并发发起 RPC，重复的 UID 逐次投递。单个目标失败不会取消其他推送。开启 ACK 后，部分成功时只计成功数，全部失败时返回 0 和错误。解绑仍允许同一 Gate 上的会话已不存在。
 
 以上均不表示玩家已收到、解码或执行业务。对于需要确认的状态变更，业务协议应另设 request ID、应用层 ACK、补拉和去重。公网 Seq、内部 RPC seq、事件 ID 是不同概念，不应共同充当事务提交凭据。
 
@@ -326,6 +330,7 @@ request、event、middleware 使用对象池。Context version 标记执行阶�
 
 - `node.Handle` 在注册时按消息类型或有序请求响应类型对取得共享池，自动回复完成后清零回收。`node.Async` 将解析、业务调用、响应和回收一并交给 `ctx.Task`。`node.NoPool` 分开分配请求和响应，不延长 Context 或接收缓冲区的生命周期。
 - 普通处理器调用 `ctx.Task` 交出同一个 Context，随后应立即返回。每个 Context 最多一次 Task，不能与 Next 混用。任务被接受时取消原阶段的延迟回调。Task 不返回提交状态，Node 已进入 Shut 时不调度任务，原延迟回调保留。
+- 执行 `Defer` 前先分离本阶段的回调链。回调内成功转交 Task 或 Actor 后，旧链停止执行剩余回调，新阶段的回调独立保留。Actor 入队失败时恢复原链。事件 `ctx.Next()` 成功返回时取消此前的回调，之后注册的回调仍可执行。
 - 前置和后置路由钩子只借用请求。钩子内的 Task 使用独立的 Context 副本，副本回收时跳过后置钩子。钩子和它们的任务不能通过 `ctx.Next` 或 `Actor.Next` 转交请求。异步前置任务可能和主路由并发执行。
 - `Actor.Next` 成功后 Context 归 mailbox；失败时撤销阶段变更，所有权仍在调用方。成功后不得继续访问或自行释放原 Context。
 - `Clone` 复制请求元数据；字节与 Buffer 复制内容，普通对象可能通过 JSON 序列化路径克隆；标准 `context.Context` 引用仍共享。
@@ -339,9 +344,9 @@ request、event、middleware 使用对象池。Context version 标记执行阶�
 
 Actor 的 PID 由 `kind/id` 组成，存于当前 Node Scheduler 的本地表中。每个 Actor 拥有消息 mailbox、函数队列、dispatcher、Processor、用户绑定与处理器。框架没有对应的跨 Node Actor 注册、持久 mailbox 或自动迁移协议。
 
-请求经 Scheduler 按 `Route → Kind`、`UID + Kind → Actor` 定位；同一 UID 可绑定多个 Kind，每个 Kind 对应一个当前 Actor。请求缺少 UID、路由映射或绑定时返回具体错误。
+请求经 Scheduler 按 `Route → Kind`、`UID + Kind → Actor` 定位；同一 UID 可绑定多个 Kind，每个 Kind 对应一个当前 Actor。重新绑定同一 Kind 时，Scheduler 在 UID 分片锁内同时更新用户映射和 Actor 的反向记录。旧 Actor 销毁时只清理仍归它所有的绑定。请求缺少 UID、路由映射或绑定时返回具体错误。
 
-事件 `ctx.Next` 只向注册了该事件的可调度 Actor 投递：Scheduler 维护 `Event → Actor` 订阅索引，为订阅者 Clone 后投递，不扫描全部 Actor，也不是自动只发给该 UID 绑定的 Actor。连接事件广播的业务过滤、订阅者数量带来的扇出成本仍应由业务控制。
+事件 `ctx.Next` 向注册了该事件的所有可调度 Actor 投递，不按 UID 过滤。Scheduler 按事件缓存只读订阅快照，成员变化后由下一次分发重建。每次投递仍在锁外为各订阅者单独 Clone。事件对象回收时清空延迟回调和取消状态，保留空链供下次使用。连接事件广播的业务过滤、订阅者数量带来的扇出成本仍应由业务控制。
 
 多个 Kind 不应竞争同一 Route 的映射。Actor 创建后的动态处理器注册通过任务队列提交，API 返回并不一定意味着路由已生效；需要明确的初始化完成屏障。
 
@@ -358,7 +363,9 @@ Actor 的 PID 由 `kind/id` 组成，存于当前 Node Scheduler 的本地表中
 
 同队列自等待防护不能解决 Node 与 Actor 互相同步等待的循环；入队超时也不限制已入队函数的执行时长。跨执行域应优先采用异步请求和结果回投。
 
-Actor Init/Start/Destroy 生命周期回调不是全部在 Actor dispatcher 中执行。当前 `Actor.destroy` 关闭队列并清理剩余 Context，但没有 join dispatcher 或等待已运行 handler；Processor.Destroy 可在调用方执行。Node Destroy 也没有自动遍历并销毁所有 Actors。
+`Actor.Destroy()` 只移除当前实例，旧句柄不能销毁同 PID 的新实例。`Proxy.Kill` 按 PID 移除当前注册的实例。若销毁先于 Start 取得执行权，框架跳过 Start。若 Start 正在运行，销毁会先关闭队列、清理剩余 Context 和事件订阅，等 Start 退出后再调用 Processor.Destroy 并释放 Node 等待计数。Start 内可以调用自身的 Destroy。
+
+Actor 的生命周期回调可以在 dispatcher 之外执行。销毁不会等待已运行的 handler 退出。Node Destroy 也没有自动遍历并销毁所有 Actor。
 
 **业务建议**：先在 Actor 执行域标记业务终结、停止新工作、保存数据并处理状态版本，再由受控路径销毁；不要把 Destroy 当成“mailbox 全部处理完毕”的屏障。Actor 对象及 Timer 都应按一次生命周期管理。
 
@@ -422,9 +429,18 @@ TCP 默认最大连接数 5000、写队列 1024、心跳间隔 10 秒、resp 心
 | 内部 DRPC Call/Push | 内部层失败路径也可能释放其命令 Buffer；不能套用裸 network 的释放规则再次释放 |
 | 广播共享 Buffer | 发送前设置 `Delay(n)`，每个消费者负责一次释放，期间内容必须不变 |
 | 本地 Actor 的 `Push` 和 `Deliver` | 未配置加密器时，内置 Protobuf 编码结果为 1 字节至 64 KiB 的消息可直接写入池化 Buffer。请求处理结束或入队失败时释放，跨队列传递的仍是编码后的消息 |
-| Node 异步路由钩子 | 独立复制正文。连续的 `[]byte` 和 `*buffer.Bytes` 在 1 字节至 64 KiB 时可使用池化副本，随钩子任务的请求释放。公开的 `Context.Clone` 仍独立复制字节 |
+| Node 异步路由钩子 | 独立复制正文及已缓存的明文。`[]byte`、`*buffer.Bytes`、`*buffer.NocopyBuffer` 的正文和明文各自在 1 字节至 64 KiB 时可使用池化副本。释放前清空池化明文及可能包含明文的池化正文。公开的 `Context.Clone` 仍独立复制字节 |
 
-GateLinker 和 NodeLinker 为内置 Protobuf 的非加密打包各保留 256 个路由提示。首次超出预留容量的消息沿用分段打包。打包成功且正文与预留头部合计不超过 64 KiB 时，记录路由号。后续命中时按当前消息大小选择缓冲区，槽位冲突只会替换提示。该上限只约束缓冲区选择，消息大小仍由 Packer 校验。验证场景见 [Node 路由基准](../../cluster/node/handler_bench_test.go) 和 [打包基准](../../internal/link/pack_bench_test.go)。
+Client、GateLinker 和 NodeLinker 共用[池化编码实现](../../internal/packetbuf/encoder.go)。Client 在默认打包器、内置 Protobuf 或 JSON 且未开启会话安全和静态加密时，直接向预留包头的 Buffer 编码结构化消息。Client 初始容量为含包头的 128 字节，同一个 Client 下的连接共享容量提示。原始字节、空载荷、自定义编解码器和自定义打包器沿用原有发送流程。
+
+GateLinker 和 NodeLinker 在默认打包器下分别为 Push 和 Deliver 预留传输头，初始正文容量为 1024 字节。内置 Protobuf 和 JSON 在无需加密且编码结果超出初始缓冲区时，沿用分段打包。打包成功且正文与预留头部合计不超过 64 KiB 时，记录容量提示。该上限只约束容量提示，消息大小仍由 Packer 校验。
+
+如果 `Appender.Append` 返回偏移切片，且结果长度在原目标容量内，编码器先把内容复制回持有的缓冲区再打包。只有结果长度超过原目标容量时，才会提前归还原缓冲区并使用分段打包。
+
+- Protobuf 按路由号低 14 位设置位图。命中后测量当前消息，多个路由共享同一位时不会互相清除提示。
+- JSON 有 256 个槽位，按完整路由号匹配记录的编码长度。连续 16 次正文不超过记录长度的一半时，降低或移除提示，避免偶发大包长期影响小包。
+
+验证场景见 [Node 路由基准](../../cluster/node/handler_bench_test.go)、[打包基准](../../internal/link/pack_bench_test.go) 和 [Deliver 帧测试](../../internal/transporter/node/client_test.go)。
 
 网络层既有的读写错误清理路径会使用公共任务池，需保持 `etc.task.nonblocking = true`（默认），自定义任务池也不得阻塞提交；该约束与是否开启安全会话无关。Gate 的独立关闭协程只消除了 Gate 自身的任务池依赖。
 

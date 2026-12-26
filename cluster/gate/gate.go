@@ -251,8 +251,9 @@ func (g *Gate) handleConnect(conn network.Conn) {
 // closeConnAsync closes conn in another goroutine because the connect callback runs inside the
 // transport read loop, and a transport's Close waits for that loop to exit.
 func closeConnAsync(conn network.Conn) {
+	ref := newConnRef(conn.ID(), conn)
 	xcall.Go(func() {
-		if err := conn.Close(); err != nil {
+		if err := ref.graceClose(); err != nil {
 			log.Warnf("close conn failed: %v", err)
 		}
 	})
@@ -348,11 +349,12 @@ func (g *Gate) handleReceive(conn network.Conn, buf buffer.Buffer) {
 				// A transport's Close waits for the connection read loop to exit, and this handler
 				// runs inside that loop, so the close must be deferred. The security manager closes
 				// connections the same way for the same reason.
+				cid := conn.ID()
 				xcall.Go(func() {
-					if err := conn.Close(true); err != nil &&
+					if err := conn.CloseIf(cid); err != nil &&
 						!errors.Is(err, errors.ErrConnectionClosed) &&
 						!errors.Is(err, errors.ErrConnectionNotOpened) {
-						log.Warnf("close conn failed: cid = %d, err = %v", conn.ID(), err)
+						log.Warnf("close conn failed: cid = %d, err = %v", cid, err)
 					}
 				})
 			}

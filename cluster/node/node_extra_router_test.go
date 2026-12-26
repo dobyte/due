@@ -255,15 +255,17 @@ func TestRouterHandle(t *testing.T) {
 	})
 
 	t.Run("unregistered route without default", func(t *testing.T) {
-		n := newTestNode(t)
-		r := n.router
-
-		req := r.node.reqPool.Get().(*request)
-		req.route = 101
+		var (
+			seen int32
+			r    = newTestNode(t).router
+			req  = r.node.reqPool.Get().(*request)
+		)
+		r.SetPostRouteHandler(func(c Context) { seen = c.Route() })
+		req.route = 1234
 		r.handle(req)
 
-		if req.route != 0 {
-			t.Fatal("request should be recycled")
+		if seen != 1234 {
+			t.Fatalf("unknown route changed during recycling: %d", seen)
 		}
 	})
 

@@ -2,6 +2,7 @@ package client
 
 import (
 	"net"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,10 +11,17 @@ import (
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/core/security/handshake"
 	"github.com/dobyte/due/v2/core/value"
+	"github.com/dobyte/due/v2/encoding/json"
+	"github.com/dobyte/due/v2/encoding/proto"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/network"
 	"github.com/dobyte/due/v2/packet"
+	pb "google.golang.org/protobuf/proto"
 )
+
+// The concrete packer type is private. Even a custom packer that implements
+// headroom may depend on receiving the original PackMessage call.
+var defaultPackerType = reflect.TypeOf(packet.NewPacker).Out(0)
 
 // Conn wraps a network connection.
 //
@@ -104,6 +112,14 @@ func (c *Conn) Push(message *cluster.Message) error {
 		if v, ok := message.Data.([]byte); ok {
 			data = v
 		} else {
+			if c.client.opts.security == nil && c.client.opts.encryptor == nil {
+				if buf, handled, err := c.tryPack(message); handled {
+					if err != nil {
+						return err
+					}
+					return c.send(buf)
+				}
+			}
 			if data, err = c.client.opts.codec.Marshal(message.Data); err != nil {
 				return err
 			}
@@ -129,11 +145,31 @@ func (c *Conn) Push(message *cluster.Message) error {
 		return err
 	}
 
-	if err = c.conn.Push(buf); err != nil {
+	return c.send(buf)
+}
+
+// tryPack keeps custom codecs and invalid protobuf values on their Marshal path.
+func (c *Conn) tryPack(message *cluster.Message) (buffer.Buffer, bool, error) {
+	if reflect.TypeOf(packet.GetPacker()) != defaultPackerType {
+		return nil, false, nil
+	}
+	switch c.client.opts.codec {
+	case proto.DefaultCodec:
+		if _, ok := message.Data.(pb.Message); ok {
+			return c.client.encoder.TryPackClient(proto.DefaultCodec, message)
+		}
+	case json.DefaultCodec:
+		return c.client.encoder.TryPackClient(json.DefaultCodec, message)
+	}
+	return nil, false, nil
+}
+
+// send transfers ownership to the network only on success.
+func (c *Conn) send(buf buffer.Buffer) error {
+	if err := c.conn.Push(buf); err != nil {
 		buf.Release()
 		return err
 	}
-
 	return nil
 }
 
@@ -165,12 +201,7 @@ func (c *Conn) pushSecure(route, seq int32, data []byte) error {
 		return err
 	}
 
-	if err = c.conn.Push(buf); err != nil {
-		buf.Release()
-		return err
-	}
-
-	return nil
+	return c.send(buf)
 }
 
 // Close closes the connection.
@@ -271,12 +302,7 @@ func (c *Conn) pushHandshake(frame []byte) error {
 		return err
 	}
 
-	if err = c.conn.Push(buf); err != nil {
-		buf.Release()
-		return err
-	}
-
-	return nil
+	return c.send(buf)
 }
 
 // deliverHandshake hands a received handshake frame to the pending handshake.

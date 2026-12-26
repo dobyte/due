@@ -183,21 +183,18 @@ func TestSchedulerDispatchEvent(t *testing.T) {
 			t.Fatal("the event handler should be registered")
 		}
 
-		if _, ok := n.scheduler.events.Load(cluster.Connect); !ok {
+		value, ok := n.scheduler.events.Load(cluster.Connect)
+		if !ok {
 			t.Fatal("the event subscription should exist")
 		}
 
+		entity := value.(*eventEntity)
+		if got := entity.snapshot(); len(got) != 1 || got[0] != act {
+			t.Fatal("expected actor in snapshot")
+		}
 		act.Destroy()
-
-		if value, ok := n.scheduler.events.Load(cluster.Connect); ok {
-			entity := value.(*eventEntity)
-			entity.mu.RLock()
-			_, subscribed := entity.actors[act]
-			entity.mu.RUnlock()
-
-			if subscribed {
-				t.Fatal("a destroyed actor must not remain subscribed to events")
-			}
+		if len(entity.snapshot()) != 0 {
+			t.Fatal("a destroyed actor must not remain subscribed to events")
 		}
 	})
 

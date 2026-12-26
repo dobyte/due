@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dobyte/due/v2/cluster"
+	"github.com/dobyte/due/v2/core/chains"
 	"github.com/dobyte/due/v2/errors"
 )
 
@@ -530,17 +531,24 @@ func TestEventCompareVersionRecycle(t *testing.T) {
 
 // TestEventRelease verifies releasing an event.
 func TestEventRelease(t *testing.T) {
-	n := newTestNode(t)
+	var (
+		called bool
+		chain  *chains.Chain
+		e      = &event{node: newTestNode(t), ctx: context.Background(), gid: "gate-1", cid: 1, uid: 2, event: cluster.Connect}
+	)
+	e.Defer(func() { t.Fatal("callback survived reset") })
+	chain = e.chain
+	e.cancelDefer()
+	e.reset()
 
-	e := &event{node: n, ctx: context.Background(), gid: "gate-1", cid: 1, uid: 2, event: cluster.Connect}
-	e.Defer(func() {})
-	e.release()
-
-	if e.gid != "" || e.cid != 0 || e.uid != 0 || e.event != 0 || e.chain != nil {
-		t.Fatalf("event should be fully reset: %+v", e)
+	if e.gid != "" || e.cid != 0 || e.uid != 0 || e.event != 0 || e.ctx != context.Background() || e.chain != chain {
+		t.Fatal("event fields were not reset or the chain was discarded")
 	}
-	if e.ctx != context.Background() {
-		t.Fatal("context should be reset to background")
+	e.compareVersionExecDefer(e.loadVersion())
+	e.Defer(func() { called = true })
+	e.compareVersionExecDefer(e.loadVersion())
+	if !called || e.chain != chain {
+		t.Fatal("the next delivery should reuse an active, empty chain")
 	}
 }
 

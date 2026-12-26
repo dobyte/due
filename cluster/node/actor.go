@@ -43,6 +43,8 @@ type Actor struct {
 	events              sync.Map               // Event handlers
 	defaultRouteHandler RouteHandler           // Default route handler
 	processor           Processor              // Processor
+	starting            bool                   // Start is running outside rw
+	destroyPending      bool                   // Start must finish destruction after its callback returns
 	rw                  *sync.RWMutex          // Read-write lock
 	taskQueue           *queue.Tasker          // Task queue
 	messageQueue        *queue.Queue[Context]  // Message queue
@@ -364,14 +366,36 @@ func packLocalProto(msg pb.Message, size int) (any, error) {
 	return buf, nil
 }
 
-// Destroy destroys the actor. It reports false when the actor does not exist or has already been
-// destroyed.
-//
-// It shares the implementation of [Scheduler.kill]: the actor is removed from the scheduler
-// before being destroyed, so that exactly one of the concurrent Destroy/kill callers reports
-// success.
+// startProcessor claims the callback under the lifecycle lock. Never hold the
+// lock across user code: Start can invoke actor methods, including Destroy.
+func (a *Actor) startProcessor() {
+	a.rw.Lock()
+	if !a.started() {
+		a.rw.Unlock()
+		return
+	}
+	a.starting = true
+	processor := a.processor
+	a.rw.Unlock()
+
+	defer func() {
+		a.rw.Lock()
+		a.starting = false
+		pending := a.destroyPending
+		a.destroyPending = false
+		a.rw.Unlock()
+		if pending {
+			a.finishDestroy(processor)
+		}
+	}()
+	xcall.Call(processor.Start)
+}
+
+// Destroy removes this actor instance. It returns false if it has already been
+// removed, even when a replacement is running under the same PID. If Start is
+// still running, the processor's Destroy callback follows its return.
 func (a *Actor) Destroy() bool {
-	return a.scheduler.kill(a.Kind(), a.ID())
+	return a.scheduler.removeInstance(a) && a.destroy()
 }
 
 // destroy destroys the actor.
@@ -410,15 +434,26 @@ func (a *Actor) destroy() bool {
 	// Release all messages left in the message queue.
 	a.messageQueue.Clean(func(ctx Context) { ctx.release() })
 
+	// Finish cleanup before transferring the final callback to Start. If Start
+	// already returned, the caller of destroy owns the callback.
+	a.rw.Lock()
+	if a.starting {
+		a.destroyPending = true
+		a.rw.Unlock()
+		return true
+	}
+	a.rw.Unlock()
+	a.finishDestroy(processor)
+	return true
+}
+
+func (a *Actor) finishDestroy(processor Processor) {
 	if processor != nil {
 		xcall.Call(processor.Destroy)
 	}
-
 	if a.opts.wait {
 		a.scheduler.node.doDoneWait()
 	}
-
-	return true
 }
 
 // bindUser binds the user with the given uid to the actor.

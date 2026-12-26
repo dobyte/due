@@ -51,15 +51,12 @@ type kindEntity struct {
 
 // eventEntity holds the schedulable actors that registered a handler for one event.
 //
-// It indexes event subscriptions so that dispatch visits only the subscribed actors instead of
-// scanning every actor of the node. Registration and removal are O(1); dispatch copies the members
-// while holding the read lock and delivers after releasing it, so a slow actor cannot block
-// registration. An empty entity is kept after its last actor is removed: the number of distinct
-// events is bounded by the registered handlers, and keeping it avoids a load-or-store race with a
-// concurrent registration.
+// Readers share an immutable snapshot until membership changes. Keep empty entities so a
+// concurrent registration never adds a subscriber to an entity removed from the index.
 type eventEntity struct {
-	mu     sync.RWMutex
+	mu     sync.Mutex
 	actors map[*Actor]struct{}
+	cached atomic.Pointer[[]*Actor]
 }
 
 // newEventEntity creates an event entity subscribed by act.
@@ -70,26 +67,38 @@ func newEventEntity(act *Actor) *eventEntity {
 // add subscribes act to the event.
 func (e *eventEntity) add(act *Actor) {
 	e.mu.Lock()
-	e.actors[act] = struct{}{}
+	if _, ok := e.actors[act]; !ok {
+		e.actors[act] = struct{}{}
+		e.cached.Store(nil)
+	}
 	e.mu.Unlock()
 }
 
 // remove unsubscribes act from the event.
 func (e *eventEntity) remove(act *Actor) {
 	e.mu.Lock()
-	delete(e.actors, act)
+	if _, ok := e.actors[act]; ok {
+		delete(e.actors, act)
+		e.cached.Store(nil)
+	}
 	e.mu.Unlock()
 }
 
-// snapshot returns the current subscribers.
+// snapshot returns a read-only slice. Dispatch never holds the membership lock.
 func (e *eventEntity) snapshot() []*Actor {
-	e.mu.RLock()
+	if cached := e.cached.Load(); cached != nil {
+		return *cached
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if cached := e.cached.Load(); cached != nil {
+		return *cached
+	}
 	actors := make([]*Actor, 0, len(e.actors))
 	for act := range e.actors {
 		actors = append(actors, act)
 	}
-	e.mu.RUnlock()
-
+	e.cached.Store(&actors)
 	return actors
 }
 
@@ -178,7 +187,7 @@ func (s *Scheduler) spawn(creator Creator, opts ...ActorOption) (*Actor, error) 
 	s.rw.Unlock()
 
 	xcall.Go(act.dispatch)
-	xcall.Call(act.processor.Start)
+	act.startProcessor()
 
 	return act, nil
 }
@@ -192,20 +201,23 @@ func (s *Scheduler) kill(kind, id string) bool {
 	}
 }
 
-// remove removes an actor from the scheduler's actor table. The user binding relations are cleaned
-// up by destroy. It returns the removed actor instance and whether the actor exists.
+// remove removes the current actor by PID, as requested by Proxy.Kill.
 func (s *Scheduler) remove(kind, id string) (*Actor, bool) {
 	s.rw.Lock()
-	defer s.rw.Unlock()
-
-	act, ok := s.load(kind, id)
+	value, ok := s.actors.LoadAndDelete(kind + "/" + id)
+	s.rw.Unlock()
 	if !ok {
 		return nil, false
 	}
+	return value.(*Actor), true
+}
 
-	s.actors.Delete(act.PID())
-
-	return act, true
+// removeInstance removes only this incarnation. A stale handle cannot kill its successor.
+func (s *Scheduler) removeInstance(act *Actor) bool {
+	s.rw.Lock()
+	removed := s.actors.CompareAndDelete(act.PID(), act)
+	s.rw.Unlock()
+	return removed
 }
 
 // load loads an actor. It returns the actor instance and whether the actor exists.
@@ -238,105 +250,78 @@ func (s *Scheduler) bindActor(uid int64, kind, id string) error {
 		return errors.ErrNotFoundActor
 	}
 
-	// Verify that the actor is still started, so that a concurrent kill/destroy does not leave a
-	// dangling relation to a destroyed actor.
+	var (
+		relations map[string]*Actor
+		previous  *Actor
+		sh        = s.shard(uid)
+	)
+	sh.rw.Lock()
+	defer sh.rw.Unlock()
+
 	if !act.started() {
 		return errors.ErrActorNotStarted
 	}
+	relations = sh.relations[uid]
+	previous = relations[kind]
+	if previous == act {
+		return nil
+	}
 
-	// Register into the actor's binding table before writing the scheduler relation, so that a
-	// concurrent destroy scanning binds can clean up this binding.
+	// Publish the reverse entry before the last state check. A destroy that missed
+	// this entry has already changed the state. Keep the previous binding on failure.
 	act.bindUser(uid)
-
-	sh := s.shard(uid)
-
-	sh.rw.Lock()
-	relations, ok := sh.relations[uid]
-	if !ok {
+	if !act.started() {
+		act.unbindUser(uid)
+		return errors.ErrActorNotStarted
+	}
+	if previous != nil {
+		previous.unbindUser(uid)
+	}
+	if relations == nil {
 		relations = make(map[string]*Actor)
 		sh.relations[uid] = relations
 	}
-	relations[act.Kind()] = act
-	sh.rw.Unlock()
-
-	// Re-verify the actor state: when racing with kill/destroy, reclaim the binding that has been
-	// written to avoid a dangling relation.
-	if !act.started() {
-		act.unbindUser(uid)
-		s.doUnbindActor(uid, act.Kind(), act)
-		return errors.ErrActorNotStarted
-	}
-
+	relations[kind] = act
 	return nil
 }
 
-// unbindActor removes the binding relation between a user and an actor. It returns an error when the
-// user or actor relation does not exist.
+// unbindActor removes the current binding regardless of which actor owns it.
 func (s *Scheduler) unbindActor(uid int64, kind string) error {
-	sh := s.shard(uid)
-
-	sh.rw.RLock()
-	relations, ok := sh.relations[uid]
-	if !ok {
-		sh.rw.RUnlock()
+	if !s.doUnbindActor(uid, kind, nil) {
 		return errors.ErrNotFoundActor
 	}
-	act, ok := relations[kind]
-	sh.rw.RUnlock()
-
-	if !ok {
-		return errors.ErrNotFoundActor
-	}
-
-	if act.unbindUser(uid) {
-		s.doUnbindActor(uid, kind, act)
-	}
-
 	return nil
 }
 
-// unbindAllActor removes all user binding relations of an actor.
-//
-// Each shard is located and locked per user, so that scanning the binding table does not hold the
-// global lock and block the message dispatch of the whole node.
+// unbindAllActor removes the remaining bindings one user shard at a time.
 func (s *Scheduler) unbindAllActor(act *Actor) {
 	act.binds.Range(func(k, _ any) bool {
 		s.doUnbindActor(k.(int64), act.Kind(), act)
-
-		act.binds.Delete(k)
-
 		return true
 	})
 }
 
-// doUnbindActor removes the binding relation between a user and an actor.
-//
-// It deletes the relation only when the current binding still points to act, preventing the removal
-// of a relation the user has re-bound to a new actor of the same kind. It reports whether the
-// unbinding succeeded.
-func (s *Scheduler) doUnbindActor(uid int64, kind string, act *Actor) bool {
-	sh := s.shard(uid)
-
+// doUnbindActor updates both indexes under the same shard lock. During destruction
+// only remove bindings that still belong to the actor being destroyed.
+func (s *Scheduler) doUnbindActor(uid int64, kind string, expected *Actor) bool {
+	var (
+		relations map[string]*Actor
+		current   *Actor
+		sh        = s.shard(uid)
+	)
 	sh.rw.Lock()
-	relations, ok := sh.relations[uid]
-	if !ok {
-		sh.rw.Unlock()
+	defer sh.rw.Unlock()
+
+	relations = sh.relations[uid]
+	current = relations[kind]
+	if current == nil || (expected != nil && current != expected) {
 		return false
 	}
-
-	current, ok := relations[kind]
-	if !ok || current != act {
-		sh.rw.Unlock()
-		return false
-	}
-
+	current.unbindUser(uid)
 	delete(relations, kind)
-
 	if len(relations) == 0 {
 		delete(sh.relations, uid)
 	}
-	sh.rw.Unlock()
-
 	return true
 }
 
@@ -377,8 +362,9 @@ func (s *Scheduler) subscribeEvent(event cluster.Event, act *Actor) {
 		return
 	}
 
-	value, _ := s.events.LoadOrStore(event, newEventEntity(act))
-	value.(*eventEntity).add(act)
+	if value, loaded := s.events.LoadOrStore(event, newEventEntity(act)); loaded {
+		value.(*eventEntity).add(act)
+	}
 }
 
 // unsubscribeEvents unsubscribes act from every event it registered.

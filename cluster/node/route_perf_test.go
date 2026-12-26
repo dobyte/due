@@ -78,7 +78,10 @@ func TestHookSnapshotStorage(t *testing.T) {
 	}{
 		{[]byte("data"), true},
 		{buffer.NewBytes([]byte("data")), true},
-		{buffer.NewNocopyBuffer([]byte("da"), []byte("ta")), false},
+		{buffer.NewNocopyBuffer([]byte("da"), []byte("ta")), true},
+		{buffer.NewNocopyBuffer([]byte("d"), buffer.NewNocopyBuffer([]byte("at"), []byte("a"))), true},
+		{buffer.NewNocopyBuffer(make([]byte, maxPooledPayload), []byte{1}), false},
+		{buffer.NewNocopyBuffer(), false},
 		{make([]byte, maxPooledPayload+1), false},
 		{[]byte{}, false},
 	} {
@@ -90,7 +93,7 @@ func TestHookSnapshotStorage(t *testing.T) {
 		if _, ok := hook.message.(*buffer.Bytes); ok != test.pooled {
 			t.Errorf("unexpected snapshot storage for %T", test.data)
 		}
-		if _, ok := other.message.([]byte); !ok || other.routeHook {
+		if _, ok := other.message.([]byte); !ok || other.routeHook || other.plainBuf != nil {
 			t.Fatal("public clone changed")
 		}
 		switch src := r.message.(type) {
@@ -101,14 +104,63 @@ func TestHookSnapshotStorage(t *testing.T) {
 		}
 		clear(r.plaintext)
 		r.release()
-		if string(hook.plaintext) != "plain" {
+		if hook.plainBuf == nil || string(hook.plaintext) != "plain" || string(other.plaintext) != "plain" {
 			t.Error("shared plaintext")
 		}
 		if msg, ok := hook.message.(*buffer.Bytes); ok && string(msg.Bytes()) != "data" {
 			t.Error("snapshot shared the incoming bytes")
 		}
 		hook.release()
+		if string(other.plaintext) != "plain" {
+			t.Fatal("releasing the hook cleared the public clone")
+		}
 		other.release()
+	}
+}
+
+func TestHookPlaintextOwnership(t *testing.T) {
+	// Static buffers let us check wiping without reading memory returned to a pool.
+	var (
+		n        = newTestNode(t)
+		plain    = []byte("secret")
+		body     = []byte("secret")
+		snapshot = &request{node: n, hookCopy: true, message: buffer.NewBytes(body, true),
+			plaintext: plain, plainBuf: buffer.NewBytes(plain, true)}
+	)
+	for _, size := range []int{0, 1, maxPooledPayload, maxPooledPayload + 1} {
+		var (
+			src  = bytes.Repeat([]byte{42}, size)
+			r    = &request{node: n, message: src, plaintext: src}
+			hook = r.clone(true)
+		)
+		if (hook.plainBuf != nil) != (size > 0 && size <= maxPooledPayload) {
+			t.Fatalf("unexpected plaintext storage for %d bytes", size)
+		}
+		if hook.plaintext == nil || !bytes.Equal(hook.plaintext, src) {
+			t.Fatal("cached plaintext changed")
+		}
+		hook.release()
+		if size > 0 && src[0] != 42 {
+			t.Fatal("cleared the original plaintext")
+		}
+		r.release()
+	}
+
+	snapshot.release()
+	if !bytes.Equal(plain, make([]byte, len(plain))) || !bytes.Equal(body, make([]byte, len(body))) {
+		t.Fatal("plaintext was not erased before release")
+	}
+}
+
+func TestGatewayResponsePrecedence(t *testing.T) {
+	_, r := newWorkingRequest(t)
+	r.gid, r.pid, r.nid = "missing-gate", "missing-actor", r.node.opts.id
+	if err := r.Response(wrapperspb.Int64(42)); !errors.Is(err, errors.ErrNotFoundEndpoint) {
+		t.Fatal("gateway reply bypassed the missing endpoint", err)
+	}
+	r.gid = ""
+	if err := r.Response(wrapperspb.Int64(42)); err != nil {
+		t.Fatal("missing actor should be a no-op", err)
 	}
 }
 
