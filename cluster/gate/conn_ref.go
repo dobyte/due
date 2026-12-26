@@ -1,6 +1,9 @@
 package gate
 
 import (
+	"math/bits"
+	"sync"
+
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/network"
@@ -49,4 +52,37 @@ func (r connRef) graceClose() error {
 		return errors.ErrConnectionClosed
 	}
 	return r.conn.Close()
+}
+
+// Only transient multicast and broadcast lists are pooled. Channel snapshots
+// can outlive a publish and must never be returned to these pools.
+const maxRecipientGrade = 12 // 4096 connection references
+
+var recipientPools [maxRecipientGrade + 1]sync.Pool
+
+type recipientList struct {
+	refs  []connRef
+	grade int
+}
+
+func acquireRecipients(size int) *recipientList {
+	grade := bits.Len(uint(max(size, 1) - 1))
+	if grade <= maxRecipientGrade {
+		if list, ok := recipientPools[grade].Get().(*recipientList); ok {
+			return list
+		}
+		size = 1 << grade
+	}
+	return &recipientList{refs: make([]connRef, 0, size), grade: grade}
+}
+
+// release drops oversized lists and snapshots that outgrew their estimate.
+// Clear references before pooling so idle lists cannot keep connections alive.
+func (l *recipientList) release() {
+	if l.grade > maxRecipientGrade || cap(l.refs) != 1<<l.grade {
+		return
+	}
+	clear(l.refs)
+	l.refs = l.refs[:0]
+	recipientPools[l.grade].Put(l)
 }

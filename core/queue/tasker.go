@@ -12,11 +12,14 @@ type task struct {
 	fn func()          // Task function to execute
 }
 
+// Share cleared task descriptors across queues. A per-actor sync.Pool would
+// allocate per-P storage for every queue touched after a GC cycle.
+var taskPool = sync.Pool{New: func() any { return &task{} }}
+
 // Tasker is a task runner.
 //
 // A Tasker owns the asynchronous task queue of a node.
 type Tasker struct {
-	pool  *sync.Pool    // Task object pool
 	queue *Queue[*task] // Task queue
 }
 
@@ -24,7 +27,6 @@ type Tasker struct {
 // timeout of 0 disables timeout control. The optional rw is passed through to [NewQueue].
 func NewTasker(size int32, timeout time.Duration, rw ...*sync.RWMutex) *Tasker {
 	return &Tasker{
-		pool:  &sync.Pool{New: func() any { return &task{} }},
 		queue: NewQueue[*task](size, timeout, rw...),
 	}
 }
@@ -35,10 +37,11 @@ func NewTasker(size int32, timeout time.Duration, rw ...*sync.RWMutex) *Tasker {
 // When wait is true, Commit returns a *sync.WaitGroup that the caller can wait on; otherwise it
 // returns a nil WaitGroup.
 func (t *Tasker) Commit(fn func(), wait ...bool) (*sync.WaitGroup, error) {
-	tk := t.pool.Get().(*task)
+	var (
+		wg *sync.WaitGroup
+		tk = taskPool.Get().(*task)
+	)
 	tk.fn = fn
-
-	var wg *sync.WaitGroup
 	if len(wait) > 0 && wait[0] {
 		wg = &sync.WaitGroup{}
 		wg.Add(1)
@@ -68,7 +71,7 @@ func (t *Tasker) release(tk *task) {
 		tk.wg = nil
 	}
 
-	t.pool.Put(tk)
+	taskPool.Put(tk)
 }
 
 // Read returns the channel from which the tasker's queued tasks are received.

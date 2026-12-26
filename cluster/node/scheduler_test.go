@@ -304,3 +304,61 @@ func TestEventSnapshotMembership(t *testing.T) {
 		t.Fatal("last subscriber retained")
 	}
 }
+
+func TestSchedulerSharedKindShard(t *testing.T) {
+	const (
+		uid  int64 = 1
+		peer       = uid + relationShardNum
+	)
+	var (
+		s      = newTestScheduler()
+		first  = registerTestActor(s, "room", "1")
+		second = registerTestActor(s, "room", "2")
+		player = registerTestActor(s, "player", "1")
+		shard  = s.shard(uid)
+	)
+	if err := s.bindActor(uid, "room", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.bindActor(peer, "room", "2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.bindActor(uid, "player", "1"); err != nil {
+		t.Fatal(err)
+	}
+	s.unbindAllActor(first)
+	if got, _ := s.loadActor(peer, "room"); got != second {
+		t.Fatal("another user's binding was removed")
+	}
+	s.unbindAllActor(second)
+	if _, ok := shard.relations["room"]; ok {
+		t.Fatal("empty kind retained in shard")
+	}
+	if got, _ := s.loadActor(uid, "player"); got != player {
+		t.Fatal("another kind was removed")
+	}
+}
+
+func BenchmarkSchedulerBindingChurn(b *testing.B) {
+	const users = 100000
+	var (
+		uid int64
+		s   = newTestScheduler()
+	)
+	registerTestActor(s, "room", "1")
+	for i := range users {
+		if err := s.bindActor(int64(i+1), "room", "1"); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		uid = (uid + 7919) % users
+		if err := s.unbindActor(uid+1, "room"); err != nil {
+			b.Fatal(err)
+		}
+		if err := s.bindActor(uid+1, "room", "1"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

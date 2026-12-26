@@ -546,15 +546,17 @@ func (s *session) multicast(kind cluster.Session, targets []int64, disconnect bo
 		return 0, errors.ErrInvalidSessionKind
 	}
 
-	conns := make([]connRef, 0, len(targets))
+	list := acquireRecipients(len(targets))
 
 	for _, target := range targets {
 		if ref, err := s.delivery(kind, target); err == nil {
-			conns = append(conns, ref)
+			list.refs = append(list.refs, ref)
 		}
 	}
 
-	return s.doBatchPush(disconnect, buf, conns)
+	sent, err := s.doBatchPush(disconnect, buf, list.refs)
+	list.release()
+	return sent, err
 }
 
 // broadcast pushes buf to every session of the given kind asynchronously. When disconnect is true,
@@ -563,7 +565,7 @@ func (s *session) multicast(kind cluster.Session, targets []int64, disconnect bo
 func (s *session) broadcast(kind cluster.Session, disconnect bool, buf buffer.Buffer) (int64, error) {
 	var (
 		count  int64
-		conns  []connRef
+		list   *recipientList
 		shards []sessionShard
 	)
 
@@ -581,15 +583,17 @@ func (s *session) broadcast(kind cluster.Session, disconnect bool, buf buffer.Bu
 
 	// Counts can change while the shards are copied. Only the snapshot length
 	// determines how many references we transfer to the network.
-	conns = make([]connRef, 0, max(count, 0))
+	list = acquireRecipients(int(max(count, 0)))
 	for i := range shards {
 		shards[i].rw.RLock()
 		for _, conn := range shards[i].conns {
-			conns = append(conns, newConnRef(conn.ID(), conn))
+			list.refs = append(list.refs, newConnRef(conn.ID(), conn))
 		}
 		shards[i].rw.RUnlock()
 	}
-	return s.doBatchPush(disconnect, buf, conns)
+	sent, err := s.doBatchPush(disconnect, buf, list.refs)
+	list.release()
+	return sent, err
 }
 
 // publish pushes buf to every session subscribed to channel asynchronously. When disconnect is
@@ -771,46 +775,70 @@ func (s *session) doBatchPush(disconnect bool, buf buffer.Buffer, conns []connRe
 	}
 
 	var (
-		err       error
-		total     int64
-		eg        task.Group
-		next      atomic.Int64
-		successes atomic.Int64
-		work      = func() error {
-			var (
-				first error
-				sent  int64
-			)
-			for {
-				i := next.Add(1) - 1
-				if i >= int64(len(conns)) {
-					break
-				}
-				if err := pushBatchConn(conns[i], buf, disconnect); err != nil {
-					if first == nil {
-						first = err
-					}
-					continue
-				}
-				sent++
-			}
-			successes.Add(sent)
-			return first
-		}
+		total   int64
+		batch   = pushBatch{refs: conns, buf: buf, disconnect: disconnect}
+		work    = batch.run
+		workers = min(len(conns), defaultBatchPushConcurrency)
 	)
 	buf.Delay(len(conns))
-	for range min(len(conns), defaultBatchPushConcurrency) {
-		eg.Go(work)
+	// The task pool owns the goroutines. Submit the same bound method for
+	// every worker and wait for all of them before recycling the snapshot.
+	batch.wg.Add(workers)
+	for range workers {
+		task.Add(work)
 	}
-	err = eg.Wait()
-	total = successes.Load()
-	if err != nil {
+	batch.wg.Wait()
+	total = batch.sent.Load()
+
+	if batch.err != nil {
 		if total == 0 {
-			return 0, err
+			return 0, batch.err
 		}
-		log.Warnf("batch push partial failed: total = %d, err = %v", total, err)
+		log.Warnf("batch push partial failed: total = %d, err = %v", total, batch.err)
 	}
 	return total, nil
+}
+
+type pushBatch struct {
+	refs       []connRef
+	buf        buffer.Buffer
+	disconnect bool
+	sent       atomic.Int64
+	wg         sync.WaitGroup
+	once       sync.Once
+	err        error
+	next       atomic.Int64
+}
+
+// run claims one recipient at a time so that a blocked push holds up only
+// its own worker. Publish each worker's count and first failure once.
+func (b *pushBatch) run() {
+	defer b.wg.Done()
+
+	var (
+		first      error
+		sent       int64
+		refs       = b.refs
+		buf        = b.buf
+		disconnect = b.disconnect
+	)
+	for {
+		i := b.next.Add(1) - 1
+		if i >= int64(len(refs)) {
+			break
+		}
+		if err := pushBatchConn(refs[i], buf, disconnect); err != nil {
+			if first == nil {
+				first = err
+			}
+			continue
+		}
+		sent++
+	}
+	b.sent.Add(sent)
+	if first != nil {
+		b.once.Do(func() { b.err = first })
+	}
 }
 
 // pushBatchConn isolates a faulty connection without abandoning the remaining

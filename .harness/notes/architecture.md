@@ -216,7 +216,7 @@ Gate Destroy 先切换 Shut 以拒绝新业务请求；内部断连清理仍可�
 
 Gate 内部的 session 支持 push、multicast、broadcast、subscribe、unsubscribe、publish。频道成员存储在具体 Gate 的内存中，断开连接时移除；跨 Gate 发布由链接器扇出，不是持久消息订阅系统。
 
-同一频道的 CID 和 UID 订阅操作在频道分片锁内同步更新连接属性和成员表。成员表保留订阅时的 CID。Gate 单播、多播、广播和频道发布都携带捕获的 CID，避免连接对象复用后将旧消息发送给新连接。广播逐个读取会话分片，把连接和 CID 追加到同一个切片。会话计数只用于预估容量，缓冲区的释放次数以实际快照长度为准。多播、广播和频道发布在锁外发送，单连接直接推送，多个连接由每批最多 64 个任务动态领取。每个目标消费一次缓冲区引用，推送失败时由 Gate 释放，成功时由网络层释放。只有推送成功才执行请求的断开操作。
+同一频道的 CID 和 UID 订阅操作在频道分片锁内同步更新连接属性和成员表。成员表保留订阅时的 CID。Gate 单播、多播、广播和频道发布都携带捕获的 CID，避免连接对象复用后将旧消息发送给新连接。广播逐个读取会话分片，把连接和 CID 追加到同一个切片。多播和广播按容量分档复用临时切片，全部发送任务结束后清空连接引用再归还。容量超过 4096 或收集期间发生扩容的切片不归池。频道发布使用独立的只读订阅快照。会话计数只用于预估容量，缓冲区的释放次数以实际快照长度为准。多播、广播和频道发布在锁外发送，单连接直接推送，多个连接由每批最多 64 个任务动态领取，同一批任务共用执行函数和完成计数。每个目标消费一次缓冲区引用，推送失败时由 Gate 释放，成功时由网络层释放。只有推送成功才执行请求的断开操作。
 
 内置 TCP、KCP、WebSocket 和 QUIC 服务端连接提供可选的 `PushIf(id, buf)` 和 `GraceCloseIf(id)`。传输层在锁内核对 CID 后入队，优雅关闭在等待写队列排空后再次核对 CID。加密连接将原 CID 传递到密文入队步骤。强制关闭使用 `CloseIf(id)`。这些可选方法不改变 `network.Conn` 接口。未实现可选方法的插件只能在调用前检查 CID。若插件会复用连接对象，须实现相应方法才能消除检查与操作之间的竞态。
 
@@ -344,13 +344,15 @@ request、event、middleware 使用对象池。Context version 标记执行阶�
 
 Actor 的 PID 由 `kind/id` 组成，存于当前 Node Scheduler 的本地表中。每个 Actor 拥有消息 mailbox、函数队列、dispatcher、Processor、用户绑定与处理器。框架没有对应的跨 Node Actor 注册、持久 mailbox 或自动迁移协议。
 
-请求经 Scheduler 按 `Route → Kind`、`UID + Kind → Actor` 定位；同一 UID 可绑定多个 Kind，每个 Kind 对应一个当前 Actor。重新绑定同一 Kind 时，Scheduler 在 UID 分片锁内同时更新用户映射和 Actor 的反向记录。旧 Actor 销毁时只清理仍归它所有的绑定。请求缺少 UID、路由映射或绑定时返回具体错误。
+请求经 Scheduler 按 `Route → Kind`、`UID + Kind → Actor` 定位；绑定表按 UID 分成 256 个分片，分片内按 Kind 组织 UID 到 Actor 的映射，最后一个用户解绑时移除该分片内对应的 Kind 表。同一 UID 可绑定多个 Kind，每个 Kind 对应一个当前 Actor。重新绑定同一 Kind 时，Scheduler 在 UID 分片锁内同时更新用户映射和 Actor 的反向记录。旧 Actor 销毁时只清理仍归它所有的绑定。请求缺少 UID、路由映射或绑定时返回具体错误。
 
 事件 `ctx.Next` 向注册了该事件的所有可调度 Actor 投递，不按 UID 过滤。Scheduler 按事件缓存只读订阅快照，成员变化后由下一次分发重建。每次投递仍在锁外为各订阅者单独 Clone。事件对象回收时清空延迟回调和取消状态，保留空链供下次使用。连接事件广播的业务过滤、订阅者数量带来的扇出成本仍应由业务控制。
 
 多个 Kind 不应竞争同一 Route 的映射。Actor 创建后的动态处理器注册通过任务队列提交，API 返回并不一定意味着路由已生效；需要明确的初始化完成屏障。
 
 ### 7.4 Invoke、Timer 与销毁边界
+
+Node 和 Actor 的 Tasker 共用任务对象池。任务执行或取消后清空回调和等待组引用再归池。各自的队列、容量和关闭状态独立，每次同步提交单独创建等待组。
 
 | API | 已实现语义 |
 | --- | --- |
@@ -454,7 +456,7 @@ Gate 与 Client 可通过 `WithSessionSecurity` 启用会话安全。握手建�
 
 安全校验失败或握手超时时，Gate 为每个安全会话最多启动一个独立的强制关闭协程，避免接收回调在同步 Close 中等待自身退出；Destroy 在网络服务器停止后先停止接受新的关闭请求并停掉各会话的握手定时器，再等待已启动的协程完成，避免清理滞后于网络服务器停止的断连回调在等待期间登记新协程。任务绑定捕获的 CID 与原安全状态，执行前再次检查映射，断开时移除状态、停止定时器，使过期任务失效；最终关闭通过 `network.Conn.CloseIf` 在传输层内按 CID 比较后再执行，因此连接对象被回收复用后不会误关新连接。启用安全会话时，Connect 在握手确认后触发，未确认会话断开不触发 Disconnect。
 
-`Session.SealMessage` / `OpenMessage` 接受调用方的目标切片，复用每次调用独占的 nonce/AAD 工作区；原有 `Seal` / `Open` 保留独立输出的语义。Gate 和 Client 使用池化 Bytes 保存输出。广播明文可以共享，每个连接必须生成独立密文；密文 buffer 成功入队后由网络写出路径释放，失败时释放新密文，原明文仍按调用方的所有权规则处理。
+`Session.SealMessage` / `OpenMessage` 接受调用方的目标切片，复用每次调用独占的 nonce/AAD 工作区；原有 `Seal` / `Open` 保留独立输出的语义。Gate 和 Client 使用池化 Bytes 保存输出。Gate 解密上行消息时，若使用默认 Packer 且预留传输头不会扩大缓冲区容量档位，则为 Deliver 帧头预留空间，供后续原地编码。其他情况沿用 Packer 原有的消息头预留量。广播明文可以共享，每个连接必须生成独立密文；密文 buffer 成功入队后由网络写出路径释放，失败时释放新密文，原明文仍按调用方的所有权规则处理。
 
 默认 Packer 的 `ExtractRouteSeq` 和 `ExtractMessage` 使用 `NocopyBuffer.Slice` 读取指定范围；范围位于单个连续块内时直接引用，跨块时仅复制所需范围。`packet.PackMessageBuffer` 成功后接管池化 payload，失败时由调用方释放；自定义 Packer 可实现可选的 `MessageBufferPacker` 接口，否则经复制兼容原接口。Client 接收 handler 返回后释放池化明文，异步保存数据应复制内容或显式延长 buffer 生命周期。
 

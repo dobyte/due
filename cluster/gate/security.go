@@ -12,6 +12,7 @@ import (
 	"github.com/dobyte/due/v2/core/security/handshake"
 	"github.com/dobyte/due/v2/crypto"
 	"github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/internal/packetbuf"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/network"
 	"github.com/dobyte/due/v2/packet"
@@ -373,9 +374,11 @@ func (m *securityManager) decrypt(conn network.Conn, buf buffer.Buffer) bool {
 		return true
 	}
 
-	state := value.(*securityState)
-
-	session := state.session.Load()
+	var (
+		output  *buffer.Bytes
+		session = value.(*securityState).session.Load()
+		size    = max(1, len(payload))
+	)
 
 	if session == nil {
 		buf.Release()
@@ -384,7 +387,7 @@ func (m *securityManager) decrypt(conn network.Conn, buf buffer.Buffer) bool {
 		return true
 	}
 
-	output := buffer.MallocBytesWithHeadroom(packet.MessageBufferHeadroom(), max(1, len(payload)))
+	output = buffer.MallocBytesWithHeadroom(packetbuf.DeliverHeadroom(size), size)
 	plaintext, err := session.OpenMessage(output.Bytes()[:0], payload, handshake.ClientToServer, route, seq)
 	buf.Release()
 

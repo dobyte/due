@@ -2,7 +2,6 @@ package client
 
 import (
 	"net"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,14 +13,11 @@ import (
 	"github.com/dobyte/due/v2/encoding/json"
 	"github.com/dobyte/due/v2/encoding/proto"
 	"github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/internal/packetbuf"
 	"github.com/dobyte/due/v2/network"
 	"github.com/dobyte/due/v2/packet"
 	pb "google.golang.org/protobuf/proto"
 )
-
-// The concrete packer type is private. Even a custom packer that implements
-// headroom may depend on receiving the original PackMessage call.
-var defaultPackerType = reflect.TypeOf(packet.NewPacker).Out(0)
 
 // Conn wraps a network connection.
 //
@@ -150,7 +146,7 @@ func (c *Conn) Push(message *cluster.Message) error {
 
 // tryPack keeps custom codecs and invalid protobuf values on their Marshal path.
 func (c *Conn) tryPack(message *cluster.Message) (buffer.Buffer, bool, error) {
-	if reflect.TypeOf(packet.GetPacker()) != defaultPackerType {
+	if !packetbuf.UsesDefaultPacker() {
 		return nil, false, nil
 	}
 	switch c.client.opts.codec {

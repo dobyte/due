@@ -177,3 +177,68 @@ func TestMixedSubscriptionConsistency(t *testing.T) {
 		t.Fatal("disconnect left a channel behind")
 	}
 }
+
+func TestRecipientListReuse(t *testing.T) {
+	const limit = 1 << maxRecipientGrade
+	ref := newConnRef(1, newMockConn(1))
+	for _, tc := range []struct{ size, capacity int }{{0, 1}, {1, 1}, {3, 4}, {limit, limit}, {limit + 1, limit + 1}} {
+		for range 3 {
+			list := acquireRecipients(tc.size)
+			if len(list.refs) != 0 || cap(list.refs) != tc.capacity {
+				t.Fatalf("estimate %d: len=%d cap=%d", tc.size, len(list.refs), cap(list.refs))
+			}
+			for _, r := range list.refs[:cap(list.refs)] {
+				if r.conn != nil || r.id != 0 {
+					t.Fatal("pooled list retained a connection")
+				}
+			}
+			// A broadcast can discover more connections than its initial count.
+			for range max(2, tc.size) {
+				list.refs = append(list.refs, ref)
+			}
+			list.release()
+		}
+	}
+}
+
+func TestConcurrentFanOutSnapshots(t *testing.T) {
+	const n = defaultBatchPushConcurrency + 1
+	var (
+		wg  sync.WaitGroup
+		ids = make([]int64, n)
+		s   = newSession()
+	)
+	for i := range ids {
+		ids[i] = int64(i + 1)
+		s.addConn(newMockConn(ids[i]))
+	}
+	if err := s.subscribe(cluster.Conn, ids, "room"); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := s.loadChannel("room").subscribers()
+	for _, send := range []func(buffer.Buffer) (int64, error){
+		func(buf buffer.Buffer) (int64, error) { return s.multicast(cluster.Conn, ids, false, buf) },
+		func(buf buffer.Buffer) (int64, error) { return s.broadcast(cluster.Conn, false, buf) },
+		func(buf buffer.Buffer) (int64, error) { return s.publish("room", false, buf) },
+	} {
+		wg.Go(func() {
+			for range 8 {
+				buf := &countedBatchBuffer{}
+				sent, err := send(buf)
+				if err != nil || sent != n || buf.delayed != n || buf.releases.Load() != n {
+					t.Errorf("sent=%d delayed=%d releases=%d err=%v", sent, buf.delayed, buf.releases.Load(), err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if len(snapshot) != n {
+		t.Fatalf("snapshot length=%d", len(snapshot))
+	}
+	for _, ref := range snapshot {
+		if ref.conn == nil || ref.id != ref.conn.ID() {
+			t.Fatal("channel snapshot changed")
+		}
+	}
+}

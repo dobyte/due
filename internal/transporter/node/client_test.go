@@ -10,7 +10,9 @@ import (
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/encoding/proto"
 	"github.com/dobyte/due/v2/internal/link"
+	"github.com/dobyte/due/v2/internal/packetbuf"
 	"github.com/dobyte/due/v2/internal/transporter/internal/protocol"
+	"github.com/dobyte/due/v2/packet"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -72,5 +74,48 @@ func BenchmarkNodeDeliverFrame(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// Rebuild a message after opening an AES-GCM envelope in a pooled buffer.
+func TestDecryptedDeliverFrame(t *testing.T) {
+	for _, size := range []int{0, 64, 80, 1024, 4096} {
+		var (
+			data     = bytes.Repeat([]byte{3}, size)
+			sealed   = size + 25
+			header   = packet.MessageBufferHeadroom()
+			headroom = packetbuf.DeliverHeadroom(sealed)
+			original = buffer.MallocBytesWithHeadroom(header, sealed)
+			out      = buffer.MallocBytesWithHeadroom(headroom, sealed)
+		)
+		if out.Cap() != original.Cap() {
+			t.Errorf("size %d: capacity %d, want %d", size, out.Cap(), original.Cap())
+		}
+		original.Release()
+		copy(out.Bytes(), data)
+		out.Truncate(size)
+		packed, err := packet.PackMessageBuffer(10, 1, out)
+		if err != nil {
+			out.Release()
+			t.Fatal(err)
+		}
+		if packed != out {
+			packed.Release()
+			t.Fatal("message header was not prepended")
+		}
+		msg, err := packet.PackMessage(10, 1, data)
+		if err != nil {
+			out.Release()
+			t.Fatal(err)
+		}
+		var (
+			want = protocol.EncodeDeliverReq(0, 55, 66, msg)
+			got  = protocol.EncodeDeliverReqBuffer(0, 55, 66, out)
+		)
+		if (got == out) != (headroom > header) || !bytes.Equal(got.Bytes(), want.Bytes()) {
+			t.Errorf("size %d: invalid frame or unexpected in-place encoding", size)
+		}
+		got.Release()
+		want.Release()
 	}
 }

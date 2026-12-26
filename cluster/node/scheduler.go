@@ -19,9 +19,10 @@ const relationShardNum = 256
 //
 // Relations are sharded by the low bits of the UID to dilute read-write lock contention; the struct
 // is padded to a 64-byte cache line to eliminate false sharing between adjacent shards.
+// Group users by kind within the shard to avoid allocating a map for each user.
 type relationShard struct {
 	rw        sync.RWMutex
-	relations map[int64]map[string]*Actor
+	relations map[string]map[int64]*Actor
 	_         [32]byte
 }
 
@@ -106,7 +107,7 @@ func (e *eventEntity) snapshot() []*Actor {
 func newScheduler(node *Node) *Scheduler {
 	s := &Scheduler{node: node}
 	for i := range s.shards {
-		s.shards[i].relations = make(map[int64]map[string]*Actor)
+		s.shards[i].relations = make(map[string]map[int64]*Actor)
 	}
 	return s
 }
@@ -251,7 +252,7 @@ func (s *Scheduler) bindActor(uid int64, kind, id string) error {
 	}
 
 	var (
-		relations map[string]*Actor
+		relations map[int64]*Actor
 		previous  *Actor
 		sh        = s.shard(uid)
 	)
@@ -261,8 +262,8 @@ func (s *Scheduler) bindActor(uid int64, kind, id string) error {
 	if !act.started() {
 		return errors.ErrActorNotStarted
 	}
-	relations = sh.relations[uid]
-	previous = relations[kind]
+	relations = sh.relations[kind]
+	previous = relations[uid]
 	if previous == act {
 		return nil
 	}
@@ -278,10 +279,10 @@ func (s *Scheduler) bindActor(uid int64, kind, id string) error {
 		previous.unbindUser(uid)
 	}
 	if relations == nil {
-		relations = make(map[string]*Actor)
-		sh.relations[uid] = relations
+		relations = make(map[int64]*Actor)
+		sh.relations[kind] = relations
 	}
-	relations[kind] = act
+	relations[uid] = act
 	return nil
 }
 
@@ -305,22 +306,22 @@ func (s *Scheduler) unbindAllActor(act *Actor) {
 // only remove bindings that still belong to the actor being destroyed.
 func (s *Scheduler) doUnbindActor(uid int64, kind string, expected *Actor) bool {
 	var (
-		relations map[string]*Actor
+		relations map[int64]*Actor
 		current   *Actor
 		sh        = s.shard(uid)
 	)
 	sh.rw.Lock()
 	defer sh.rw.Unlock()
 
-	relations = sh.relations[uid]
-	current = relations[kind]
+	relations = sh.relations[kind]
+	current = relations[uid]
 	if current == nil || (expected != nil && current != expected) {
 		return false
 	}
 	current.unbindUser(uid)
-	delete(relations, kind)
+	delete(relations, uid)
 	if len(relations) == 0 {
-		delete(sh.relations, uid)
+		delete(sh.relations, kind)
 	}
 	return true
 }
@@ -392,16 +393,9 @@ func (s *Scheduler) loadActor(uid int64, kind string) (*Actor, bool) {
 	sh := s.shard(uid)
 
 	sh.rw.RLock()
-	relations, ok := sh.relations[uid]
-	if ok {
-		if act, ok := relations[kind]; ok {
-			sh.rw.RUnlock()
-			return act, true
-		}
-	}
+	act, ok := sh.relations[kind][uid]
 	sh.rw.RUnlock()
-
-	return nil, false
+	return act, ok
 }
 
 // dispatch dispatches a message. It dispatches to the request or event handling flow according to

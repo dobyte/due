@@ -276,3 +276,50 @@ func TestTasker_Clean(t *testing.T) {
 
 	waitSignal(t, sig, "the wait group is not released after the task is cleaned")
 }
+
+// A caller can start waiting after the task descriptor has already been reused.
+func TestTaskerIndependentWaiters(t *testing.T) {
+	var (
+		workers sync.WaitGroup
+		done    = make(chan struct{})
+	)
+	for range 8 {
+		workers.Go(func() {
+			var (
+				calls  int
+				active = queue.NewTasker(2, 0)
+				closed = queue.NewTasker(1, 0)
+			)
+			defer active.Close()
+			previous, err := closed.Commit(func() { t.Error("cleaned task executed") }, true)
+			if err != nil || previous == nil {
+				t.Errorf("commit before close: %v", err)
+				return
+			}
+			closed.Close()
+			closed.Clean()
+			for i := range 64 {
+				current, err := active.Commit(func() { calls++ }, true)
+				if err != nil || current == nil || current == previous {
+					t.Errorf("invalid waiter: %v", err)
+					return
+				}
+				previous.Wait()
+				if wait, err := active.Commit(func() { calls++ }); err != nil || wait != nil {
+					t.Errorf("async commit: %v", err)
+					return
+				}
+				active.Handle(<-active.Read(), true)
+				active.Handle(<-active.Read(), true)
+				if calls != 2*(i+1) {
+					t.Errorf("unexpected task count %d", calls)
+					return
+				}
+				previous = current
+			}
+			previous.Wait()
+		})
+	}
+	go func() { workers.Wait(); close(done) }()
+	waitSignal(t, done, "taskers shared a pending waiter")
+}
