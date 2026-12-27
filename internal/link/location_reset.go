@@ -49,21 +49,21 @@ func (l *NodeLinker) evictRoute(uid int64, name, nid string) {
 		key = nodeKey{uid: uid, name: name}
 	)
 	sh.rw.Lock()
-	if sh.sources[uid][name] == nid {
+	if sh.sources[name][uid] == nid {
 		l.evictLocked(sh, key)
 	}
 	sh.rw.Unlock()
 }
 
 func (l *NodeLinker) evictLocked(sh *sourceShard, key nodeKey) {
-	delete(sh.reads, key)
-	sources := sh.sources[key.uid]
-	if nid, ok := sources[key.name]; ok && nid == l.opts.ID && l.opts.DoneHandler != nil {
+	sh.finishReadLocked(key, nil)
+	sources := sh.sources[key.name]
+	if nid, ok := sources[key.uid]; ok && nid == l.opts.ID && l.opts.DoneHandler != nil {
 		sh.held[key] = struct{}{}
 	}
-	delete(sources, key.name)
+	delete(sources, key.uid)
 	if len(sources) == 0 {
-		delete(sh.sources, key.uid)
+		delete(sh.sources, key.name)
 	}
 }
 
@@ -72,15 +72,24 @@ func (l *NodeLinker) resetLocations() {
 	for i := range l.shards {
 		sh := &l.shards[i]
 		sh.rw.Lock()
-		clear(sh.reads)
+		for key := range sh.reads {
+			sh.finishReadLocked(key, nil)
+		}
 		for _, change := range sh.changes {
 			change.contested = true
 		}
-		for uid, sources := range sh.sources {
-			for name := range sources {
-				l.evictLocked(sh, nodeKey{uid: uid, name: name})
+		// Gate and Mesh have no local waits. Only Node needs to inspect
+		// cached owners before dropping all groups in this shard.
+		if l.opts.DoneHandler != nil {
+			for name, sources := range sh.sources {
+				for uid, nid := range sources {
+					if nid == l.opts.ID {
+						sh.held[nodeKey{uid: uid, name: name}] = struct{}{}
+					}
+				}
 			}
 		}
+		clear(sh.sources)
 		held = held || len(sh.held) > 0
 		sh.rw.Unlock()
 	}

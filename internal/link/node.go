@@ -29,7 +29,7 @@ const sourceShardNum = 256
 // do not suffer from false sharing.
 type sourceShard struct {
 	rw      sync.RWMutex
-	sources map[int64]map[string]string
+	sources map[string]map[int64]string // Group -> UID -> instance ID
 	reads   map[nodeKey]*nodeRead
 	changes map[nodeKey]*nodeChange
 	held    map[nodeKey]struct{} // Evicted local routes still counted until ownership is confirmed.
@@ -43,7 +43,8 @@ type nodeKey struct {
 
 // Concurrent misses share a generation until a write or notification invalidates it.
 type nodeRead struct {
-	readers int
+	done    chan struct{} // Allocated only when a second caller joins.
+	err     error         // Published to current waiters by closing done.
 	removed map[string]struct{}
 }
 
@@ -85,7 +86,7 @@ func NewNodeLinker(ctx context.Context, opts *Options) *NodeLinker {
 
 	for i := range l.shards {
 		sh := &l.shards[i]
-		sh.sources = make(map[int64]map[string]string)
+		sh.sources = make(map[string]map[int64]string)
 		sh.reads = make(map[nodeKey]*nodeRead)
 		sh.changes = make(map[nodeKey]*nodeChange)
 		sh.held = make(map[nodeKey]struct{})
@@ -149,53 +150,110 @@ func (l *NodeLinker) LocateNode(ctx context.Context, uid int64, name string) (st
 	return "", errors.ErrNotFoundUserLocation
 }
 
+// wait observes the caller's own cancellation even if it races with completion.
+func (read *nodeRead) wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-read.done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return read.err
+	}
+}
+
+// finishReadLocked detaches the current lookup. On success or invalidation,
+// waiters recheck the cache instead of trusting a possibly displaced result.
+func (sh *sourceShard) finishReadLocked(key nodeKey, err error) {
+	if read := sh.reads[key]; read != nil {
+		delete(sh.reads, key)
+		if read.done != nil {
+			read.err = err
+			close(read.done)
+		}
+	}
+}
+
 func (l *NodeLinker) lookupNode(ctx context.Context, key nodeKey) (string, bool, error) {
-	var (
-		read  *nodeRead
-		retry bool
-		sh    = l.shard(key.uid)
-	)
+	sh := l.shard(key.uid)
 	sh.rw.Lock()
-	if nid, ok := sh.sources[key.uid][key.name]; ok {
+	if nid, ok := sh.sources[key.name][key.uid]; ok {
 		sh.rw.Unlock()
 		return nid, false, nil
 	}
-	read = sh.reads[key]
-	if read == nil {
-		read = &nodeRead{}
-		sh.reads[key] = read
+	if read := sh.reads[key]; read != nil {
+		if read.done == nil {
+			read.done = make(chan struct{})
+		}
+		sh.rw.Unlock()
+		if err := read.wait(ctx); err != nil {
+			return "", false, err
+		}
+		nid, ok := l.doLoadSource(key.uid, key.name)
+		return nid, !ok, nil
 	}
-	read.readers++
+	read := &nodeRead{}
+	sh.reads[key] = read
 	sh.rw.Unlock()
 
-	nid, err := l.opts.Locator.LocateNode(ctx, key.uid, key.name)
+	var (
+		nid, err = l.queryNode(ctx, sh, key, read)
+		canceled = err != nil && ctx.Err() != nil
+	)
 	sh.rw.Lock()
-	read.readers--
+	defer sh.rw.Unlock()
 	if sh.reads[key] != read {
-		nid = sh.sources[key.uid][key.name]
-		retry = nid == ""
-		// An obsolete miss must not hide a newer binding or suppress
-		// the retry after a reset.
+		// A newer binding or reset supersedes an obsolete hit or miss.
+		nid = sh.sources[key.name][key.uid]
 		if errors.Is(err, errors.ErrNotFoundUserLocation) {
 			err = nil
 		}
-	} else {
-		if read.readers == 0 {
-			delete(sh.reads, key)
-		}
-		// A conditional unbind may have been a no-op. It cannot invalidate
-		// a read that returned another instance.
-		_, retry = read.removed[nid]
-		if !retry && (err == nil || errors.Is(err, errors.ErrNotFoundUserLocation)) {
-			if err == nil && nid != "" {
-				l.setSourceLocked(sh, key, nid)
-			} else if _, held := sh.held[key]; held {
-				l.deleteSourceLocked(sh, key, l.opts.ID)
-			}
+		return nid, nid == "", err
+	}
+
+	// Only the instance named by a conditional unbind is stale.
+	if _, removed := read.removed[nid]; removed && err == nil {
+		sh.finishReadLocked(key, nil)
+		return "", true, nil
+	}
+	if err == nil && nid != "" {
+		l.setSourceLocked(sh, key, nid)
+		return nid, false, nil
+	}
+	if err == nil {
+		err = errors.ErrNotFoundUserLocation
+	}
+	if canceled {
+		// Another caller may retry. Cancellation cannot confirm a lost local wait.
+		sh.finishReadLocked(key, nil)
+		return "", false, err
+	}
+	sh.finishReadLocked(key, err)
+	if errors.Is(err, errors.ErrNotFoundUserLocation) {
+		if _, held := sh.held[key]; held {
+			l.deleteSourceLocked(sh, key, l.opts.ID)
 		}
 	}
-	sh.rw.Unlock()
-	return nid, retry, err
+	return "", false, err
+}
+
+// A locator is supplied by the application. If it panics or exits the
+// goroutine, release its waiters without disturbing a newer lookup.
+func (l *NodeLinker) queryNode(ctx context.Context, sh *sourceShard, key nodeKey, read *nodeRead) (string, error) {
+	returned := false
+	defer func() {
+		if !returned {
+			sh.rw.Lock()
+			if sh.reads[key] == read {
+				sh.finishReadLocked(key, nil)
+			}
+			sh.rw.Unlock()
+		}
+	}()
+	nid, err := l.opts.Locator.LocateNode(ctx, key.uid, key.name)
+	returned = true
+	return nid, err
 }
 
 // LocateNodes returns the list of nodes where the user is located.
@@ -547,18 +605,18 @@ func (l *NodeLinker) doStoreSource(uid int64, name, nid string) {
 // The Node counter hooks are synchronous and must not reenter the linker.
 // Run them under the shard lock so a removal cannot overtake its registration.
 func (l *NodeLinker) setSourceLocked(sh *sourceShard, key nodeKey, nid string) {
-	delete(sh.reads, key)
-	sources := sh.sources[key.uid]
-	old, exists := sources[key.name]
+	sh.finishReadLocked(key, nil)
+	sources := sh.sources[key.name]
+	old, exists := sources[key.uid]
 	if _, held := sh.held[key]; held {
 		delete(sh.held, key)
 		old, exists = l.opts.ID, true
 	}
 	if sources == nil {
-		sources = make(map[string]string)
-		sh.sources[key.uid] = sources
+		sources = make(map[int64]string)
+		sh.sources[key.name] = sources
 	}
-	sources[key.name] = nid
+	sources[key.uid] = nid
 	if exists && old == nid {
 		return
 	}
@@ -590,16 +648,16 @@ func (l *NodeLinker) deleteSourceLocked(sh *sourceShard, key nodeKey, nid string
 		}
 		read.removed[nid] = struct{}{}
 	}
-	sources := sh.sources[key.uid]
+	sources := sh.sources[key.name]
 	if _, held := sh.held[key]; held && nid == l.opts.ID {
 		delete(sh.held, key)
 	} else {
-		if current, ok := sources[key.name]; !ok || current != nid {
+		if current, ok := sources[key.uid]; !ok || current != nid {
 			return
 		}
-		delete(sources, key.name)
+		delete(sources, key.uid)
 		if len(sources) == 0 {
-			delete(sh.sources, key.uid)
+			delete(sh.sources, key.name)
 		}
 	}
 	if nid == l.opts.ID && l.opts.DoneHandler != nil {
@@ -616,16 +674,9 @@ func (l *NodeLinker) doLoadSource(uid int64, name string) (string, bool) {
 	sh := l.shard(uid)
 
 	sh.rw.RLock()
-	sources, ok := sh.sources[uid]
-	if ok {
-		if nid, ok := sources[name]; ok {
-			sh.rw.RUnlock()
-			return nid, true
-		}
-	}
+	nid, ok := sh.sources[name][uid]
 	sh.rw.RUnlock()
-
-	return "", false
+	return nid, ok
 }
 
 // WatchUserLocate watches user locate events and keeps the local source cache in sync.

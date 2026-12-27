@@ -48,6 +48,7 @@ type Client struct {
 	state               atomic.Int32       // client state
 	rw1                 sync.Mutex         // registration lock, guards concurrent registration of routes, events and hooks
 	hooks               atomic.Value       // hook handlers (map[cluster.Hook][]HookHandler)
+	routesPublished     bool               // Protected by rw1. Old callbacks can outlive Destroy.
 	routes              atomic.Value       // route handlers (map[int32][]RouteHandler)
 	events              atomic.Value       // event handlers (map[cluster.Event][]EventHandler)
 	defaultRouteHandler atomic.Value       // default route handler (RouteHandler)
@@ -107,6 +108,7 @@ func (c *Client) Start() {
 		return
 	}
 
+	c.routesPublished = true
 	c.opts.client.OnConnect(c.handleConnect)
 	c.opts.client.OnDisconnect(c.handleDisconnect)
 	c.opts.client.OnReceive(c.handleReceive)
@@ -427,11 +429,14 @@ func (c *Client) addRouteHandler(route int32, handler RouteHandler) {
 		return
 	}
 
-	oldRoutes := c.routes.Load().(map[int32][]RouteHandler)
-	newRoutes := maps.Clone(oldRoutes)
-	newRoutes[route] = append(newRoutes[route], handler)
-
-	c.routes.Store(newRoutes)
+	// Before the first Start no transport callback can observe the table.
+	// Once published, keep previous snapshots immutable even after shutdown.
+	routes := c.routes.Load().(map[int32][]RouteHandler)
+	if c.routesPublished {
+		routes = maps.Clone(routes)
+	}
+	routes[route] = append(routes[route], handler)
+	c.routes.Store(routes)
 }
 
 // setDefaultRouteHandler sets the default route handler that serves every unregistered route. It
