@@ -72,6 +72,14 @@ func typedHandler[Req, Res any](handler func(Context, *Req, *Res), opts handlerO
 				opts.onError(ctx, HandlerResponseError, err)
 			}
 		})
+	case opts.reuseProtoBytes && !opts.noPool:
+		return withMessage(false, func(ctx Context, pair *messagePair[Req, Res]) {
+			if skipResponse {
+				runProtoHandler(ctx, &pair.req, nil, handler, opts.onError)
+			} else {
+				runProtoHandler(ctx, &pair.req, &pair.res, handler, opts.onError)
+			}
+		})
 	case skipResponse:
 		return withMessage(opts.noPool, func(ctx Context, req *Req) {
 			if err := ctx.Parse(req); err != nil {

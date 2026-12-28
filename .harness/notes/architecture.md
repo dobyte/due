@@ -329,6 +329,7 @@ flowchart LR
 request、event、middleware 使用对象池。Context version 标记执行阶段，避免旧阶段在对象已经转交后重复回收；它不是任意并发读写的安全屏障。
 
 - `node.Handle` 在注册时按消息类型或有序请求响应类型对取得共享池，自动回复完成后清零回收。`node.Async` 将解析、业务调用、响应和回收一并交给 `ctx.Task`。`node.NoPool` 分开分配请求和响应，不延长 Context 或接收缓冲区的生命周期。
+- 显式启用 [`node.ReuseProtoBytes`](../../cluster/node/README-ZH.md#按路由复用-protobuf-字节) 时，符合条件的单个 proto3 `bytes` 字段复制到独立的池化缓冲区，处理器退出及自动响应完成后归还。未启用时和 `node.NoPool` 仍走原解码路径。
 - 普通处理器调用 `ctx.Task` 交出同一个 Context，随后应立即返回。每个 Context 最多一次 Task，不能与 Next 混用。任务被接受时取消原阶段的延迟回调。Task 不返回提交状态，Node 已进入 Shut 时不调度任务，原延迟回调保留。
 - 执行 `Defer` 前先分离本阶段的回调链。回调内成功转交 Task 或 Actor 后，旧链停止执行剩余回调，新阶段的回调独立保留。Actor 入队失败时恢复原链。事件 `ctx.Next()` 成功返回时取消此前的回调，之后注册的回调仍可执行。
 - 前置和后置路由钩子只借用请求。钩子内的 Task 使用独立的 Context 副本，副本回收时跳过后置钩子。钩子和它们的任务不能通过 `ctx.Next` 或 `Actor.Next` 转交请求。异步前置任务可能和主路由并发执行。
@@ -418,11 +419,13 @@ TCP 默认最大连接数 5000、写队列 1024、心跳间隔 10 秒、resp 心
 
 公网服务器可响应式或定时推送心跳；心跳关闭不等于 TCP/QUIC 传输层完全没有保活行为。QUIC 首次 Dial 用心跳宣告 stream，使服务器能够先推送；其 transport keepalive 与应用心跳配置也有独立作用。
 
-授权超时判断是否及时绑定 UID，不替代账号 Token 验证。网络连接的 graceful Close 主要排空写队列后关闭，Force Close 中断底层 I/O；两者都不承诺玩家已处理消息。回调中同步关闭自身执行链可能阻塞，应通过异步受控路径操作。
+授权超时判断是否及时绑定 UID，不替代账号 Token 验证。网络连接的 graceful Close 主要排空写队列后关闭，Force Close 中断底层 I/O；两者都不承诺玩家已处理消息。TCP 的正值 `closeTimeout` 从尝试写入关闭标记前开始计时，覆盖满队列等待和最后一批写出。超时会关闭该次连接的套接字，业务回调仍需自行退出。回调中同步关闭自身执行链可能阻塞，应通过异步受控路径操作。
 
 ### 8.3 Buffer 与零拷贝边界
 
 `core/buffer` 包含池化 Bytes、Writer 和组合式 NocopyBuffer。Bytes 使用视图游标，NocopyBuffer 可挂载多个片段，通过 `VisitBytes` 支持分片写出；多片段调用 `Bytes()` 可能分配并合并，因此“减少复制”比“端到端零复制”更准确。
+
+TCP 和内部 DRPC 的写协程在同步写入期间借用各段字节。单段直接调用 `Write`，多段使用 `net.Buffers.WriteTo`。写完或发生写错误后，清空分段引用并释放本批 Buffer。TCP 写协程取出单个非空 `*buffer.Bytes` 且队列无积压时，跳过批次组装，沿用原写超时和释放规则。TCP 初始预留 4 条消息和 8 个分段，按需增长，每批最多取 64 条消息。TCP 和 DRPC 每个写协程最多保留 256 个分段的切片容量。实际分段数在上限内但扩容超过上限时，换成容量 256 的切片供后续复用。超过 256 段仍完整写入本批，随后丢弃该切片。
 
 | 边界 | 所有权规则 |
 | --- | --- |
@@ -495,9 +498,11 @@ Builder 按地址懒创建 Client，并用 singleflight 合并并发建连；不
 
 DRPC server 在连接读 goroutine 中顺序执行 Deliver/Trigger 及推送家族命令，其他部分管理操作进入任务池。这既维持一条连接上的命令顺序，也使下游队满时压力回传到 TCP；实际业务 handler 仍由 Node/Actor 执行域决定。
 
-Call 注册 pending，命令入队后等待响应或取消；迟到响应被丢弃并释放。调用超时不撤销已经入队的命令，更不撤销远端副作用。默认 `callTimeout=3s`、`dialTimeout=3s` 是局部配置，不是整个建连、握手、排队、业务执行的硬上限；部分握手及入队等待不受相同 deadline 完整覆盖。
+Gate 和 Node 的 Builder 在地址解析完成后调用 DRPC Establish。首次建立连接池时，所有并发连接共享一份 `dialTimeout` 预算（默认 3 秒），覆盖 TCP 拨号、握手、重试及退避。关闭 Builder 或客户端可取消进行中的建连。后台重连按单次拨号和握手限制时间，等待重连的调用可单独取消。
 
-重拨有退避和连接 session 检查，避免旧读写 goroutine 破坏新连接。尚未取出的出站命令可能保留到恢复后发送；已经取出的失败写批次不会自动放回。服务端按 Kind/ID/epoch 暂存剩余响应，同 epoch 在约 1 秒有效窗口内重连可回放；这是一项短期内存恢复优化，不是持久交付。
+DRPC Call 的 `callTimeout`（默认 3 秒）覆盖等待重连、入队和等待响应，与调用方上下文中较早的期限一起生效。两种超时配置非正值时不额外设置对应期限。Push 的重连和入队也可通过调用方上下文取消。pending 使用 64 个连续分片，按需初始化各自的 map。入队失败时释放请求，调用结束时移除 pending，迟到响应会被释放。超时无法撤销已入队的命令或远端副作用。
+
+重拨有退避和连接 session 检查，避免旧读写 goroutine 破坏新连接。尚未取出的出站命令可能保留到恢复后发送；已经取出的失败写批次不会自动放回。服务端先登记连接再启动读写协程，强制关闭时先中断阻塞的入队和套接字写入，等待写协程释放当前批次后按 Kind/ID/epoch 暂存剩余响应，同 epoch 在约 1 秒有效窗口内重连可回放；这是一项短期内存恢复优化，不是持久交付。
 
 框架没有由这一链路实现的业务去重日志或 exactly-once 保证。应用层重试需按操作性质分类：查询可重试，写入使用业务 request ID 与幂等存储；超时应视为结果不确定，而不是执行失败的证明。
 
@@ -887,6 +892,8 @@ Stateful 路由以 UID 定位，Room Actor 以本地 Kind/ID 组织状态，两�
 
 日志使用 Logger/Syncer，可输出 Console、File、Aliyun、Tencent，文件支持缓冲、轮转与压缩。默认配置含 Console+File、info 级别；文件默认约 1 秒刷新、32 KiB 缓冲。日志调用不保证将出口写入失败反馈业务，也不等同持久审计账本。
 
+内置 Logger 仅在至少一个终端接收日志时格式化消息。Gate 在 Debug 模式下按装配时的内置 Logger 过滤规则决定是否构造投递成功日志参数。自定义 Logger 仍自行决定如何处理 `Debugf`。
+
 当前 slog 适配的 WithAttrs/WithGroup 返回自身，记录转换不完整保留全部 attrs；接入结构化关联字段时应专项验证。Fatal/Fatalf 调用 `os.Exit(1)`，不会走完整的组件退出流程。
 
 | 组件 | 实现与边界 |
@@ -972,13 +979,13 @@ request ID、UID、room ID、GID/NID、Route、generation 用于日志和追踪�
 
 ### 19.2 需要专项验证的当前实现点
 
-1. **DRPC GetState 空载荷**：`EncodeGetStateReq` 只写公共头；`ServerConn.read` 当前跳过长度为 0 的私有负载，因此按静态路径该请求不会进入状态 handler。已有 API 不等于完整可用链路，依赖前需复现、修复和回归验证。
-2. **端到端 deadline**：Builder 有 DialTimeout 配置，但部分建连/握手和 Call 入队等待没有同一硬截止时间覆盖；应专项验证半开连接、队满和握手不回包。
+1. **DRPC GetState 空载荷**：`EncodeGetStateReq` 只写公共头；服务端只跳过序号为 0 的空推送，带请求序号的空负载应进入状态 handler。
+2. **端到端 deadline**：首次建连与单次调用分别计时，服务发现、地址解析和远端业务执行没有共用这两份预算。
 3. **Actor 终结屏障**：destroy 不等待正在运行的 handler，生命周期回调并非全部串行；需业务终结协议，或后续明确 drain/join 契约。
 4. **配置删除与优先级**：动态合并不等于快照替换；Source 同名、删除和空值应有明确可测试语义。
 5. **消息可靠性**：DRPC 队列恢复与总线 ACK 不是业务提交确认；关键数据链路应先补幂等、持久化和恢复协议。
 
-前两点的直接代码入口：[protocol/state.go](../../internal/transporter/internal/protocol/state.go)、[drpc/server_conn.go](../../internal/transporter/internal/drpc/server_conn.go)、[node/builder.go](../../internal/transporter/node/builder.go)、[drpc/client_conn.go](../../internal/transporter/internal/drpc/client_conn.go)。本次仅记录静态结论，未修改框架或运行故障复现。
+前两点的直接代码入口：[protocol/state.go](../../internal/transporter/internal/protocol/state.go)、[drpc/server_conn.go](../../internal/transporter/internal/drpc/server_conn.go)、[node/builder.go](../../internal/transporter/node/builder.go)、[drpc/client_conn.go](../../internal/transporter/internal/drpc/client_conn.go)。
 
 ### 19.3 建议演进顺序
 

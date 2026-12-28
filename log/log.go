@@ -25,6 +25,10 @@ func SetLogger(logger Logger) {
 	}
 
 	globalLogger = logger
+
+	// Custom loggers control Debugf independently of slog.Handler.Enabled.
+	l, ok := logger.(*defaultLogger)
+	internallog.SetDebugEnabled(!ok || l.accepts(LevelDebug))
 }
 
 // GetLogger returns the global logger.

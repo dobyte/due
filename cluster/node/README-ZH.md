@@ -74,12 +74,26 @@ proxy.AddRouteHandler(105, node.Handle(increment, node.Async, onError))
 - 钩子及其任务调用 `ctx.Next()` 或 `actor.Next(ctx)` 会返回 `errors.ErrIllegalOperation`。需要影响主路由的前置操作请同步执行。只做观察的钩子使用 `node.NoResponse`，避免与主路由重复回复。
 - 异步处理可以与其他请求并发执行，也可能改变完成顺序。Actor 内需要串行访问房间、玩家等状态时使用同步处理。自动响应型处理器内不要调用 `ctx.Task` 或 `ctx.Next`。需要转发到 Actor 时，在旧式入口中转发，在最终 Actor 上注册 `node.Handle`。
 
+## 按路由复用 Protobuf 字节
+
+对频繁接收二进制负载的路由，可以显式启用 [`node.ReuseProtoBytes`](handler_options.go)。例如下面的回显会在归还字节缓冲区之前完成响应编码。
+
+```go
+proxy.AddRouteHandler(106, node.Handle(func(_ node.Context, req, res *wrapperspb.BytesValue) {
+    res.Value = req.Value
+}, node.ReuseProtoBytes))
+```
+
+- 默认关闭。仅当使用内置 Protobuf 编解码器、未配置加密器、报文中只编码了一个长度为 512 B 至 64 KiB 的普通 proto3 `bytes` 字段时复用。字段号不限。带显式存在性的字段、重复字段、未知字段、多字段报文和其他不符合条件的输入均走原有 `ctx.Parse`。
+- 字段内容复制到独立可写缓冲区。修改字段不影响原报文或再次解析。需要在回调后访问该切片时，在回调内用 `bytes.Clone(req.Value)` 复制。处理器替换字段不会将业务切片归还框架池。
+- 可与 `node.Async` 一起使用。`node.NoPool` 优先，禁用字节复用。直接调用 `ctx.Parse` 的行为保持不变。
+
 ## 本地验证
 
 在仓库根目录执行以下命令。基准覆盖处理器、Actor 本地往返、异步任务、钩子快照、中间件、Protobuf 和 JSON 打包，以及跨 Node 投递的传输头编码。网关回复查找基准执行到找不到网关端点为止，可单独观察响应对象的分配。所有基准均不包含网络 I/O。
 
 ```shell
 go test -race ./cluster/node ./internal/link ./internal/transporter/node
-go test -run '^$' -bench '^Benchmark(RouteHandler|TypedActorRoundTrip|RouteStages|GatewayResponseLookup|HookSnapshot)$' -benchmem ./cluster/node
+go test -run '^$' -bench '^Benchmark(RouteHandler|HandlerProtoBytes|TypedActorRoundTrip|RouteStages|GatewayResponseLookup|HookSnapshot)$' -benchmem ./cluster/node
 go test -run '^$' -bench '^Benchmark(ProtobufPack|GateLinkerPackMessage|NodeDeliverFrame)$' -benchmem ./internal/link ./internal/transporter/node
 ```

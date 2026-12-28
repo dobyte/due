@@ -74,7 +74,7 @@ func TestClientConnWait(t *testing.T) {
 	c.state.Store(connHanged)
 
 	done := make(chan error, 1)
-	go func() { done <- c.wait() }()
+	go func() { done <- c.wait(context.Background()) }()
 
 	select {
 	case err := <-done:
@@ -93,7 +93,7 @@ func TestClientConnWait(t *testing.T) {
 
 	c2 := newClientConn(cli)
 	c2.state.Store(connHanged)
-	go func() { done <- c2.wait() }()
+	go func() { done <- c2.wait(context.Background()) }()
 	time.Sleep(10 * time.Millisecond)
 
 	c2.mu.Lock()
@@ -163,12 +163,12 @@ func TestClientConnCallHanged(t *testing.T) {
 	}
 }
 
-// TestClientConnDoPushClosed verifies that a closed client rejects pushes.
-func TestClientConnDoPushClosed(t *testing.T) {
+// TestClientConnPushClosed verifies that a closed client rejects pushes.
+func TestClientConnPushClosed(t *testing.T) {
 	_, c := newIdleClientConn()
 	c.closed.Store(true)
 
-	if err := c.doPush(protocol.EncodeGetStateReq(1)); !errors.Is(err, errors.ErrClientClosed) {
+	if err := c.push(context.Background(), protocol.EncodeGetStateReq(1)); !errors.Is(err, errors.ErrClientClosed) {
 		t.Errorf("expect %v, got %v", errors.ErrClientClosed, err)
 	}
 }
@@ -190,7 +190,7 @@ func TestClientConnDoDialFailure(t *testing.T) {
 	c := newClientConn(cli)
 	c.state.Store(connOpened)
 
-	if err = c.doDial(); err == nil {
+	if err = c.doDial(context.Background()); err == nil {
 		t.Fatal("expect dial to fail against an unused address")
 	}
 	if c.state.Load() != connClosed {
@@ -261,7 +261,7 @@ func TestServerConnPush(t *testing.T) {
 	})
 
 	t.Run("alived", func(t *testing.T) {
-		conn := &ServerConn{queue: queue.NewQueue[buffer.Buffer](4, time.Second)}
+		conn := &ServerConn{ctx: t.Context(), queue: queue.NewQueue[buffer.Buffer](4, time.Second)}
 		conn.state.Store(connAlived)
 
 		if err := conn.Push(protocol.EncodeGetStateRes(1, codes.OK, cluster.Work)); err != nil {
@@ -273,7 +273,7 @@ func TestServerConnPush(t *testing.T) {
 		q := queue.NewQueue[buffer.Buffer](4, time.Second)
 		q.Close()
 
-		conn := &ServerConn{queue: q}
+		conn := &ServerConn{ctx: t.Context(), queue: q}
 		conn.state.Store(connAlived)
 
 		if err := conn.Push(protocol.EncodeGetStateRes(1, codes.OK, cluster.Work)); err == nil {

@@ -140,74 +140,74 @@ func NewLogger(opts ...Option) *defaultLogger {
 
 // Print writes a log record without stack information.
 func (l *defaultLogger) Print(level Level, a ...any) {
-	l.print(level, false, a...)
+	l.print(level, false, nil, a...)
 }
 
 // Printf writes a formatted log record without stack information.
 func (l *defaultLogger) Printf(level Level, format string, a ...any) {
-	l.print(level, false, fmt.Sprintf(format, a...))
+	l.print(level, false, &format, a...)
 }
 
 // Debug writes a debug-level log record.
 func (l *defaultLogger) Debug(a ...any) {
-	l.print(LevelDebug, true, a...)
+	l.print(LevelDebug, true, nil, a...)
 }
 
 // Debugf writes a formatted debug-level log record.
 func (l *defaultLogger) Debugf(format string, a ...any) {
-	l.print(LevelDebug, true, fmt.Sprintf(format, a...))
+	l.print(LevelDebug, true, &format, a...)
 }
 
 // Info writes an info-level log record.
 func (l *defaultLogger) Info(a ...any) {
-	l.print(LevelInfo, true, a...)
+	l.print(LevelInfo, true, nil, a...)
 }
 
 // Infof writes a formatted info-level log record.
 func (l *defaultLogger) Infof(format string, a ...any) {
-	l.print(LevelInfo, true, fmt.Sprintf(format, a...))
+	l.print(LevelInfo, true, &format, a...)
 }
 
 // Warn writes a warn-level log record.
 func (l *defaultLogger) Warn(a ...any) {
-	l.print(LevelWarn, true, a...)
+	l.print(LevelWarn, true, nil, a...)
 }
 
 // Warnf writes a formatted warn-level log record.
 func (l *defaultLogger) Warnf(format string, a ...any) {
-	l.print(LevelWarn, true, fmt.Sprintf(format, a...))
+	l.print(LevelWarn, true, &format, a...)
 }
 
 // Error writes an error-level log record.
 func (l *defaultLogger) Error(a ...any) {
-	l.print(LevelError, true, a...)
+	l.print(LevelError, true, nil, a...)
 }
 
 // Errorf writes a formatted error-level log record.
 func (l *defaultLogger) Errorf(format string, a ...any) {
-	l.print(LevelError, true, fmt.Sprintf(format, a...))
+	l.print(LevelError, true, &format, a...)
 }
 
 // Fatal writes a fatal-level log record.
 func (l *defaultLogger) Fatal(a ...any) {
-	l.print(LevelFatal, true, a...)
+	l.print(LevelFatal, true, nil, a...)
 	os.Exit(1)
 }
 
 // Fatalf writes a formatted fatal-level log record.
 func (l *defaultLogger) Fatalf(format string, a ...any) {
-	l.print(LevelFatal, true, fmt.Sprintf(format, a...))
+	l.print(LevelFatal, true, &format, a...)
 	os.Exit(1)
 }
 
 // Panic writes a panic-level log record.
 func (l *defaultLogger) Panic(a ...any) {
-	l.print(LevelPanic, true, a...)
+	l.print(LevelPanic, true, nil, a...)
 }
 
 // Panicf writes a formatted panic-level log record.
 func (l *defaultLogger) Panicf(format string, a ...any) {
-	l.print(LevelPanic, true, fmt.Sprintf(format, a...))
+	l.print(LevelPanic, true, &format, a...)
 }
 
 // Close closes the logger.
@@ -225,8 +225,22 @@ func (l *defaultLogger) Close() error {
 	return eg.Wait()
 }
 
+// accepts reports whether at least one terminal receives this level.
+func (l *defaultLogger) accepts(level Level) bool {
+	if level.Priority() < l.opts.level.Priority() {
+		return false
+	}
+
+	for _, t := range l.terminals {
+		if len(t.levels) == 0 || t.levels[level] {
+			return true
+		}
+	}
+	return false
+}
+
 // print writes a log record at the given level, optionally including stack information.
-func (l *defaultLogger) print(level Level, isOutStack bool, a ...any) {
+func (l *defaultLogger) print(level Level, isOutStack bool, format *string, a ...any) {
 	if len(l.terminals) == 0 {
 		return
 	}
@@ -245,7 +259,7 @@ func (l *defaultLogger) print(level Level, isOutStack bool, a ...any) {
 		}
 
 		if entity == nil {
-			entity = l.makeEntity(level, isOutStack, a...)
+			entity = l.makeEntity(level, isOutStack, format, a...)
 		}
 
 		t.syncer.Write(entity)
@@ -268,12 +282,16 @@ func (l *defaultLogger) releaseEntity(e *Entity) {
 }
 
 // makeEntity builds a log entity.
-func (l *defaultLogger) makeEntity(level Level, isOutStack bool, a ...any) *Entity {
+func (l *defaultLogger) makeEntity(level Level, isOutStack bool, format *string, a ...any) *Entity {
 	e := l.pool.Get().(*Entity)
 	e.Now = xtime.Now()
 	e.Time = e.Now.Format(l.opts.timeFormat)
 	e.Level = level
-	e.Message = l.makeMessage(a...)
+	if format == nil {
+		e.Message = l.makeMessage(a...)
+	} else {
+		e.Message = strings.TrimSuffix(fmt.Sprintf(*format, a...), "\n")
+	}
 
 	if isOutStack && l.opts.stackLevel != "" && l.opts.stackLevel != LevelNone && level.Priority() >= l.opts.stackLevel.Priority() {
 		e.Caller, e.Frames = l.makeStack(stack.Full)

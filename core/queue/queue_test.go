@@ -1,6 +1,7 @@
 package queue_test
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -322,4 +323,71 @@ func TestTaskerIndependentWaiters(t *testing.T) {
 	}
 	go func() { workers.Wait(); close(done) }()
 	waitSignal(t, done, "taskers shared a pending waiter")
+}
+
+func TestWriteContext(t *testing.T) {
+	var (
+		rw   sync.RWMutex
+		q    = queue.NewQueue[int](1, 0, &rw)
+		stop = make(chan struct{})
+		done = make(chan error, 1)
+	)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := q.WriteContext(ctx, 1, stop); err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- q.WriteContext(ctx, 2, stop) }()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	go func() { done <- q.WriteContext(t.Context(), 3, stop) }()
+	close(stop)
+	q.Close()
+	if err := <-done; !errors.Is(err, errors.ErrQueueClosed) {
+		t.Fatal(err)
+	}
+	if got := <-q.Read(); got != 1 {
+		t.Fatal(got)
+	}
+	if _, ok := <-q.Read(); ok {
+		t.Fatal("canceled write reached queue")
+	}
+	if err := q.WriteContext(t.Context(), 4, nil); !errors.Is(err, errors.ErrQueueClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestWriteContextTimeoutAndState(t *testing.T) {
+	q := queue.NewQueue[int](1, 10*time.Millisecond)
+	defer q.Close()
+	if err := q.WriteContext(t.Context(), 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.WriteContext(t.Context(), 2, nil); !errors.Is(err, errors.ErrWriteTimeout) {
+		t.Fatal(err)
+	}
+	<-q.Read()
+	q.Done(true)
+	if err := q.WriteContext(t.Context(), 3, nil); !errors.Is(err, errors.ErrQueueHanged) {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkWriteContext(b *testing.B) {
+	var (
+		ctx  = b.Context()
+		stop = make(chan struct{})
+		q    = queue.NewQueue[int](1, time.Second)
+	)
+	defer q.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := q.WriteContext(ctx, 1, stop); err != nil {
+			b.Fatal(err)
+		}
+		<-q.Read()
+		q.Done(false)
+	}
 }

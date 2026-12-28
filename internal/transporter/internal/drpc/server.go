@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/dobyte/due/v2/core/buffer"
@@ -32,7 +31,7 @@ type Server struct {
 	conns      sync.Map           // Connection map
 	ticker     *time.Ticker       // Heartbeat ticker
 	queues     sync.Map           // Closed queues
-	connSeq    atomic.Uint64      // Connection sequence
+	acceptDone chan struct{}      // Closed when this generation stops accepting connections
 	workerWg   sync.WaitGroup     // Worker goroutine wait group
 }
 
@@ -82,17 +81,21 @@ func (s *Server) Start() error {
 	}
 
 	go s.serve(s.listener)
-	go s.check()
+	s.workerWg.Go(s.check)
 
 	return nil
 }
 
 // Stop stops the server.
 func (s *Server) Stop() error {
+	return s.stop(nil)
+}
+
+func (s *Server) stop(generation chan struct{}) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.listener == nil {
+	if s.listener == nil || generation != nil && generation != s.acceptDone {
 		return errors.ErrServerClosed
 	}
 
@@ -101,8 +104,10 @@ func (s *Server) Stop() error {
 	}
 
 	s.cancel()
-	s.listener = nil
 	s.ticker.Stop()
+	<-s.acceptDone
+	s.workerWg.Wait()
+	s.listener = nil
 	s.closeAllConns()
 	s.clearAllQueues()
 
@@ -132,7 +137,10 @@ func (s *Server) RegisterHandler(route uint8, handler RouteHandler) {
 // It accepts TCP connections in a loop and handles each in its own goroutine. Transient errors are
 // retried with exponential backoff, and the loop ends when the server is closed.
 func (s *Server) serve(listener net.Listener) {
-	var delay time.Duration
+	var (
+		delay time.Duration
+		done  = s.acceptDone
+	)
 
 	for {
 		conn, err := listener.Accept()
@@ -151,7 +159,12 @@ func (s *Server) serve(listener net.Listener) {
 			}
 
 			log.Warnf("tcp accept error: %v; retrying in %v", err, delay)
-			time.Sleep(delay)
+			select {
+			case <-s.ctx.Done():
+				close(done)
+				return
+			case <-time.After(delay):
+			}
 			continue
 		}
 
@@ -160,7 +173,10 @@ func (s *Server) serve(listener net.Listener) {
 		s.allocateConn(conn.(*net.TCPConn))
 	}
 
-	_ = s.Stop()
+	// Notify Stop before taking its mutex. An old accept loop must never
+	// stop a server that was restarted in the meantime.
+	close(done)
+	_ = s.stop(done)
 }
 
 // init initializes the server.
@@ -178,6 +194,7 @@ func (s *Server) init() error {
 		return err
 	}
 
+	s.acceptDone = make(chan struct{})
 	s.ticker = time.NewTicker(heartbeatInterval)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 
@@ -244,7 +261,7 @@ func (s *Server) deleteConn(conn *net.TCPConn) {
 
 // allocateConn stores a new server connection for conn.
 func (s *Server) allocateConn(conn *net.TCPConn) {
-	s.conns.Store(conn, newServerConn(s, conn))
+	newServerConn(s, conn)
 }
 
 // closeAllConns force-closes all connections concurrently.
@@ -252,7 +269,14 @@ func (s *Server) closeAllConns() {
 	wg, _ := taskpool.WithContext(context.Background())
 
 	s.conns.Range(func(_, cc any) bool {
-		wg.Go(cc.(*ServerConn).forceClose)
+		conn := cc.(*ServerConn)
+		wg.Go(func() error {
+			err := conn.forceClose()
+			// A read failure may already own the close. Wait for its replay
+			// queue to be published before clearing all remaining queues.
+			<-conn.closed
+			return err
+		})
 		return true
 	})
 

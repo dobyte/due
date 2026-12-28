@@ -38,8 +38,8 @@ func newServerConnMgr(server *server) *serverConnMgr {
 			attr:       &attr{},
 			connMgr:    cm,
 			reader:     bufio.NewReaderSize(nil, server.opts.readBufferSize),
-			dueBuffers: make([]buffer.Buffer, 0, maxBatchWriteNum),
-			netBuffers: make(net.Buffers, 0, 2*maxBatchWriteNum),
+			dueBuffers: make([]buffer.Buffer, 0, initialBatchSize),
+			netBuffers: make(net.Buffers, 0, 2*initialBatchSize),
 		}
 	}}
 	cm.partitions = make([]*partition, runtime.NumCPU()*2)

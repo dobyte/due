@@ -14,7 +14,20 @@ type Logger interface {
 
 // provider resolves the framework logger. It is registered during initialization by the log
 // package, so reads do not synchronize.
-var provider func() Logger
+var (
+	provider     func() Logger
+	debugEnabled bool
+)
+
+// SetDebugEnabled records the debug filter when the global logger is installed.
+func SetDebugEnabled(enabled bool) {
+	debugEnabled = enabled
+}
+
+// DebugEnabled allows hot paths to skip building discarded debug arguments.
+func DebugEnabled() bool {
+	return debugEnabled
+}
 
 // Register installs the framework logger provider during initialization.
 func Register(p func() Logger) {

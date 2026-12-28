@@ -16,9 +16,10 @@ const (
 type HandlerErrorFunc func(ctx Context, stage HandlerErrorStage, err error)
 
 type handlerOptions struct {
-	async   bool
-	noPool  bool
-	onError HandlerErrorFunc
+	async           bool
+	noPool          bool
+	reuseProtoBytes bool
+	onError         HandlerErrorFunc
 }
 
 // HandlerOption configures a typed route handler at registration time.
@@ -36,11 +37,16 @@ const (
 	// NoPool allocates independent messages and leaves them intact after the call.
 	// It does not extend the lifetime of the Context or the incoming buffer.
 	NoPool
+	// ReuseProtoBytes borrows writable storage for a single proto3 bytes
+	// field with the built-in protobuf codec. Copy the bytes to keep them
+	// after the call. NoPool disables this option.
+	ReuseProtoBytes
 )
 
 func (flag handlerFlag) apply(opts *handlerOptions) {
 	opts.async = opts.async || flag&Async != 0
 	opts.noPool = opts.noPool || flag&NoPool != 0
+	opts.reuseProtoBytes = opts.reuseProtoBytes || flag&ReuseProtoBytes != 0
 }
 
 type handlerErrorOption struct {

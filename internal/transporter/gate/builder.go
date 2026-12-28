@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -12,6 +13,8 @@ import (
 type ClientOptions = drpc.ClientOptions
 
 type Builder struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
 	sfg     singleflight.Group
 	opts    *ClientOptions
 	clients sync.Map
@@ -19,9 +22,8 @@ type Builder struct {
 }
 
 func NewBuilder(opts *ClientOptions) *Builder {
-	return &Builder{
-		opts: opts,
-	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Builder{opts: opts, ctx: ctx, cancel: cancel}
 }
 
 // Build returns a client for addr, reusing a cached client when one already exists.
@@ -50,8 +52,11 @@ func (b *Builder) Build(addr string) (*Client, error) {
 			return nil, err
 		}
 
-		if err := c.Establish(); err != nil {
+		if err := c.Establish(b.ctx); err != nil {
 			_ = c.Close()
+			if b.closed.Load() {
+				return nil, errors.ErrClientClosed
+			}
 
 			return nil, err
 		}
@@ -82,6 +87,8 @@ func (b *Builder) Close() error {
 	if b.closed.Swap(true) {
 		return nil
 	}
+
+	b.cancel()
 
 	var firstErr error
 

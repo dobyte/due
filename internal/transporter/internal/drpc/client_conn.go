@@ -31,6 +31,8 @@ type session struct {
 }
 
 type ClientConn struct {
+	life          context.Context // Spans reconnects, canceled before closing the queue.
+	cancel        context.CancelFunc
 	cli           *Client                     // Client
 	epoch         uint64                      // Connection epoch
 	mu            sync.Mutex                  // Guards dialing and state transitions
@@ -47,6 +49,7 @@ type ClientConn struct {
 
 func newClientConn(cli *Client) *ClientConn {
 	c := &ClientConn{}
+	c.life, c.cancel = context.WithCancel(context.Background())
 	c.cli = cli
 	c.epoch = cli.doGenEpoch()
 	c.state.Store(connClosed)
@@ -58,8 +61,18 @@ func newClientConn(cli *Client) *ClientConn {
 	return c
 }
 
+// wakeOnCancel is installed only while waiting on the condition variable.
+// Taking mu prevents a cancellation from being lost just before Wait.
+func (c *ClientConn) wakeOnCancel(ctx context.Context) func() bool {
+	return context.AfterFunc(ctx, func() {
+		c.mu.Lock()
+		c.cond.Broadcast()
+		c.mu.Unlock()
+	})
+}
+
 // dial establishes a connection, waiting for an in-flight dial to finish first.
-func (c *ClientConn) dial() error {
+func (c *ClientConn) dial(ctx context.Context) error {
 	c.mu.Lock()
 
 	if c.state.Load() == connOpened {
@@ -68,8 +81,19 @@ func (c *ClientConn) dial() error {
 	}
 
 	// A dial is already in progress; wait for it to finish before checking the result.
-	for c.dialing {
-		c.cond.Wait()
+	if c.dialing {
+		defer c.wakeOnCancel(ctx)()
+		for c.dialing && ctx.Err() == nil && !c.closed.Load() {
+			c.cond.Wait()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return errors.ErrClientClosed
 	}
 
 	if c.state.Load() == connOpened {
@@ -81,7 +105,13 @@ func (c *ClientConn) dial() error {
 	c.mu.Unlock()
 
 	// Perform the blocking network dial outside the lock to avoid holding it for a long time.
-	err := c.doDial()
+	dialCtx, cancel := context.WithCancel(ctx)
+	var (
+		stop = context.AfterFunc(c.life, cancel)
+		err  = c.doDial(dialCtx)
+	)
+	stop()
+	cancel()
 
 	c.mu.Lock()
 	c.dialing = false
@@ -95,10 +125,9 @@ func (c *ClientConn) dial() error {
 //
 // Both dial failures and handshake failures are retried with backoff, so that a handshake failure
 // does not give up immediately.
-func (c *ClientConn) doDial() error {
+func (c *ClientConn) doDial(ctx context.Context) error {
 	var (
 		err   error
-		conn  net.Conn
 		retry int
 		delay time.Duration
 	)
@@ -108,10 +137,11 @@ func (c *ClientConn) doDial() error {
 			return errors.ErrClientClosed
 		}
 
-		if conn, err = net.DialTimeout(c.cli.addr.Network(), c.cli.addr.String(), c.cli.opts.DialTimeout); err == nil {
-			if err = c.process(conn.(*net.TCPConn)); err == nil {
-				return nil
-			}
+		if err = c.dialAttempt(ctx); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 
 		if c.cli.opts.DialRetryTimes >= 0 {
@@ -133,26 +163,49 @@ func (c *ClientConn) doDial() error {
 			delay = time.Second
 		}
 
-		time.Sleep(delay)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
 	}
 }
 
-// process processes a newly dialed connection.
-func (c *ClientConn) process(conn *net.TCPConn) error {
-	s := &session{}
-	s.ctx, s.cancel = context.WithCancel(context.Background())
-	s.conn = conn
+// dialAttempt shares the attempt deadline between TCP connect and handshake.
+// A successful session outlives the context of the caller that opened it.
+func (c *ClientConn) dialAttempt(ctx context.Context) error {
+	if timeout := c.cli.opts.DialTimeout; timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	var (
+		dialer net.Dialer
+		stop   func() bool
+		s      = &session{}
+	)
+	conn, err := dialer.DialContext(ctx, c.cli.addr.Network(), c.cli.addr.String())
+	if err != nil {
+		return err
+	}
+	s.conn = conn.(*net.TCPConn)
 	s.conn.SetNoDelay(true)
 	s.reader = newReader(s.conn)
 
-	// Synchronous handshake: the write goroutine is not started and no business call enters
-	// pending before the handshake completes, isolating the special sequence number seq=1.
-	if err := c.handshake(s); err != nil {
+	// DialContext stops observing ctx once connected. Interrupt both handshake
+	// operations on cancellation and disarm the callback before publication.
+	stop = context.AfterFunc(ctx, func() { _ = conn.Close() })
+	err = c.handshake(s)
+	if !stop() || ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
 		_ = conn.Close()
-		s.cancel()
 		return err
 	}
 
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	c.mu.Lock()
 
 	// Discard dial results that arrive while closing, so a destroyed connection is never marked
@@ -214,7 +267,9 @@ func (c *ClientConn) handshake(s *session) error {
 	return nil
 }
 
-func (c *ClientConn) doPush(buf buffer.Buffer) error {
+// ready waits for a usable connection before registering a pending call.
+// A failed reconnect closes calls belonging to the old session.
+func (c *ClientConn) ready(ctx context.Context) error {
 	if c.closed.Load() {
 		return errors.ErrClientClosed
 	}
@@ -227,47 +282,53 @@ func (c *ClientConn) doPush(buf buffer.Buffer) error {
 			}
 		}
 
-		if err := c.dial(); err != nil {
-			return err
-		}
+		return c.dial(ctx)
 	case connHanged:
-		if err := c.wait(); err != nil {
-			return err
-		}
+		return c.wait(ctx)
 	}
 
+	return nil
+}
+
+func (c *ClientConn) enqueue(ctx context.Context, buf buffer.Buffer) error {
 	c.rw.RLock()
-	err := c.queue.Write(buf)
+	err := c.queue.WriteContext(ctx, buf, c.life.Done())
 	c.rw.RUnlock()
 
 	return err
 }
 
 // push sends a message, releasing buf on failure.
-func (c *ClientConn) push(buf buffer.Buffer) error {
-	if err := c.doPush(buf); err != nil {
-		buf.Release()
-		return err
+func (c *ClientConn) push(ctx context.Context, buf buffer.Buffer) error {
+	err := c.ready(ctx)
+	if err == nil {
+		err = c.enqueue(ctx, buf)
 	}
-
-	return nil
+	if err != nil {
+		buf.Release()
+	}
+	return err
 }
 
 // call sends a request and waits for its response.
 func (c *ClientConn) call(ctx context.Context, seq uint64, buf *buffer.NocopyBuffer) (buffer.Buffer, error) {
-	call := make(chan *buffer.Bytes, 1)
-
-	c.pending.store(seq, call)
-
-	if err := c.push(buf); err != nil {
-		c.pending.delete(seq)
-		return nil, err
-	}
-
 	if c.cli.opts.CallTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.cli.opts.CallTimeout)
 		defer cancel()
+	}
+
+	if err := c.ready(ctx); err != nil {
+		buf.Release()
+		return nil, err
+	}
+
+	call := make(chan *buffer.Bytes, 1)
+	c.pending.store(seq, call)
+	if err := c.enqueue(ctx, buf); err != nil {
+		buf.Release()
+		c.discard(seq, call)
+		return nil, err
 	}
 
 	select {
@@ -354,10 +415,7 @@ func (c *ClientConn) write(s *session) {
 	}
 }
 
-// doBatchWrite writes messages in batches.
-//
-// It takes tasks from the write queue in batches and sends the collected bytes through a single
-// net.Buffers.WriteTo call to reduce the number of system calls.
+// doBatchWrite drains a batch in queue order and writes its segments together.
 func (c *ClientConn) doBatchWrite(s *session, first buffer.Buffer) (err error) {
 	closeSig := first.Len() == 0
 
@@ -394,15 +452,7 @@ func (c *ClientConn) doBatchWrite(s *session, first buffer.Buffer) (err error) {
 	}
 
 OVER:
-	s.netBuffers = s.netBuffers[:0]
-
-	for _, buf := range s.dueBuffers {
-		buf.VisitBytes(func(bytes []byte) bool {
-			s.netBuffers = append(s.netBuffers, bytes)
-			return true
-		})
-	}
-
+	collectBatch(&s.netBuffers, s.dueBuffers)
 	if len(s.netBuffers) > 0 {
 		if timeout := c.cli.opts.WriteTimeout; timeout > 0 {
 			now := time.Now()
@@ -414,14 +464,13 @@ OVER:
 			}
 		}
 
-		_, err = s.netBuffers.WriteTo(s.conn)
+		err = writeBatch(&s.netBuffers, s.conn)
 	}
 
-	for _, buf := range s.dueBuffers {
+	for i, buf := range s.dueBuffers {
 		buf.Release()
+		s.dueBuffers[i] = nil
 	}
-
-	s.netBuffers = s.netBuffers[:0]
 	s.dueBuffers = s.dueBuffers[:0]
 
 	if err != nil && !errors.Is(err, net.ErrClosed) {
@@ -451,7 +500,7 @@ func (c *ClientConn) retry(s *session) {
 	_ = s.conn.Close()
 	s.cancel()
 
-	if err := c.dial(); err != nil {
+	if err := c.dial(c.life); err != nil {
 		log.Warnf("retry dial failed: %v", err)
 	}
 }
@@ -490,6 +539,8 @@ func (c *ClientConn) close() {
 // It closes the session and the message queue, releases the backlog of messages and fully
 // reclaims the connection's resources.
 func (c *ClientConn) destroy() {
+	c.closed.Store(true)
+	c.cancel()
 	c.mu.Lock()
 	s := c.session.Load()
 	c.session.Store(nil)
@@ -506,8 +557,7 @@ func (c *ClientConn) destroy() {
 		s.cancel()
 	}
 
-	// Mutual exclusion with queue.Write in doSend prevents a panic from writing to an already
-	// closed queue.
+	// Wait for producers interrupted by cancel before closing the queue.
 	c.rw.Lock()
 	c.queue.Close()
 	c.rw.Unlock()
@@ -522,12 +572,16 @@ func (c *ClientConn) destroy() {
 }
 
 // wait waits until the connection is reconnected or closed.
-func (c *ClientConn) wait() error {
+func (c *ClientConn) wait(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	for c.state.Load() == connHanged {
+	defer c.wakeOnCancel(ctx)()
+	for c.state.Load() == connHanged && ctx.Err() == nil {
 		c.cond.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	if c.state.Load() == connOpened {

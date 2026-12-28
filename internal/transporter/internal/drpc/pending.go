@@ -7,17 +7,11 @@ import (
 )
 
 type pending struct {
-	calls []*calls // Shards
+	calls [64]calls // Shards
 }
 
 func newPending() *pending {
-	p := &pending{calls: make([]*calls, 64)}
-
-	for i := range len(p.calls) {
-		p.calls[i] = &calls{calls: make(map[uint64]chan *buffer.Bytes)}
-	}
-
-	return p
+	return &pending{}
 }
 
 // reply delivers buf to the pending call identified by seq.
@@ -37,8 +31,8 @@ func (p *pending) delete(seq uint64) bool {
 
 // closeAll closes all pending calls, waking every waiter and releasing resources.
 func (p *pending) closeAll() {
-	for _, c := range p.calls {
-		c.closeAll()
+	for i := range p.calls {
+		p.calls[i].closeAll()
 	}
 }
 
@@ -65,6 +59,9 @@ func (p *calls) reply(seq uint64, buf *buffer.Bytes) (ok bool) {
 // store registers ch as the call identified by seq.
 func (p *calls) store(seq uint64, ch chan *buffer.Bytes) {
 	p.mu.Lock()
+	if p.calls == nil {
+		p.calls = make(map[uint64]chan *buffer.Bytes)
+	}
 	p.calls[seq] = ch
 	p.mu.Unlock()
 }

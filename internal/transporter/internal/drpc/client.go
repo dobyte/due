@@ -14,11 +14,14 @@ import (
 )
 
 type Client struct {
-	epoch atomic.Uint64
-	opts  *ClientOptions
-	addr  *net.TCPAddr
-	idx   atomic.Uint64
-	conns []*ClientConn
+	mu     sync.Mutex // Serializes Establish and Close without locking the send path.
+	ctx    context.Context
+	cancel context.CancelFunc
+	epoch  atomic.Uint64
+	opts   *ClientOptions
+	addr   *net.TCPAddr
+	idx    atomic.Uint64
+	conns  []*ClientConn
 }
 
 func NewClient(addr string, opts *ClientOptions) (*Client, error) {
@@ -28,6 +31,7 @@ func NewClient(addr string, opts *ClientOptions) (*Client, error) {
 	}
 
 	c := &Client{}
+	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.addr = tcpAddr
 	c.opts = opts
 	c.conns = make([]*ClientConn, 0, c.opts.ConnNum)
@@ -41,22 +45,38 @@ func NewClient(addr string, opts *ClientOptions) (*Client, error) {
 // with exponential backoff to avoid busy waiting, and the wait can be canceled through the
 // optional context.
 func (c *Client) Establish(ctx ...context.Context) error {
-	ct := context.Background()
-	if len(ctx) > 0 && ctx[0] != nil {
-		ct = ctx[0]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx.Err() != nil {
+		return errors.ErrClientClosed
 	}
 
 	var (
-		num   = c.opts.ConnNum
-		delay time.Duration
+		delay  time.Duration
+		ct     context.Context
+		cancel context.CancelFunc
+		parent = context.Background()
+		num    = c.opts.ConnNum - len(c.conns)
 	)
+	if len(ctx) > 0 && ctx[0] != nil {
+		parent = ctx[0]
+	}
+
+	// All parallel dials, handshakes and retries share one establishment budget.
+	if c.opts.DialTimeout > 0 {
+		ct, cancel = context.WithTimeout(parent, c.opts.DialTimeout)
+	} else {
+		ct, cancel = context.WithCancel(parent)
+	}
+	defer cancel()
+	defer context.AfterFunc(c.ctx, cancel)()
 
 	for num > 0 {
 		if err := ct.Err(); err != nil {
 			return err
 		}
 
-		conns, err := c.doEstablish(num)
+		conns, err := c.doEstablish(ct, num)
 
 		if len(conns) > 0 {
 			delay = 0
@@ -64,6 +84,9 @@ func (c *Client) Establish(ctx ...context.Context) error {
 			num -= len(conns)
 		}
 
+		if err := ct.Err(); err != nil {
+			return err
+		}
 		if num <= 0 {
 			break
 		}
@@ -92,10 +115,10 @@ func (c *Client) Establish(ctx ...context.Context) error {
 }
 
 // doEstablish establishes up to num connections concurrently.
-func (c *Client) doEstablish(num int) ([]*ClientConn, error) {
+func (c *Client) doEstablish(ctx context.Context, num int) ([]*ClientConn, error) {
 	var (
 		mu    sync.Mutex
-		eg, _ = errgroup.WithContext(context.Background())
+		eg    errgroup.Group
 		conns = make([]*ClientConn, 0, num)
 	)
 
@@ -103,7 +126,7 @@ func (c *Client) doEstablish(num int) ([]*ClientConn, error) {
 		eg.Go(func() error {
 			conn := newClientConn(c)
 
-			if err := conn.dial(); err != nil {
+			if err := conn.dial(ctx); err != nil {
 				conn.destroy()
 				return err
 			}
@@ -129,9 +152,13 @@ func (c *Client) doEstablish(num int) ([]*ClientConn, error) {
 // only each connection is marked as closed. This keeps concurrent Call and Send safe while they
 // load a connection, and a closed connection rejects new sends through its closed flag.
 func (c *Client) Close() error {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, conn := range c.conns {
 		if conn != nil {
-			conn.closed.Store(true)
 			conn.destroy()
 		}
 	}
@@ -154,7 +181,7 @@ func (c *Client) Push(ctx context.Context, buf buffer.Buffer, idx ...int64) erro
 		buf.Release()
 		return err
 	} else {
-		return conn.push(buf)
+		return conn.push(ctx, buf)
 	}
 }
 

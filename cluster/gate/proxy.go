@@ -7,6 +7,7 @@ import (
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/internal/link"
+	internallog "github.com/dobyte/due/v2/internal/logger"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/mode"
 	"github.com/dobyte/due/v2/network"
@@ -151,7 +152,7 @@ func (p *proxy) deliver(ctx context.Context, conn network.Conn, route, seq int32
 			log.Errorf("deliver message failed, cid: %d uid: %d route: %d seq: %d, err: %v", cid, uid, route, seq, err)
 		}
 	} else {
-		if mode.IsDebugMode() {
+		if mode.IsDebugMode() && internallog.DebugEnabled() {
 			log.Debugf("deliver message success, cid: %d uid: %d route: %d seq: %d", cid, uid, route, seq)
 		}
 	}

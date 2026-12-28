@@ -73,3 +73,31 @@ func TestCallsReplyMissing(t *testing.T) {
 		t.Fatal("expect reply to miss an unknown sequence")
 	}
 }
+
+func TestPendingLazyShards(t *testing.T) {
+	p := newPending()
+	p.closeAll()
+	for i := range p.calls {
+		if p.calls[i].calls != nil {
+			t.Fatal("allocated an idle shard")
+		}
+	}
+	p.store(65, make(chan *buffer.Bytes, 1))
+	for i := range p.calls {
+		if (p.calls[i].calls != nil) != (i == 1) {
+			t.Fatalf("unexpected shard %d", i)
+		}
+	}
+	p.closeAll()
+}
+
+func BenchmarkPendingInit(b *testing.B) {
+	var p *pending
+	b.ReportAllocs()
+	for b.Loop() {
+		p = newPending()
+	}
+	if p == nil {
+		b.Fatal("pending is nil")
+	}
+}
