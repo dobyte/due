@@ -85,6 +85,21 @@ func acquireRecipients(size int) *recipientList {
 	return &recipientList{refs: make([]connRef, 0, size), grade: grade}
 }
 
+// appendPending grows by missed offers. Bound the estimate by the number
+// of remaining connections and recycle smaller arrays after each growth.
+func appendPending(list *recipientList, missed []connRef, remaining int) *recipientList {
+	if list == nil {
+		list = acquireRecipients(min(len(missed)+remaining, max(32, len(missed))))
+	} else if need := len(list.refs) + len(missed); need > cap(list.refs) {
+		next := acquireRecipients(min(need+remaining, max(need, 2*cap(list.refs))))
+		next.refs = append(next.refs, list.refs...)
+		list.release()
+		list = next
+	}
+	list.refs = append(list.refs, missed...)
+	return list
+}
+
 // release drops oversized lists and snapshots that outgrew their estimate.
 // Clear references before pooling so idle lists cannot keep connections alive.
 func (l *recipientList) release() {

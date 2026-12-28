@@ -348,3 +348,102 @@ func TestSparseSweepRotation(t *testing.T) {
 		}
 	}
 }
+
+func TestSparseCompactionPreservesBuckets(t *testing.T) {
+	var (
+		wg        sync.WaitGroup
+		m         = newEvictMaker(t)
+		ctx       = t.Context()
+		originals = make(map[bucketKey]*bucket)
+	)
+	l, err := m.Make("compact", limiter.Rule{Quota: 1, Period: time.Hour, Burst: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 128 {
+		if r, err := l.Allow(ctx, strconv.Itoa(i)); err != nil || !r.Allowed {
+			t.Fatal(i, r, err)
+		}
+	}
+	for _, s := range m.shards {
+		if len(s.keys) == 0 {
+			t.Fatal("expected a live key in every shard")
+		}
+		// Simulate the retained capacity of a shard after mass expiration.
+		s.large = true
+		keys := make([]bucketKey, len(s.keys), releaseThreshold)
+		copy(keys, s.keys)
+		s.keys = keys
+		for k, b := range s.buckets {
+			originals[k] = b
+		}
+	}
+	m.sweep(maxEvictPasses)
+	for _, s := range m.shards {
+		if !s.sparse || cap(s.keys) != releaseThreshold {
+			t.Fatal("compacted on first low observation")
+		}
+	}
+	wg.Go(func() {
+		for range 50 {
+			for key := range originals {
+				if r, err := l.Allow(ctx, key.dimension); err != nil || r.Allowed {
+					t.Errorf("active key reset: %v %v", r, err)
+					return
+				}
+			}
+		}
+	})
+	for left := shardCount; left > 0; {
+		m.sweep(maxEvictPasses)
+		left = max(0, left-maxCompactions)
+		large := 0
+		for _, s := range m.shards {
+			if s.large {
+				large++
+			}
+		}
+		if large != left {
+			t.Errorf("remaining large shards %d, want %d", large, left)
+		}
+	}
+	wg.Wait()
+	for k, b := range originals {
+		s := m.shards[shardIndex(k)]
+		if s.buckets[k] != b || cap(s.keys) >= releaseThreshold {
+			t.Fatal("lost active bucket or retained oversized slice")
+		}
+		if r, err := l.Allow(ctx, k.dimension); err != nil || r.Allowed {
+			t.Fatal("tokens reset", r, err)
+		}
+	}
+}
+
+func TestTrimResetsLowOccupancyAndKeepsCursor(t *testing.T) {
+	var (
+		s    = shard{large: true, buckets: make(map[bucketKey]*bucket), cursor: 1}
+		left = maxCompactions
+	)
+	for i := range evictScanBatchSize + 1 {
+		key := bucketKey{dimension: strconv.Itoa(i)}
+		s.keys = append(s.keys, key)
+		s.buckets[key] = &bucket{}
+	}
+	s.sparse = true
+	s.trim(&left)
+	if s.sparse || left != maxCompactions {
+		t.Fatal("growth did not interrupt low occupancy")
+	}
+	for _, key := range s.keys[2:] {
+		delete(s.buckets, key)
+	}
+	s.keys = s.keys[:2]
+	s.trim(&left)
+	if !s.sparse || left != maxCompactions {
+		t.Fatal("premature shrink")
+	}
+	s.trim(&left)
+	if left != maxCompactions-1 || s.cursor != 1 || s.keys[1].dimension != "1" || s.large || s.sparse {
+		t.Fatal("unexpected state after compaction")
+	}
+}

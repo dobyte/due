@@ -814,34 +814,31 @@ func (s *session) doBatchPush(disconnect bool, buf buffer.Buffer, conns []connRe
 // Avoid copying a snapshot when all recipients need the original worker
 // path (e.g. encrypted connections), or all offers completed inline.
 func offerBatch(conns []connRef, buf buffer.Buffer) (total int64, pending *recipientList, first error) {
-	start := 0
+	// Track only the current run of missed offers. A run starting at zero
+	// that reaches the end can use the original snapshot unchanged.
+	start := -1
 	for i, ref := range conns {
-		c, ok := ref.conn.(immediatePusher)
-		if !ok {
-			continue
-		}
-		sent, err := tryBatchConn(c, ref.id, buf)
-		if !sent && err == nil {
-			continue
-		}
-		if sent {
-			total++
-		} else if first == nil {
-			first = err
-		}
-		if start < i {
-			if pending == nil {
-				pending = acquireRecipients(len(conns) - start)
+		if c, ok := ref.conn.(immediatePusher); ok {
+			sent, err := tryBatchConn(c, ref.id, buf)
+			if sent || err != nil {
+				if sent {
+					total++
+				} else if first == nil {
+					first = err
+				}
+				if start >= 0 {
+					pending = appendPending(pending, conns[start:i], len(conns)-i-1)
+					start = -1
+				}
+				continue
 			}
-			pending.refs = append(pending.refs, conns[start:i]...)
 		}
-		start = i + 1
+		if start < 0 {
+			start = i
+		}
 	}
-	if start > 0 && start < len(conns) {
-		if pending == nil {
-			pending = acquireRecipients(len(conns) - start)
-		}
-		pending.refs = append(pending.refs, conns[start:]...)
+	if start > 0 {
+		pending = appendPending(pending, conns[start:], 0)
 	}
 	return total, pending, first
 }

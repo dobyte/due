@@ -24,8 +24,10 @@ const (
 	// Aim to cover a stable shard in four sweeps even with few expirations.
 	scanRotation     = 4
 	releaseThreshold = 8 * evictScanBatchSize
-	evictWorkWindow  = 2 * time.Millisecond
-	evictPause       = 5 * time.Millisecond
+	// Bound copying to at most 4096 live keys per sweep across all shards.
+	maxCompactions  = 8
+	evictWorkWindow = 2 * time.Millisecond
+	evictPause      = 5 * time.Millisecond
 )
 
 // Maker is a memory limiter maker.
@@ -174,10 +176,11 @@ func (m *Maker) cleanup() {
 // scan budget, bounded by the initial population and the pass limit.
 func (m *Maker) sweep(passes int) {
 	var (
-		remaining [shardCount]scanBudget
-		start     = time.Now()
-		now       = start.UnixNano()
-		deadline  = start.Add(evictWorkWindow)
+		remaining   [shardCount]scanBudget
+		compactions = maxCompactions
+		start       = time.Now()
+		now         = start.UnixNano()
+		deadline    = start.Add(evictWorkWindow)
 	)
 	for pass := range passes {
 		more := false
@@ -198,7 +201,7 @@ func (m *Maker) sweep(passes int) {
 					deadline = time.Now().Add(evictWorkWindow)
 				}
 			}
-			remaining[i] = m.evictShard(s, now, remaining[i])
+			remaining[i] = m.evictShard(s, now, remaining[i], &compactions)
 			more = more || remaining[i].left > 0
 		}
 		if !more {
@@ -213,7 +216,7 @@ type scanBudget struct {
 }
 
 // evictShard scans at most one batch under the lock.
-func (m *Maker) evictShard(s *shard, now int64, budget scanBudget) scanBudget {
+func (m *Maker) evictShard(s *shard, now int64, budget scanBudget, compactions *int) scanBudget {
 	var (
 		scanned int
 		removed int
@@ -222,15 +225,7 @@ func (m *Maker) evictShard(s *shard, now int64, budget scanBudget) scanBudget {
 	if budget.left == 0 {
 		budget.left = len(s.keys)
 		budget.minimum = (budget.left + scanRotation - 1) / scanRotation
-		if budget.left >= releaseThreshold {
-			s.large = true
-		}
-		// A large shard emptied in a previous sweep and stayed empty.
-		// Replacing it on the next tick avoids churn on short bursts.
-		if budget.left == 0 && s.large {
-			s.buckets = make(map[bucketKey]*bucket)
-			s.large = false
-		}
+		s.trim(compactions)
 	}
 	scanned = min(budget.left, evictScanBatchSize, len(s.keys))
 	for range scanned {
@@ -294,15 +289,15 @@ func (m *Maker) bucket(key bucketKey, l *Limiter) (*bucket, time.Time) {
 
 	s.mu.Lock()
 	b = s.buckets[key]
+	now = time.Now()
 	if b == nil {
 		b = &bucket{
-			tokens: newTokenBucket(float64(l.burst), l.rate),
+			tokens: newTokenBucket(float64(l.burst), l.rate, now),
 			ttl:    l.ttl,
 		}
 		s.keys = append(s.keys, key)
 		s.buckets[key] = b
 	}
-	now = time.Now()
 	b.lastSeen.Store(now.UnixNano())
 	s.mu.Unlock()
 	return b, now
@@ -324,11 +319,45 @@ type shard struct {
 	keys    []bucketKey // Live keys used by cursor-based eviction.
 	cursor  int         // Next key index to scan.
 	large   bool        // Reached the release threshold since the last map replacement.
+	sparse  bool        // A large shard had at most one live batch at the previous sweep.
+}
+
+// trim runs under the shard lock once per sweep. Wait for two low-occupancy
+// observations before copying live keys. Walking keys avoids scanning the
+// high-water capacity of the map. Preserve order, cursor and bucket identity.
+func (s *shard) trim(compactions *int) {
+	n := len(s.keys)
+	if n >= releaseThreshold {
+		s.large = true
+	}
+	if !s.large {
+		return
+	}
+	switch {
+	case n == 0:
+		s.buckets = make(map[bucketKey]*bucket)
+	case n > evictScanBatchSize:
+		s.sparse = false
+		return
+	case !s.sparse || *compactions == 0:
+		s.sparse = true
+		return
+	default:
+		buckets := make(map[bucketKey]*bucket, n)
+		for _, key := range s.keys {
+			buckets[key] = s.buckets[key]
+		}
+		s.buckets = buckets
+		s.keys = append([]bucketKey(nil), s.keys...)
+		*compactions--
+	}
+	s.large = false
+	s.sparse = false
 }
 
 // bucket holds the state of one rate limiting key.
 type bucket struct {
-	tokens   *tokenBucket
+	tokens   tokenBucket
 	ttl      time.Duration
 	lastSeen atomic.Int64 // Unix nanoseconds of the last access
 }

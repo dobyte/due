@@ -267,3 +267,84 @@ func TestSharedRouteIndexes(t *testing.T) {
 		t.Fatal("duplicate route IDs must use ordinary insertion")
 	}
 }
+
+func TestDisjointRouteIndexes(t *testing.T) {
+	var (
+		old     *Route
+		d       = NewDispatcher(cluster.RoundRobin)
+		invalid = newWRRTestInstance("bad", "localhost:1", 1)
+		a       = newWRRTestInstance("a", "localhost:2", 1)
+		b       = newWRRTestInstance("b", "localhost:3", 1)
+		c       = newWRRTestInstance("c", "localhost:4", 1)
+		busy    = newWRRTestInstance("busy", "localhost:5", 1)
+		events  = newWRRTestInstance("events", "localhost:6", 1)
+		single  = newWRRTestInstance("single", "localhost:7", 1)
+		route   = func(id int32) *Route {
+			t.Helper()
+			r, err := d.FindRoute(id)
+			if err != nil {
+				t.Fatal(id, err)
+			}
+			return r
+		}
+	)
+	invalid.Endpoint = "://"
+	invalid.Routes = []registry.Route{{ID: 1}, {ID: 2}}
+	events.Routes = nil
+	events.Events = []int{int(cluster.Connect)}
+	single.Routes = []registry.Route{{ID: 0}}
+	a.Routes = []registry.Route{{ID: 2, Internal: true}, {ID: 1, Stateful: true}}
+	b.Routes = []registry.Route{{ID: 3}, {ID: 4, Authorized: true}, {ID: 5}}
+	b.Alias = a.Alias
+	c.Routes = []registry.Route{{ID: 1}, {ID: 2}}
+	busy.Routes = []registry.Route{{ID: 4}, {ID: 5}, {ID: 3}}
+	busy.State = cluster.Busy.String()
+	d.ReplaceServices(events, single, invalid, a, b, c, busy)
+	if !route(2).Internal() || !route(1).Stateful() || !route(4).Authorized() || route(1).Group() != a.Alias {
+		t.Fatal("incorrect metadata")
+	}
+	if len(route(1).eps1) != 2 || len(route(3).eps1) != 1 || len(route(4).eps2) != 1 || len(route(0).eps3) != 1 {
+		t.Fatal("incorrect group membership")
+	}
+	if &route(1).eps1[0] != &route(2).eps1[0] || &route(3).eps2[0] != &route(5).eps2[0] {
+		t.Fatal("missing group index sharing")
+	}
+	if _, err := route(1).FindEndpoint("b"); err == nil {
+		t.Fatal("cross-group endpoint")
+	}
+	if _, err := route(3).FindEndpoint("busy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.FindEvent(int(cluster.Connect)); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int32{1, 2} {
+		for i, want := range []string{"a", "c"} {
+			got, err := route(id).FindEndpoint()
+			if err != nil || got != route(id).eps3[want].endpoint {
+				t.Fatalf("route %d pick %d: %v", id, i, err)
+			}
+		}
+	}
+	old = route(2)
+	c.Routes = []registry.Route{{ID: 3}, {ID: 1}}
+	d.ReplaceServices(a, b, c)
+	if len(route(1).eps1) != 2 || len(route(2).eps1) != 1 || len(route(3).eps1) != 2 || len(old.eps1) != 2 {
+		t.Fatal("partial overlap corrupted indexes")
+	}
+}
+
+func TestDisjointRouteSetsFallback(t *testing.T) {
+	for _, ids := range [][]int32{{1}, {1, 2, 3}, {1, 3}, {3, 1}, {1, 1}, {3, 3}} {
+		var (
+			a = &registry.ServiceInstance{Routes: []registry.Route{{ID: 1}, {ID: 2}}}
+			b = &registry.ServiceInstance{}
+		)
+		for _, id := range ids {
+			b.Routes = append(b.Routes, registry.Route{ID: id})
+		}
+		if uniform, groups := routeLayout([]*registry.ServiceInstance{a, b}); uniform || groups != nil {
+			t.Fatalf("unexpected grouping for %v", ids)
+		}
+	}
+}

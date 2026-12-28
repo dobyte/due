@@ -1286,3 +1286,78 @@ func TestBroadcastUsesSnapshotLength(t *testing.T) {
 		t.Fatal(count, err, buf.delayed, buf.releases.Load())
 	}
 }
+
+func TestOfferBatchSparseRetries(t *testing.T) {
+	const size = 16384
+	for _, misses := range []int{1, 32, 33, 65, 4097, size / 2} {
+		var (
+			buf  countedBatchBuffer
+			refs = make([]connRef, size)
+			fast = &immediateConn{stubConn: newStubConn(1)}
+			slow = &immediateConn{stubConn: newStubConn(2), full: true}
+		)
+		for i := range refs {
+			refs[i] = newConnRef(1, fast)
+			if i%2 == 0 && i/2 < misses {
+				refs[i] = newConnRef(int64(i+2), slow)
+			}
+		}
+		sent, pending, err := offerBatch(refs, &buf)
+		if err != nil || pending == nil || len(pending.refs) != misses || sent != int64(size-misses) || buf.releases.Load() != sent {
+			t.Fatalf("misses=%d sent=%d err=%v", misses, sent, err)
+		}
+		if cap(pending.refs) > max(32, 2*misses) {
+			t.Fatalf("reserved %d entries for %d misses", cap(pending.refs), misses)
+		}
+		for i, ref := range pending.refs {
+			if ref.id != int64(2*i+2) || ref.conn != slow || refs[2*i] != ref {
+				t.Fatalf("wrong pending generation at %d", i)
+			}
+			buf.Release()
+		}
+		pending.release()
+		if refs[0].conn != slow || buf.releases.Load() != size {
+			t.Fatal("snapshot or ownership changed")
+		}
+	}
+}
+
+func TestOfferBatchMissedRuns(t *testing.T) {
+	var (
+		fast    = &immediateConn{stubConn: newStubConn(1)}
+		slow    = &immediateConn{stubConn: newStubConn(2), full: true}
+		ready   = newConnRef(1, fast)
+		blocked = newConnRef(2, slow)
+	)
+	for _, tc := range []struct {
+		input   []connRef
+		sent    int64
+		pending int
+	}{
+		{[]connRef{blocked, blocked}, 0, 0},
+		{[]connRef{ready, ready}, 2, 0},
+		{[]connRef{ready, blocked, blocked}, 1, 2},
+		{[]connRef{blocked, blocked, ready, blocked}, 1, 3},
+	} {
+		var buf countedBatchBuffer
+		sent, list, err := offerBatch(tc.input, &buf)
+		if err != nil || sent != tc.sent || buf.releases.Load() != sent {
+			t.Fatal(sent, err)
+		}
+		if tc.pending == 0 {
+			if list != nil {
+				t.Fatal("unexpected copy of uniform batch")
+			}
+		} else {
+			if list == nil || len(list.refs) != tc.pending {
+				t.Fatal("lost deferred targets")
+			}
+			for _, ref := range list.refs {
+				if ref != blocked {
+					t.Fatal("wrong target")
+				}
+			}
+			list.release()
+		}
+	}
+}
