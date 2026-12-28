@@ -3,6 +3,7 @@ package gate
 import (
 	"context"
 
+	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/internal/transporter/internal/codes"
 	"github.com/dobyte/due/v2/internal/transporter/internal/drpc"
@@ -170,6 +171,13 @@ func (s *Server) push(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) erro
 		return err
 	}
 
+	if seq == 0 && !disconnect {
+		if p, ok := s.provider.(interface {
+			PushNoAck(cluster.Session, int64, buffer.Buffer) error
+		}); ok {
+			return p.PushNoAck(kind, target, buf)
+		}
+	}
 	err = s.provider.Push(context.Background(), kind, target, disconnect, buf)
 
 	if seq == 0 {

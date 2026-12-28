@@ -21,6 +21,33 @@ func waitSignal(t *testing.T, sig <-chan struct{}, msg string) {
 	}
 }
 
+func TestTryWrite(t *testing.T) {
+	var (
+		rw sync.RWMutex
+		q  = queue.NewQueue[int](1, time.Hour, &rw)
+	)
+	rw.Lock()
+	ok, err := q.TryWrite(1)
+	rw.Unlock()
+	if ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := q.TryWrite(2); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := q.TryWrite(3); ok || err != nil || <-q.Read() != 2 {
+		t.Fatal("full queue accepted a second element", ok, err)
+	}
+	q.Done(true)
+	if ok, err := q.TryWrite(4); ok || err != errors.ErrQueueHanged {
+		t.Fatal(ok, err)
+	}
+	q.Close()
+	if ok, err := q.TryWrite(5); ok || err != errors.ErrQueueClosed {
+		t.Fatal(ok, err)
+	}
+}
+
 // TestQueue_WriteAndRead verifies queue write, read and data acknowledgement.
 func TestQueue_WriteAndRead(t *testing.T) {
 	q := queue.NewQueue[int](4, 0)

@@ -10,7 +10,127 @@ import (
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
+	"github.com/dobyte/due/v2/errors"
 )
+
+func TestNoAckBoundedMulticast(t *testing.T) {
+	const n = 4 * maxNoAckWorkers
+	var (
+		linker  *GateLinker
+		wg      sync.WaitGroup
+		active  atomic.Int64
+		calls   atomic.Int64
+		peak    atomic.Int64
+		result  error
+		ready   = make(chan struct{}, n)
+		resume  = make(chan struct{})
+		opts    = baseLinkOptions()
+		targets = make([]int64, n)
+		msg     = buffer.NewBytes([]byte("payload"))
+		timer   = time.NewTimer(3 * time.Second)
+	)
+	defer timer.Stop()
+	for i := range targets {
+		targets[i] = int64(i + 1)
+	}
+	opts.Locator = &locatorStub{locateGateFn: func(context.Context, int64) (string, error) {
+		current := active.Add(1)
+		for old := peak.Load(); old < current && !peak.CompareAndSwap(old, current); old = peak.Load() {
+		}
+		calls.Add(1)
+		ready <- struct{}{}
+		<-resume
+		active.Add(-1)
+		return "", errors.ErrNotFoundUserLocation
+	}}
+	linker = NewGateLinker(t.Context(), opts)
+	defer linker.Close()
+	msg.Delay(n)
+	wg.Go(func() {
+		_, result = linker.doMulticast(t.Context(), cluster.User, targets, false, msg, false)
+	})
+	for range maxNoAckWorkers {
+		select {
+		case <-ready:
+		case <-timer.C:
+			close(resume)
+			wg.Wait()
+			t.Fatal("workers never reached the barrier")
+		}
+	}
+	close(resume)
+	wg.Wait()
+	if result != errors.ErrNotFoundUserLocation || peak.Load() != maxNoAckWorkers || calls.Load() != n || msg.Len() != 0 {
+		t.Fatal(result, peak.Load(), calls.Load(), msg.Len())
+	}
+}
+
+func TestNoAckPartialMulticast(t *testing.T) {
+	const n = maxNoAckWorkers * 4
+	var (
+		linker  *GateLinker
+		visits  [n]atomic.Int32
+		opts    = baseLinkOptions()
+		targets = make([]int64, 0, n+1)
+		locator = &locatorStub{locateGateFn: func(_ context.Context, uid int64) (string, error) {
+			if uid%4 == 0 {
+				return "", errors.ErrNotFoundUserLocation
+			}
+			if uid%2 == 0 {
+				return "even", nil
+			}
+			return "odd", nil
+		}}
+		receiver = func(parity int64) *gateProviderStub {
+			return &gateProviderStub{pushFn: func(_ context.Context, _ cluster.Session, uid int64, _ bool, _ buffer.Buffer) error {
+				if uid < 1 || uid > n || uid%2 != parity {
+					t.Errorf("unexpected uid %d on gate %d", uid, parity)
+					return nil
+				}
+				visits[uid-1].Add(1)
+				return nil
+			}}
+		}
+		first  = receiver(1)
+		second = receiver(0)
+	)
+	_, odd := startGateServer(t, first)
+	_, even := startGateServer(t, second)
+	opts.Locator = locator
+	linker = NewGateLinker(t.Context(), opts)
+	defer linker.Close()
+	linker.dispatcher.ReplaceServices(gateService("odd", odd), gateService("even", even))
+	for i := range n {
+		targets = append(targets, int64(i+1))
+	}
+	targets = append(targets, 1)
+	total, err := linker.Multicast(t.Context(), &MulticastArgs{
+		Kind: cluster.User, Targets: targets, Message: &Message{Route: 1, Data: []byte("hello")},
+	})
+	if err != nil || total != 0 {
+		t.Fatal(total, err)
+	}
+	if !waitFor(t, 3*time.Second, func() bool {
+		var received int32
+		for i := range visits {
+			received += visits[i].Load()
+		}
+		return received == n-n/4+1
+	}) {
+		t.Fatal("missing no-ACK deliveries")
+	}
+	for i := range visits {
+		want := int32(1)
+		if i == 0 {
+			want = 2
+		} else if (i+1)%4 == 0 {
+			want = 0
+		}
+		if got := visits[i].Load(); got != want {
+			t.Fatal(i+1, got, want)
+		}
+	}
+}
 
 // collector accumulates the payloads a gate provider receives.
 type collector struct {

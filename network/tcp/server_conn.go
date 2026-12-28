@@ -29,10 +29,12 @@ type serverConn struct {
 	conn              net.Conn                    // Underlying TCP connection
 	reader            *bufio.Reader               // Read buffer, reused with the connection object pool
 	queue             *queue.Queue[buffer.Buffer] // Message queue
-	dueBuffers        []buffer.Buffer             // Buffers waiting to be written
-	netBuffers        net.Buffers                 // Byte slices waiting to be written
-	lastHeartbeatTime atomic.Int64                // Time of the last received heartbeat
-	authorizeTimer    atomic.Pointer[time.Timer]  // Authorization timer
+	backlogMu         sync.Mutex
+	backlog           atomic.Pointer[writeBacklog]
+	dueBuffers        []buffer.Buffer            // Buffers waiting to be written
+	netBuffers        net.Buffers                // Byte slices waiting to be written
+	lastHeartbeatTime atomic.Int64               // Time of the last received heartbeat
+	authorizeTimer    atomic.Pointer[time.Timer] // Authorization timer
 }
 
 var _ network.Conn = &serverConn{}
@@ -90,16 +92,36 @@ func (c *serverConn) Unbind() error {
 //
 // The caller controls when buf is released when the send fails.
 func (c *serverConn) Push(buf buffer.Buffer) error {
-	return c.push(nil, buf)
+	return c.push(nil, buf, false)
 }
 
 // PushIf enqueues only for the captured generation. A failed call leaves buf
 // with the caller. The read lock excludes reuse until the write completes.
 func (c *serverConn) PushIf(id int64, buf buffer.Buffer) error {
-	return c.push(&id, buf)
+	return c.push(&id, buf, false)
 }
 
-func (c *serverConn) push(expected *int64, buf buffer.Buffer) error {
+// PushNoAckIf may defer a short burst on a congested connection. Calls
+// requiring acknowledgement or a disconnect always use PushIf instead.
+func (c *serverConn) PushNoAckIf(id int64, buf buffer.Buffer) error {
+	return c.push(&id, buf, true)
+}
+
+// TryPushIf never waits for a queue slot or a connection being recycled.
+// On false the caller retains the reference and can fall back to PushIf.
+func (c *serverConn) TryPushIf(id int64, buf buffer.Buffer) bool {
+	if buf.Len() == 0 || !c.rw.TryRLock() {
+		return false
+	}
+	var sent bool
+	if c.id == id && c.State() == network.ConnOpened && c.backlog.Load() == nil {
+		sent, _ = c.queue.TryWrite(buf)
+	}
+	c.rw.RUnlock()
+	return sent
+}
+
+func (c *serverConn) push(expected *int64, buf buffer.Buffer, noAck bool) error {
 	if buf.Len() == 0 {
 		return errors.ErrInvalidMessage
 	}
@@ -114,7 +136,15 @@ func (c *serverConn) push(expected *int64, buf buffer.Buffer) error {
 		return err
 	}
 
-	err := c.queue.Write(buf)
+	var err error
+	if c.backlog.Load() == nil {
+		var sent bool
+		if sent, err = c.queue.TryWrite(buf); sent || err != nil {
+			c.rw.RUnlock()
+			return err
+		}
+	}
+	err = c.pushSlow(buf, noAck)
 
 	c.rw.RUnlock()
 
@@ -347,6 +377,7 @@ func (c *serverConn) graceClose(expected *int64) error {
 	var (
 		err     error
 		claimed bool
+		pending *writeBacklog
 		id      = c.id
 		conn    = c.conn
 		q       = c.queue
@@ -356,6 +387,13 @@ func (c *serverConn) graceClose(expected *int64) error {
 	if timeout := c.connMgr.server.opts.closeTimeout; timeout > 0 {
 		timer := time.AfterFunc(timeout, func() { _ = conn.Close() })
 		defer timer.Stop()
+	}
+	// Serialize with a producer that passed checkState before the transition.
+	c.backlogMu.Lock()
+	pending = c.backlog.Load()
+	c.backlogMu.Unlock()
+	if pending != nil {
+		<-pending.done
 	}
 	err = q.Write(buffer.NewBytes(nil))
 	c.rw.RUnlock()
@@ -432,6 +470,11 @@ func (c *serverConn) doClose(force ...bool) error {
 	if c.conn == nil {
 		c.rw.Unlock()
 		return errors.ErrConnectionClosed
+	}
+	// No new admission is possible under the exclusive lock. The backlog
+	// worker only needs backlogMu and the writer continues draining.
+	if pending := c.backlog.Load(); pending != nil {
+		<-pending.done
 	}
 	c.queue.Close()
 	conn = c.conn

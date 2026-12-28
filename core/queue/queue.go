@@ -76,6 +76,35 @@ func (q *Queue[T]) Write(t T, block ...bool) (err error) {
 	return
 }
 
+// TryWrite transfers t only if it can be queued immediately. A busy lock or
+// full queue returns false, nil. The caller retains t on every false result.
+func (q *Queue[T]) TryWrite(t T) (bool, error) {
+	if q.rw != nil {
+		if !q.rw.TryRLock() {
+			return false, nil
+		}
+		ok, err := q.tryWrite(t)
+		q.rw.RUnlock()
+		return ok, err
+	}
+	return q.tryWrite(t)
+}
+
+func (q *Queue[T]) tryWrite(t T) (bool, error) {
+	switch q.state.Load() {
+	case Hanged:
+		return false, errors.ErrQueueHanged
+	case Closed:
+		return false, errors.ErrQueueClosed
+	}
+	select {
+	case q.ch <- t:
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
 // WriteContext writes t with the configured timeout. A canceled context aborts
 // a pending send. Closing stop interrupts blocked producers with ErrQueueClosed
 // before the owner acquires the exclusive lock to close the queue. Pass nil for

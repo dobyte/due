@@ -521,12 +521,16 @@ func (s *session) close(kind cluster.Session, target int64, force ...bool) error
 
 // push transfers one buffer reference to the captured session on success.
 func (s *session) push(kind cluster.Session, target int64, disconnect bool, buf buffer.Buffer) error {
+	return s.pushOne(kind, target, disconnect, buf, false)
+}
+
+func (s *session) pushOne(kind cluster.Session, target int64, disconnect bool, buf buffer.Buffer, noAck bool) error {
 	ref, err := s.delivery(kind, target)
 	if err != nil {
 		buf.Release()
 		return err
 	}
-	return pushBatchConn(ref, buf, disconnect)
+	return deliverConn(ref, buf, disconnect, noAck)
 }
 
 // multicast pushes buf to every session in targets asynchronously. The kind selects whether each
@@ -760,8 +764,8 @@ func (s *session) stat(kind cluster.Session) (int64, error) {
 	}
 }
 
-// doBatchPush assigns the snapshot to at most 64 workers. A slow push occupies
-// one worker while the others can continue picking up connections.
+// doBatchPush first offers each reference without waiting. Never modify the
+// snapshot: publishers may share it. Only deferred recipients need workers.
 func (s *session) doBatchPush(disconnect bool, buf buffer.Buffer, conns []connRef) (int64, error) {
 	switch len(conns) {
 	case 0:
@@ -775,12 +779,89 @@ func (s *session) doBatchPush(disconnect bool, buf buffer.Buffer, conns []connRe
 	}
 
 	var (
+		first   error
 		total   int64
+		pending *recipientList
+	)
+	buf.Delay(len(conns))
+	if !disconnect {
+		total, pending, first = offerBatch(conns, buf)
+		if pending != nil {
+			conns = pending.refs
+		} else if total != 0 || first != nil {
+			conns = nil
+		}
+	}
+	if len(conns) != 0 {
+		sent, err := pushDeferred(conns, buf, disconnect)
+		total += sent
+		if first == nil {
+			first = err
+		}
+	}
+	if pending != nil {
+		pending.release()
+	}
+	if first != nil {
+		if total == 0 {
+			return 0, first
+		}
+		log.Warnf("batch push partial failed: total = %d, err = %v", total, first)
+	}
+	return total, nil
+}
+
+// Avoid copying a snapshot when all recipients need the original worker
+// path (e.g. encrypted connections), or all offers completed inline.
+func offerBatch(conns []connRef, buf buffer.Buffer) (total int64, pending *recipientList, first error) {
+	start := 0
+	for i, ref := range conns {
+		c, ok := ref.conn.(immediatePusher)
+		if !ok {
+			continue
+		}
+		sent, err := tryBatchConn(c, ref.id, buf)
+		if !sent && err == nil {
+			continue
+		}
+		if sent {
+			total++
+		} else if first == nil {
+			first = err
+		}
+		if start < i {
+			if pending == nil {
+				pending = acquireRecipients(len(conns) - start)
+			}
+			pending.refs = append(pending.refs, conns[start:i]...)
+		}
+		start = i + 1
+	}
+	if start > 0 && start < len(conns) {
+		if pending == nil {
+			pending = acquireRecipients(len(conns) - start)
+		}
+		pending.refs = append(pending.refs, conns[start:]...)
+	}
+	return total, pending, first
+}
+
+func tryBatchConn(c immediatePusher, id int64, buf buffer.Buffer) (sent bool, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			buf.Release()
+			err = errors.New(fmt.Sprintf("push conn panicked: %v", v))
+		}
+	}()
+	return c.TryPushIf(id, buf), nil
+}
+
+func pushDeferred(conns []connRef, buf buffer.Buffer, disconnect bool) (int64, error) {
+	var (
 		batch   = pushBatch{refs: conns, buf: buf, disconnect: disconnect}
 		work    = batch.run
 		workers = min(len(conns), defaultBatchPushConcurrency)
 	)
-	buf.Delay(len(conns))
 	// The task pool owns the goroutines. Submit the same bound method for
 	// every worker and wait for all of them before recycling the snapshot.
 	batch.wg.Add(workers)
@@ -788,15 +869,7 @@ func (s *session) doBatchPush(disconnect bool, buf buffer.Buffer, conns []connRe
 		task.Add(work)
 	}
 	batch.wg.Wait()
-	total = batch.sent.Load()
-
-	if batch.err != nil {
-		if total == 0 {
-			return 0, batch.err
-		}
-		log.Warnf("batch push partial failed: total = %d, err = %v", total, batch.err)
-	}
-	return total, nil
+	return batch.sent.Load(), batch.err
 }
 
 type pushBatch struct {
@@ -843,7 +916,11 @@ func (b *pushBatch) run() {
 
 // pushBatchConn isolates a faulty connection without abandoning the remaining
 // recipients. Once Push succeeds, even a panic in Close cannot revoke ownership.
-func pushBatchConn(ref connRef, buf buffer.Buffer, disconnect bool) (err error) {
+func pushBatchConn(ref connRef, buf buffer.Buffer, disconnect bool) error {
+	return deliverConn(ref, buf, disconnect, false)
+}
+
+func deliverConn(ref connRef, buf buffer.Buffer, disconnect, noAck bool) (err error) {
 	sent := false
 	defer func() {
 		if v := recover(); v != nil {
@@ -857,7 +934,12 @@ func pushBatchConn(ref connRef, buf buffer.Buffer, disconnect bool) (err error) 
 			buf.Release()
 		}
 	}()
-	if err = ref.push(buf); err != nil {
+	if c, ok := ref.conn.(noAckPusher); noAck && !disconnect && ok {
+		err = c.PushNoAckIf(ref.id, buf)
+	} else {
+		err = ref.push(buf)
+	}
+	if err != nil {
 		return err
 	}
 	sent = true

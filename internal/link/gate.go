@@ -20,6 +20,10 @@ import (
 
 const gateRPCAttempts = 2
 
+// Limit scheduling per batch on the fire-and-forget path. ACK calls can
+// spend most of their lifetime waiting for a remote response.
+const maxNoAckWorkers = 16
+
 type GateLinker struct {
 	encoder    packetbuf.Encoder
 	watches    *watchGroup // Watch lifetime
@@ -622,19 +626,42 @@ func (l *GateLinker) doIndirectMulticast(ctx context.Context, args *MulticastArg
 func (l *GateLinker) doMulticast(ctx context.Context, kind cluster.Session, targets []int64, disconnect bool, message buffer.Buffer, ack bool) (total int64, err error) {
 	// A missing session must not cancel delivery to the other recipients.
 	var (
-		eg   errgroup.Group
-		next atomic.Int64
-		// Share one closure but keep independent RPCs, including each target's ACK retries.
-		push = func() error {
-			target := targets[next.Add(1)-1]
-			if err := l.doPush(ctx, kind, target, disconnect, message, ack); err != nil {
-				return err
+		eg      errgroup.Group
+		next    atomic.Int64
+		bounded = !ack && len(targets) > maxNoAckWorkers
+		workers = len(targets)
+		push    = func() error {
+			var (
+				first error
+				sent  int64
+			)
+			for {
+				i := next.Add(1) - 1
+				if i >= int64(len(targets)) {
+					break
+				}
+				// Every occurrence owns a reference even after cancellation or failure.
+				if err := l.doPush(ctx, kind, targets[i], disconnect, message, ack); err != nil {
+					if first == nil {
+						first = err
+					}
+				} else {
+					sent++
+				}
+				if !bounded {
+					break
+				}
 			}
-			atomic.AddInt64(&total, 1)
-			return nil
+			if sent != 0 {
+				atomic.AddInt64(&total, sent)
+			}
+			return first
 		}
 	)
-	for range targets {
+	if bounded {
+		workers = maxNoAckWorkers
+	}
+	for range workers {
 		eg.Go(push)
 	}
 

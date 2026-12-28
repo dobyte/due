@@ -1153,6 +1153,70 @@ type batchTestConn struct {
 	attempts   atomic.Int64
 }
 
+type immediateConn struct {
+	*stubConn
+	full     bool
+	broken   bool
+	tries    int
+	deferred int
+}
+
+func (c *immediateConn) TryPushIf(id int64, buf buffer.Buffer) bool {
+	c.tries++
+	if c.broken {
+		panic("broken offer")
+	}
+	if c.full || id != c.id {
+		return false
+	}
+	buf.Release()
+	return true
+}
+
+func (c *immediateConn) PushNoAckIf(id int64, buf buffer.Buffer) error {
+	if id != c.id {
+		return errors.ErrConnectionClosed
+	}
+	c.deferred++
+	buf.Release()
+	return nil
+}
+
+func TestImmediateBatchOwnership(t *testing.T) {
+	var (
+		buf      countedBatchBuffer
+		s        = newSession()
+		fast     = &immediateConn{stubConn: newStubConn(1)}
+		slow     = &immediateConn{stubConn: newStubConn(2), full: true}
+		broken   = &immediateConn{stubConn: newStubConn(3), broken: true}
+		legacy   = newStubConn(4)
+		refs     = []connRef{newConnRef(2, slow), newConnRef(1, fast), newConnRef(3, broken), newConnRef(4, legacy), newConnRef(1, fast), newConnRef(5, slow)}
+		original = append([]connRef(nil), refs...)
+	)
+	sent, err := s.doBatchPush(false, &buf, refs)
+	if err != nil || sent != 4 || buf.releases.Load() != 6 || buf.delayed != 6 {
+		t.Fatal(sent, err, buf.releases.Load(), buf.delayed)
+	}
+	if fast.tries != 2 || fast.pushes != 0 || slow.pushes != 1 || legacy.pushes != 1 || broken.pushes != 0 {
+		t.Fatal("unexpected fallback or duplicate delivery")
+	}
+	for i, ref := range refs {
+		if original[i] != ref {
+			t.Fatal("modified shared snapshot")
+		}
+	}
+	s.addConn(fast)
+	if err := s.pushOne(cluster.Conn, 1, false, &buf, true); err != nil || fast.deferred != 1 {
+		t.Fatal(err, fast.deferred)
+	}
+	if err := s.push(cluster.Conn, 1, false, &buf); err != nil || fast.pushes != 1 {
+		t.Fatal(err, fast.pushes)
+	}
+	if _, err := s.doBatchPush(true, &buf, refs[:2]); err != nil || fast.tries != 2 || fast.closes != 1 || slow.closes != 1 {
+		t.Fatal("disconnect bypassed normal delivery", err)
+	}
+}
+
 func (c *batchTestConn) Push(buf buffer.Buffer) error {
 	c.attempts.Add(1)
 	if c.panicPush {

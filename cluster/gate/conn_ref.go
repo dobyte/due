@@ -30,6 +30,15 @@ type conditionalPusher interface {
 	PushIf(id int64, buf buffer.Buffer) error
 }
 
+// A false result leaves the reference with the caller for normal delivery.
+type immediatePusher interface {
+	TryPushIf(id int64, buf buffer.Buffer) bool
+}
+
+type noAckPusher interface {
+	PushNoAckIf(id int64, buf buffer.Buffer) error
+}
+
 type conditionalCloser interface {
 	GraceCloseIf(id int64) error
 }

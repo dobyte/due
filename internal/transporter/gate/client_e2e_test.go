@@ -174,6 +174,49 @@ func TestClientPushInPlace(t *testing.T) {
 	}
 }
 
+type admissionProvider struct {
+	*provider
+	events chan string
+}
+
+func (p *admissionProvider) PushNoAck(_ cluster.Session, _ int64, buf buffer.Buffer) error {
+	buf.Release()
+	p.events <- "deferred"
+	return nil
+}
+
+func (p *admissionProvider) Push(_ context.Context, _ cluster.Session, _ int64, disconnect bool, buf buffer.Buffer) error {
+	buf.Release()
+	if disconnect {
+		p.events <- "disconnect"
+	} else {
+		p.events <- "ack"
+	}
+	return nil
+}
+
+func TestPushAdmission(t *testing.T) {
+	var (
+		p      = &admissionProvider{provider: &provider{}, events: make(chan string, 1)}
+		s      = startGateServer(t, p)
+		client = buildGateClient(t, s.ListenAddr(), nil)
+	)
+	defer client.Close()
+	for _, want := range []string{"deferred", "ack", "disconnect"} {
+		if err := client.Push(t.Context(), cluster.Conn, 1, want == "disconnect", msg(), want == "ack"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-p.events:
+			if got != want {
+				t.Fatal(got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing push", want)
+		}
+	}
+}
+
 // captureProvider records pushed payloads.
 type captureProvider struct {
 	*provider
