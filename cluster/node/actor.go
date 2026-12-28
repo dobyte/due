@@ -261,16 +261,21 @@ func (a *Actor) Next(ctx Context) error {
 		return errors.ErrIllegalOperation
 	}
 
-	_, err := a.enqueue(ctx, false)
+	_, err := a.enqueue(ctx, false, nil)
 	return err
 }
 
 // enqueue transfers ownership only on success. A nonblocking probe that
 // encounters contention leaves the clone with the caller for a later retry.
-func (a *Actor) enqueue(ctx Context, probe bool) (bool, error) {
+func (a *Actor) enqueue(ctx Context, probe bool, delivery context.Context) (bool, error) {
 	if probe {
 		if !a.rw.TryRLock() {
 			return false, nil
+		}
+	} else if delivery != nil {
+		if err := a.lockForDelivery(delivery); err != nil {
+			a.recordDeliveryFailure(err)
+			return false, err
 		}
 	} else {
 		a.rw.RLock()
@@ -286,7 +291,7 @@ func (a *Actor) enqueue(ctx Context, probe bool) (bool, error) {
 
 	ok, err := a.messageQueue.TryWrite(ctx)
 	if !ok && err == nil && !probe {
-		err = a.waitForMailbox(ctx)
+		err = a.waitForMailbox(ctx, delivery)
 		ok = err == nil
 	}
 	if !ok {
@@ -294,7 +299,7 @@ func (a *Actor) enqueue(ctx Context, probe bool) (bool, error) {
 		ctx.decrVersion()
 		ctx.recoverDefer()
 		if err != nil {
-			a.mailboxPressure().failed.Add(1)
+			a.recordDeliveryFailure(err)
 		}
 	}
 	a.rw.RUnlock()

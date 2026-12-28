@@ -280,3 +280,71 @@ func TestSweepBoundsWorkAndStops(t *testing.T) {
 		t.Fatal("cleanup after close")
 	}
 }
+
+func TestSweepIdleLargeShard(t *testing.T) {
+	var (
+		m      = newEvictMaker(t)
+		s      = m.shards[0]
+		old    = s.buckets
+		key    = bucketKey{dimension: "new"}
+		active = &bucket{ttl: time.Hour}
+	)
+	for i := range releaseThreshold {
+		k := bucketKey{dimension: strconv.Itoa(i)}
+		s.keys = append(s.keys, k)
+		s.buckets[k] = &bucket{ttl: time.Hour}
+	}
+	m.sweep(maxEvictPasses)
+	if len(s.buckets) != 0 || !s.large {
+		t.Fatal("expected deferred reclamation")
+	}
+	active.touch(time.Now().UnixNano())
+	s.buckets[key] = active
+	s.keys = append(s.keys, key)
+	m.sweep(maxEvictPasses)
+	if s.buckets[key] != active || old[key] != active {
+		t.Fatal("replaced map during renewed activity")
+	}
+	active.lastSeen.Store(0)
+	m.sweep(maxEvictPasses)
+	m.sweep(maxEvictPasses)
+	old[key] = active
+	if len(s.buckets) != 0 || s.large || s.keys != nil {
+		t.Fatal("empty shard retained its peak allocation")
+	}
+}
+
+func TestSparseSweepRotation(t *testing.T) {
+	const size = 12 * evictScanBatchSize
+	var (
+		m   = newEvictMaker(t)
+		s   = m.shards[0]
+		now = time.Now().UnixNano()
+	)
+	for i := range size {
+		var (
+			k = bucketKey{dimension: strconv.Itoa(i)}
+			b = &bucket{ttl: time.Hour}
+		)
+		if i%10 != 0 {
+			b.touch(now)
+		}
+		s.keys = append(s.keys, k)
+		s.buckets[k] = b
+	}
+	m.sweep(maxEvictPasses)
+	if s.cursor <= evictScanBatchSize || s.cursor > size/scanRotation {
+		t.Fatalf("sparse scan cursor: %d", s.cursor)
+	}
+	for range scanRotation - 1 {
+		m.sweep(maxEvictPasses)
+	}
+	if n := len(s.buckets); n != size-(size+9)/10 {
+		t.Fatalf("live keys: %d", n)
+	}
+	for _, b := range s.buckets {
+		if b.lastSeen.Load() != now {
+			t.Fatal("expired key remained")
+		}
+	}
+}

@@ -186,3 +186,92 @@ func TestMailboxActorDestroy(t *testing.T) {
 		t.Fatal("actor did not stop")
 	}
 }
+
+func TestBroadcastSharedDeadline(t *testing.T) {
+	const slow = (maxEventWorkers + 1) * 4
+	var (
+		n      = NewNode(WithEventBroadcastTimeout(25 * time.Millisecond))
+		actors = frozenSubscribers(t, n, slow+1, 0)
+		done   = make(chan error, 1)
+	)
+	t.Cleanup(n.Destroy)
+	for _, a := range actors[:slow] {
+		if err := a.Next(&event{node: n, uid: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n.wg.Go(func() { done <- (&event{node: n, event: cluster.Connect, uid: 2}).Next() })
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pending targets blocked past the shared deadline")
+	}
+	if stats := n.Proxy().EventBroadcastStats(); stats.Broadcasts != 1 || stats.PendingTargets != slow || stats.ExpiredTargets != slow || stats.Duration <= 0 {
+		t.Fatalf("broadcast counters: %+v", stats)
+	}
+	if stats := n.Proxy().ActorQueueStats()["table"]; stats.Timeouts != slow || stats.Failed != slow || stats.Waits > maxEventWorkers+1 || stats.Queued != slow+1 {
+		t.Fatalf("delivery counters: %+v", stats)
+	}
+	if len(n.scheduler.eventWorkers) != 0 {
+		t.Fatal("leaked event workers")
+	}
+	for i, a := range actors {
+		c := <-a.messageQueue.Read()
+		if (i == slow && c.UID() != 2) || (i < slow && c.UID() != 1) {
+			t.Fatal("unexpected delivery")
+		}
+		c.release()
+	}
+	if err := (&event{node: n, event: cluster.Connect, uid: 3}).Next(); err != nil {
+		t.Fatal(err)
+	}
+	if stats := n.Proxy().EventBroadcastStats(); stats.Broadcasts != 2 || stats.PendingTargets != slow || stats.ExpiredTargets != slow {
+		t.Fatalf("next broadcast affected by expired deadline: %+v", stats)
+	}
+}
+
+func TestBroadcastDeadlineWhileLocked(t *testing.T) {
+	var (
+		n    = NewNode(WithEventBroadcastTimeout(10 * time.Millisecond))
+		a    = frozenSubscribers(t, n, 1, 0)[0]
+		done = make(chan error, 1)
+	)
+	t.Cleanup(n.Destroy)
+	a.rw.Lock()
+	defer a.rw.Unlock()
+	n.wg.Go(func() { done <- (&event{node: n, event: cluster.Connect}).Next() })
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked on actor lock")
+	}
+	if stats := n.Proxy().EventBroadcastStats(); stats.ExpiredTargets != 1 {
+		t.Fatal(stats)
+	}
+}
+
+func TestBroadcastIndividualTimeout(t *testing.T) {
+	var (
+		n = NewNode(WithEventBroadcastTimeout(time.Minute))
+		a = frozenSubscribers(t, n, 1, time.Millisecond)[0]
+	)
+	t.Cleanup(n.Destroy)
+	if err := a.Next(&event{node: n}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&event{node: n, event: cluster.Connect}).Next(); err != nil {
+		t.Fatal(err)
+	}
+	if stats := n.Proxy().EventBroadcastStats(); stats.PendingTargets != 1 || stats.ExpiredTargets != 0 {
+		t.Fatal(stats)
+	}
+	if stats := n.Proxy().ActorQueueStats()["table"]; stats.Timeouts != 1 || stats.Failed != 1 {
+		t.Fatal(stats)
+	}
+}

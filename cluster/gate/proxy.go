@@ -2,6 +2,8 @@ package gate
 
 import (
 	"context"
+	"sync"
+	"time"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
@@ -22,6 +24,37 @@ import (
 type proxy struct {
 	gate       *Gate            // gate
 	nodeLinker *link.NodeLinker // node linker
+	missing    [cluster.Disconnect + 1]eventWarning
+}
+
+// eventWarning groups missing subscription warnings per gate and event.
+// The first occurrence after a quiet window reports the skipped count.
+type eventWarning struct {
+	mu      sync.Mutex
+	next    time.Time
+	skipped uint64
+}
+
+func (w *eventWarning) record(now time.Time) (uint64, bool) {
+	w.mu.Lock()
+	if now.Before(w.next) {
+		w.skipped++
+		w.mu.Unlock()
+		return 0, false
+	}
+	skipped := w.skipped
+	w.skipped = 0
+	w.next = now.Add(time.Minute)
+	w.mu.Unlock()
+	return skipped, true
+}
+
+func (w *eventWarning) drain() uint64 {
+	w.mu.Lock()
+	skipped := w.skipped
+	w.skipped = 0
+	w.mu.Unlock()
+	return skipped
 }
 
 // newProxy creates a gate proxy and builds the node linker from the gate options.
@@ -109,6 +142,10 @@ func (p *proxy) trigger(ctx context.Context, event cluster.Event, cid, uid int64
 		UID:   uid,
 	}); err != nil {
 		switch {
+		case event >= cluster.Connect && event <= cluster.Disconnect && errors.Is(err, errors.ErrNotFoundEvent):
+			if skipped, ok := p.missing[event].record(time.Now()); ok {
+				log.Warnf("trigger event failed, cid: %d, uid: %d, event: %v, err: %v, suppressed: %d", cid, uid, event.String(), err, skipped)
+			}
 		case errors.Is(err, errors.ErrNotFoundEvent), errors.Is(err, errors.ErrNotFoundUserLocation):
 			log.Warnf("trigger event failed, cid: %d, uid: %d, event: %v, err: %v", cid, uid, event.String(), err)
 		default:
@@ -167,6 +204,11 @@ func (p *proxy) watch() {
 
 // close closes the clients to the business nodes.
 func (p *proxy) close() {
+	for event := cluster.Connect; event <= cluster.Disconnect; event++ {
+		if skipped := p.missing[event].drain(); skipped != 0 {
+			log.Warnf("no subscriber for %s, suppressed: %d", event.String(), skipped)
+		}
+	}
 	if err := p.nodeLinker.Close(); err != nil {
 		log.Errorf("close node linker failed: %v", err)
 	}

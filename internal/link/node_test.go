@@ -173,3 +173,47 @@ func TestNodeLinkerClose(t *testing.T) {
 		t.Fatalf("closing the linker twice failed: %v", err)
 	}
 }
+
+func TestTriggerSingleSubscriber(t *testing.T) {
+	var (
+		provider = &mockProvider{ch: make(chan triggerRecord, 2)}
+		addr     = listenFreeAddr(t)
+		linker   = newTestNodeLinker()
+		args     = &TriggerArgs{Event: cluster.Connect, CID: 7, UID: 9}
+	)
+	server, err := node.NewServer(provider, &node.ServerOptions{Addr: addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	defer linker.Close()
+	linker.dispatcher.ReplaceServices(&registry.ServiceInstance{
+		ID: "only", State: cluster.Work.String(), Events: []int{int(cluster.Connect)}, Endpoint: "drpc://" + addr,
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err = linker.Trigger(ctx, args); err != nil {
+		t.Fatal(err)
+	}
+	args.CID++
+	if err = linker.Trigger(t.Context(), args); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-provider.ch:
+		if r.cid != args.CID || r.uid != args.UID || r.event != args.Event || r.gid != "test-gate" {
+			t.Fatal(r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing trigger")
+	}
+	if err = linker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = linker.Trigger(t.Context(), args); err != nil {
+		t.Fatalf("individual build failure returned: %v", err)
+	}
+}

@@ -21,8 +21,11 @@ const (
 	// evictScanBatchSize is the maximum number of buckets scanned per shard lock acquisition.
 	evictScanBatchSize = 512
 	maxEvictPasses     = 32
-	evictWorkWindow    = 2 * time.Millisecond
-	evictPause         = 5 * time.Millisecond
+	// Aim to cover a stable shard in four sweeps even with few expirations.
+	scanRotation     = 4
+	releaseThreshold = 8 * evictScanBatchSize
+	evictWorkWindow  = 2 * time.Millisecond
+	evictPause       = 5 * time.Millisecond
 )
 
 // Maker is a memory limiter maker.
@@ -167,11 +170,11 @@ func (m *Maker) cleanup() {
 	}
 }
 
-// sweep visits shards round-robin. Only shards with at least 1/8 expired keys
-// continue beyond the first batch. Never chase new arrivals indefinitely.
+// sweep visits shards round-robin. Dense expiration extends the minimum
+// scan budget, bounded by the initial population and the pass limit.
 func (m *Maker) sweep(passes int) {
 	var (
-		remaining [shardCount]int
+		remaining [shardCount]scanBudget
 		start     = time.Now()
 		now       = start.UnixNano()
 		deadline  = start.Add(evictWorkWindow)
@@ -179,7 +182,7 @@ func (m *Maker) sweep(passes int) {
 	for pass := range passes {
 		more := false
 		for i, s := range m.shards {
-			if pass > 0 && remaining[i] == 0 {
+			if pass > 0 && remaining[i].left == 0 {
 				continue
 			}
 			if m.ctx.Err() != nil {
@@ -196,7 +199,7 @@ func (m *Maker) sweep(passes int) {
 				}
 			}
 			remaining[i] = m.evictShard(s, now, remaining[i])
-			more = more || remaining[i] > 0
+			more = more || remaining[i].left > 0
 		}
 		if !more {
 			return
@@ -204,18 +207,32 @@ func (m *Maker) sweep(passes int) {
 	}
 }
 
-// evictShard returns the remaining scan budget for a shard with many expired keys.
-// A zero budget starts a new sweep, bounded by the current number of keys.
-func (m *Maker) evictShard(s *shard, now int64, remaining int) int {
+type scanBudget struct {
+	left    int
+	minimum int
+}
+
+// evictShard scans at most one batch under the lock.
+func (m *Maker) evictShard(s *shard, now int64, budget scanBudget) scanBudget {
 	var (
 		scanned int
 		removed int
 	)
 	s.mu.Lock()
-	if remaining == 0 {
-		remaining = len(s.keys)
+	if budget.left == 0 {
+		budget.left = len(s.keys)
+		budget.minimum = (budget.left + scanRotation - 1) / scanRotation
+		if budget.left >= releaseThreshold {
+			s.large = true
+		}
+		// A large shard emptied in a previous sweep and stayed empty.
+		// Replacing it on the next tick avoids churn on short bursts.
+		if budget.left == 0 && s.large {
+			s.buckets = make(map[bucketKey]*bucket)
+			s.large = false
+		}
 	}
-	scanned = min(remaining, evictScanBatchSize, len(s.keys))
+	scanned = min(budget.left, evictScanBatchSize, len(s.keys))
 	for range scanned {
 		if s.cursor >= len(s.keys) {
 			s.cursor = 0
@@ -249,10 +266,12 @@ func (m *Maker) evictShard(s *shard, now int64, remaining int) int {
 		s.keys = nil
 	}
 	s.mu.Unlock()
-	if scanned == 0 || removed*8 < scanned {
-		return 0
+	budget.left -= scanned
+	budget.minimum -= scanned
+	if scanned == 0 || (budget.minimum <= 0 && removed*8 < scanned) {
+		return scanBudget{}
 	}
-	return remaining - scanned
+	return budget
 }
 
 // bucket returns the bucket for key, creating it when it does not exist.
@@ -304,6 +323,7 @@ type shard struct {
 	buckets map[bucketKey]*bucket
 	keys    []bucketKey // Live keys used by cursor-based eviction.
 	cursor  int         // Next key index to scan.
+	large   bool        // Reached the release threshold since the last map replacement.
 }
 
 // bucket holds the state of one rate limiting key.

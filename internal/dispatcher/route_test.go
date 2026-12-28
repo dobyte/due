@@ -206,3 +206,64 @@ func BenchmarkWeightedRoundRobinDispatch(b *testing.B) {
 	})
 	b.ReportAllocs()
 }
+
+func TestSharedRouteIndexes(t *testing.T) {
+	var (
+		x       *endpoint.Endpoint
+		y       *endpoint.Endpoint
+		d       = NewDispatcher(cluster.WeightedRoundRobin)
+		a       = newWRRTestInstance("a", "localhost:1", 1)
+		b       = newWRRTestInstance("b", "localhost:2", 1)
+		busy    = newWRRTestInstance("busy", "localhost:3", 1)
+		hang    = newWRRTestInstance("hang", "localhost:4", 1)
+		invalid = newWRRTestInstance("invalid", "localhost:5", 1)
+	)
+	a.Routes = []registry.Route{{ID: 1}, {ID: 2, Internal: true}}
+	b.Routes = []registry.Route{{ID: 2}, {ID: 1}}
+	busy.Routes, hang.Routes, invalid.Routes = b.Routes, b.Routes, b.Routes
+	invalid.Endpoint = "://"
+	busy.State, hang.State = cluster.Busy.String(), cluster.Hang.String()
+	a.Events = []int{int(cluster.Connect)}
+	d.ReplaceServices(invalid, a, b, busy, hang)
+	first, err := d.FindRoute(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := d.FindRoute(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Internal() || !second.Internal() || second.Group() != a.Alias {
+		t.Fatal("lost route metadata")
+	}
+	if len(first.eps1) != 2 || len(second.eps1) != 2 || len(second.eps2) != 1 || len(first.eps3) != 4 || first.eps3["hang"] == nil {
+		t.Fatal("incorrect endpoint state filtering")
+	}
+	if &first.eps1[0] != &second.eps1[0] || &first.eps2[0] != &second.eps2[0] {
+		t.Fatal("expected shared indexes")
+	}
+	x, _ = first.FindEndpoint()
+	y, _ = second.FindEndpoint()
+	if x != y || first.wr == second.wr {
+		t.Fatal("shared picker state")
+	}
+	event, err := d.FindEvent(int(cluster.Connect))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, ep, ok := event.SingleEndpoint(); !ok || id != "a" || ep != x {
+		t.Fatal("wrong event membership")
+	}
+	b.Routes = []registry.Route{{ID: 3}, {ID: 1}}
+	d.ReplaceServices(a, b)
+	third, err := d.FindRoute(3)
+	if err != nil || len(third.eps1) != 1 || third.eps1[0].insID != "b" || len(second.eps1) != 2 {
+		t.Fatal("mixed routes or old snapshot changed")
+	}
+	b.Routes = []registry.Route{{ID: 1}, {ID: 1}}
+	d.ReplaceServices(a, b)
+	duplicate, err := d.FindRoute(1)
+	if err != nil || len(duplicate.eps1) != 3 {
+		t.Fatal("duplicate route IDs must use ordinary insertion")
+	}
+}

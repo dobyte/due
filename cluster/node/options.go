@@ -45,6 +45,7 @@ const (
 	defaultTaskQueueSizeKey             = "etc.cluster.node.taskQueueSize"
 	defaultTaskWriteTimeoutKey          = "etc.cluster.node.taskWriteTimeout"
 	defaultMessageQueueSizeKey          = "etc.cluster.node.messageQueueSize"
+	defaultEventBroadcastTimeoutKey     = "etc.cluster.node.eventBroadcastTimeout"
 	defaultMessageWriteTimeoutKey       = "etc.cluster.node.messageWriteTimeout"
 	defaultLinkerConnNumKey             = "etc.cluster.node.linker.connNum"
 	defaultLinkerCallTimeoutKey         = "etc.cluster.node.linker.callTimeout"
@@ -189,6 +190,9 @@ type options struct {
 	// etc.cluster.node.messageWriteTimeout, and defaults to 0s.
 	messageWriteTimeout time.Duration
 
+	// Shared deadline for pending Actor event deliveries. Zero disables it.
+	eventBroadcastTimeout time.Duration
+
 	// Internal RPC options.
 	//
 	// It holds the options of the internal RPC between the node and the gateways or the other
@@ -255,6 +259,8 @@ func defaultOptions() *options {
 	} else {
 		opts.messageQueueSize = defaultMessageQueueSize
 	}
+
+	opts.eventBroadcastTimeout = max(0, etc.Get(defaultEventBroadcastTimeoutKey, "0s").Duration())
 
 	if messageWriteTimeout := etc.Get(defaultMessageWriteTimeoutKey, defaultMessageWriteTimeout).Duration(); messageWriteTimeout >= 0 {
 		opts.messageWriteTimeout = messageWriteTimeout
@@ -481,6 +487,20 @@ func WithMessageWriteTimeout(messageWriteTimeout time.Duration) Option {
 			o.messageWriteTimeout = messageWriteTimeout
 		} else {
 			log.Warnf("the specified messageWriteTimeout is less than zero and will be ignored")
+		}
+	}
+}
+
+// WithEventBroadcastTimeout bounds the combined wait for pending actor
+// deliveries from one event.Next, measured from the start of the broadcast.
+// Ready actors are always probed. On expiry pending copies are discarded,
+// without changing Next's return value. Zero (default) disables this limit.
+func WithEventBroadcastTimeout(timeout time.Duration) Option {
+	return func(o *options) {
+		if timeout >= 0 {
+			o.eventBroadcastTimeout = timeout
+		} else {
+			log.Warnf("the specified eventBroadcastTimeout is less than zero and will be ignored")
 		}
 	}
 }

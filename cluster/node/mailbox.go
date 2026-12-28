@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"sync/atomic"
+	"time"
 
 	"github.com/dobyte/due/v2/errors"
 )
@@ -25,26 +26,55 @@ func (a *Actor) mailboxPressure() *mailboxPressure {
 	return a.pressure.Load()
 }
 
+// lockForDelivery keeps a pending writer from extending the shared deadline.
+// Only the opt-in deadline path needs an interruptible read lock.
+func (a *Actor) lockForDelivery(delivery context.Context) error {
+	if err := delivery.Err(); err != nil {
+		return err
+	}
+	if a.rw.TryRLock() {
+		return nil
+	}
+	ticker := time.NewTicker(100 * time.Microsecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-delivery.Done():
+			return delivery.Err()
+		case <-ticker.C:
+			if err := delivery.Err(); err != nil {
+				return err
+			}
+			if a.rw.TryRLock() {
+				return nil
+			}
+		}
+	}
+}
+
+func (a *Actor) recordDeliveryFailure(err error) {
+	p := a.mailboxPressure()
+	p.failed.Add(1)
+	if err == errors.ErrWriteTimeout || err == context.DeadlineExceeded {
+		p.timeouts.Add(1)
+	}
+}
+
 // Called under the actor read lock. Publish stop before checking started so
 // destruction either sees the signal or has already changed the state.
-func (a *Actor) waitForMailbox(ctx Context) error {
-	var (
-		err      error
-		delivery = context.Background()
-		p        = a.mailboxPressure()
-	)
+func (a *Actor) waitForMailbox(ctx Context, delivery context.Context) error {
+	p := a.mailboxPressure()
 	if !a.started() {
 		return errors.ErrActorNotStarted
 	}
-	if a.scheduler != nil {
-		delivery = a.scheduler.delivery
+	if delivery == nil {
+		delivery = context.Background()
+		if a.scheduler != nil {
+			delivery = a.scheduler.delivery
+		}
 	}
 	p.waits.Add(1)
-	err = a.messageQueue.WriteContext(delivery, ctx, p.stop)
-	if err == errors.ErrWriteTimeout {
-		p.timeouts.Add(1)
-	}
-	return err
+	return a.messageQueue.WriteContext(delivery, ctx, p.stop)
 }
 
 // ActorQueueStats summarizes message queues of live actors of one kind.

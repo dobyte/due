@@ -424,40 +424,38 @@ func (l *NodeLinker) Deliver(ctx context.Context, args *DeliverArgs) error {
 	}
 }
 
-// Trigger triggers an event on every node subscribed to it.
-//
-// Events are triggered on nodes in parallel, so that dialing or a blocked write queue on one node
-// does not slow down delivery to the others. The call waits in the background for all nodes to
-// finish and releases the context derived by the errgroup to avoid a context leak. Failures on
-// individual nodes are logged at the error level rather than requiring the remaining nodes to
-// complete first.
+// Trigger waits for all subscribed nodes. A single subscriber needs no
+// goroutine. Multiple nodes are contacted concurrently to isolate slow writes.
+// Individual failures are logged and do not change the result.
 func (l *NodeLinker) Trigger(ctx context.Context, args *TriggerArgs) error {
 	event, err := l.dispatcher.FindEvent(int(args.Event))
 	if err != nil {
 		return err
 	}
-
-	eg, ctx := errgroup.WithContext(ctx)
-
-	event.VisitEndpoints(func(insID string, ep *endpoint.Endpoint) bool {
+	if id, ep, ok := event.SingleEndpoint(); ok {
+		l.triggerNode(ctx, args, id, ep)
+		return nil
+	}
+	eg, groupCtx := errgroup.WithContext(ctx)
+	event.VisitEndpoints(func(id string, ep *endpoint.Endpoint) bool {
 		eg.Go(func() error {
-			client, err := l.builder.Build(ep.Address())
-			if err != nil {
-				log.Warnf("build node client failed, nid: %s, addr: %s, event: %v, cid: %d, uid: %d, err: %v", insID, ep.Address(), args.Event, args.CID, args.UID, err)
-				return nil
-			}
-
-			if err = client.Trigger(ctx, args.Event, args.CID, args.UID); err != nil {
-				log.Warnf("trigger event failed, nid: %s, event: %v, cid: %d, uid: %d, err: %v", insID, args.Event, args.CID, args.UID, err)
-			}
-
+			l.triggerNode(groupCtx, args, id, ep)
 			return nil
 		})
-
 		return true
 	})
-
 	return eg.Wait()
+}
+
+func (l *NodeLinker) triggerNode(ctx context.Context, args *TriggerArgs, insID string, ep *endpoint.Endpoint) {
+	client, err := l.builder.Build(ep.Address())
+	if err != nil {
+		log.Warnf("build node client failed, nid: %s, addr: %s, event: %v, cid: %d, uid: %d, err: %v", insID, ep.Address(), args.Event, args.CID, args.UID, err)
+		return
+	}
+	if err = client.Trigger(ctx, args.Event, args.CID, args.UID); err != nil {
+		log.Warnf("trigger event failed, nid: %s, event: %v, cid: %d, uid: %d, err: %v", insID, args.Event, args.CID, args.UID, err)
+	}
 }
 
 // GetState returns the state of the node identified by nid.

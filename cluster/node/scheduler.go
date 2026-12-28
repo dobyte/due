@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/queue"
@@ -35,16 +36,21 @@ type relationShard struct {
 // It is responsible for creating and destroying actors as well as maintaining the relations between
 // users and actors and dispatching messages.
 type Scheduler struct {
-	delivery     context.Context
-	stopDelivery context.CancelFunc
-	eventWorkers chan struct{}
-	node         *Node
-	rw           sync.RWMutex // Protects the lifetime consistency of actors/kinds/routes
-	actors       sync.Map
-	routes       sync.Map
-	kinds        sync.Map
-	events       sync.Map                        // Event subscriptions of schedulable actors (cluster.Event → *eventEntity)
-	shards       [relationShardNum]relationShard // Shards of the binding relations between users and actors
+	delivery         context.Context
+	stopDelivery     context.CancelFunc
+	eventWorkers     chan struct{}
+	broadcastTimeout time.Duration
+	broadcasts       atomic.Uint64
+	pendingTargets   atomic.Uint64
+	broadcastNanos   atomic.Int64
+	expiredTargets   atomic.Uint64
+	node             *Node
+	rw               sync.RWMutex // Protects the lifetime consistency of actors/kinds/routes
+	actors           sync.Map
+	routes           sync.Map
+	kinds            sync.Map
+	events           sync.Map                        // Event subscriptions of schedulable actors (cluster.Event → *eventEntity)
+	shards           [relationShardNum]relationShard // Shards of the binding relations between users and actors
 }
 
 // kindEntity is a kind entity.
@@ -113,6 +119,9 @@ func (e *eventEntity) snapshot() []*Actor {
 // newScheduler creates a new scheduler for the given node server.
 func newScheduler(node *Node) *Scheduler {
 	s := &Scheduler{node: node, eventWorkers: make(chan struct{}, maxEventWorkers)}
+	if node != nil && node.opts != nil {
+		s.broadcastTimeout = node.opts.eventBroadcastTimeout
+	}
 	s.delivery, s.stopDelivery = context.WithCancel(context.Background())
 	for i := range s.shards {
 		s.shards[i].relations = make(map[string]map[int64]*Actor)
@@ -448,19 +457,54 @@ func (s *Scheduler) dispatchEvent(ctx Context) error {
 		return nil
 	}
 
-	var pending []eventDelivery
-	for _, act := range value.(*eventEntity).snapshot() {
+	var (
+		pending []eventDelivery
+		start   = time.Now()
+		actors  = value.(*eventEntity).snapshot()
+	)
+	if len(actors) == 0 {
+		return nil
+	}
+	for _, act := range actors {
 		c := ctx.Clone()
-		if sent, err := act.enqueue(c, true); err != nil {
+		if sent, err := act.enqueue(c, true, nil); err != nil {
 			c.release()
 		} else if !sent {
 			pending = append(pending, eventDelivery{act, c})
 		}
 	}
 	if len(pending) > 0 {
-		s.flushEvents(pending)
+		s.pendingTargets.Add(uint64(len(pending)))
+		if s.broadcastTimeout > 0 {
+			delivery, cancel := context.WithDeadline(s.delivery, start.Add(s.broadcastTimeout))
+			s.flushEvents(pending, delivery)
+			cancel()
+		} else {
+			s.flushEvents(pending, nil)
+		}
 	}
+	s.broadcastNanos.Add(int64(time.Since(start)))
+	s.broadcasts.Add(1)
 	return nil
+}
+
+// EventBroadcastStats reports cumulative actor fanout for the lifetime of a node.
+type EventBroadcastStats struct {
+	Broadcasts     uint64        // Completed broadcasts with at least one subscriber.
+	PendingTargets uint64        // Targets that could not be delivered immediately.
+	ExpiredTargets uint64        // Targets dropped because the shared deadline expired.
+	Duration       time.Duration // Sum of completed broadcast durations.
+}
+
+// EventBroadcastStats returns an approximate snapshot, including concurrent broadcasts.
+func (p *Proxy) EventBroadcastStats() EventBroadcastStats {
+	s := p.node.scheduler
+	return EventBroadcastStats{
+		Broadcasts:     s.broadcasts.Load(),
+		PendingTargets: s.pendingTargets.Load(),
+		ExpiredTargets: s.expiredTargets.Load(),
+		Duration:       time.Duration(s.broadcastNanos.Load()),
+	}
 }
 
 type eventDelivery struct {
@@ -468,8 +512,11 @@ type eventDelivery struct {
 	ctx   Context
 }
 
-func (d eventDelivery) send() {
-	if err := d.actor.Next(d.ctx); err != nil {
+func (s *Scheduler) retryEvent(d eventDelivery, delivery context.Context) {
+	if _, err := d.actor.enqueue(d.ctx, false, delivery); err != nil {
+		if err == context.DeadlineExceeded {
+			s.expiredTargets.Add(1)
+		}
 		d.ctx.release()
 	}
 }
@@ -477,9 +524,9 @@ func (d eventDelivery) send() {
 // flushEvents joins all retries before the next synchronous dispatch. Each
 // actor occurs once per snapshot. Concurrent broadcasts share the helper
 // budget and always make progress on the calling goroutine.
-func (s *Scheduler) flushEvents(pending []eventDelivery) {
+func (s *Scheduler) flushEvents(pending []eventDelivery, delivery context.Context) {
 	if len(pending) == 1 {
-		pending[0].send()
+		s.retryEvent(pending[0], delivery)
 		return
 	}
 	var (
@@ -491,7 +538,7 @@ func (s *Scheduler) flushEvents(pending []eventDelivery) {
 				if i >= uint64(len(pending)) {
 					return
 				}
-				pending[i].send()
+				s.retryEvent(pending[i], delivery)
 			}
 		}
 	)

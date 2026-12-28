@@ -84,9 +84,13 @@ func (d *Dispatcher) FindEvent(event int) (*Event, error) {
 // ReplaceServices rebuilds the routing table from the given service instances. It replaces the
 // routes, events and endpoints in use; instances whose endpoint cannot be parsed are skipped.
 func (d *Dispatcher) ReplaceServices(services ...*registry.ServiceInstance) {
-	routes := make(map[int32]*Route, len(services))
-	events := make(map[int]*Event, len(services))
-	endpoints := make(map[string]*endpoint.Endpoint)
+	var (
+		shared    *Route
+		uniform   = sameRouteIDs(services)
+		routes    = make(map[int32]*Route, len(services))
+		events    = make(map[int]*Event, len(services))
+		endpoints = make(map[string]*endpoint.Endpoint, len(services))
+	)
 
 	for _, service := range services {
 		ep, err := endpoint.ParseEndpoint(service.Endpoint)
@@ -109,13 +113,25 @@ func (d *Dispatcher) ReplaceServices(services ...*registry.ServiceInstance) {
 			weight:   service.Weight,
 		}
 
-		for _, item := range service.Routes {
-			route, ok := routes[item.ID]
-			if !ok {
-				route = newRoute(d, service.Alias, item)
-				routes[item.ID] = route
+		if uniform {
+			if shared == nil {
+				// The first valid instance defines each route's own metadata.
+				shared = newRoute(d, service.Alias, service.Routes[0])
+				routes[shared.ID()] = shared
+				for _, item := range service.Routes[1:] {
+					routes[item.ID] = &Route{dispatcher: d, route: item, group: service.Alias}
+				}
 			}
-			route.addServiceEndpoint(se)
+			shared.addServiceEndpoint(se)
+		} else {
+			for _, item := range service.Routes {
+				route, ok := routes[item.ID]
+				if !ok {
+					route = newRoute(d, service.Alias, item)
+					routes[item.ID] = route
+				}
+				route.addServiceEndpoint(se)
+			}
 		}
 
 		for _, evt := range service.Events {
@@ -128,7 +144,40 @@ func (d *Dispatcher) ReplaceServices(services ...*registry.ServiceInstance) {
 		}
 	}
 
+	if shared != nil {
+		// Only the immutable indexes are shared. Counters and WRR state are per route.
+		for _, r := range routes {
+			r.eps1, r.eps2, r.eps3 = shared.eps1, shared.eps2, shared.eps3
+		}
+	}
 	d.routes.Store(routes)
 	d.events.Store(events)
 	d.endpoints.Store(endpoints)
+}
+
+// sameRouteIDs checks unordered sets without sorting or mutating the registry snapshot.
+// Every ID must occur exactly once per generation. Duplicates use the normal path.
+func sameRouteIDs(services []*registry.ServiceInstance) bool {
+	if len(services) < 2 || len(services[0].Routes) < 2 {
+		return false
+	}
+	var (
+		seen map[int32]int
+		size = len(services[0].Routes)
+	)
+	for _, service := range services[1:] {
+		if len(service.Routes) != size {
+			return false
+		}
+	}
+	seen = make(map[int32]int, size)
+	for i, service := range services {
+		for _, r := range service.Routes {
+			if seen[r.ID] != i {
+				return false
+			}
+			seen[r.ID] = i + 1
+		}
+	}
+	return true
 }
