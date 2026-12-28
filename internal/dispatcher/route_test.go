@@ -42,7 +42,7 @@ func TestBuildSmoothWRSequence(t *testing.T) {
 		newTestServiceEndpoint("xc", "127.0.0.1:8003", 1),
 	}
 
-	seq := buildSmoothWRSequence(eps)
+	seq := newSmoothWR(eps).seq
 
 	if len(seq) != 7 {
 		t.Fatalf("expect sequence length 7, got %d", len(seq))
@@ -65,7 +65,7 @@ func TestBuildSmoothWRSequenceGCDReduction(t *testing.T) {
 		newTestServiceEndpoint("xc", "127.0.0.1:8003", 50),
 	}
 
-	seq := buildSmoothWRSequence(eps)
+	seq := newSmoothWR(eps).seq
 
 	// 100:100:50 reduces by GCD to 2:2:1, bounding the sequence length to 5.
 	if len(seq) != 5 {
@@ -87,7 +87,7 @@ func TestBuildSmoothWRSequenceZeroWeight(t *testing.T) {
 		newTestServiceEndpoint("xb", "127.0.0.1:8002", 3),
 	}
 
-	seq := buildSmoothWRSequence(eps)
+	seq := newSmoothWR(eps).seq
 
 	// A zero weight falls back to the default weight 1, giving a 1:3 distribution.
 	if len(seq) != 4 {
@@ -198,8 +198,9 @@ func BenchmarkWeightedRoundRobinDispatch(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			if _, err = route.FindEndpoint(); err != nil {
-				b.Fatal(err)
+			if _, err := route.FindEndpoint(); err != nil {
+				b.Error(err)
+				return
 			}
 		}
 	})

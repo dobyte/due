@@ -18,8 +18,11 @@ import (
 const (
 	shardCount = 32
 
-	// evictScanBatchSize is the maximum number of buckets scanned per shard in one cleanup pass.
+	// evictScanBatchSize is the maximum number of buckets scanned per shard lock acquisition.
 	evictScanBatchSize = 512
+	maxEvictPasses     = 32
+	evictWorkWindow    = 2 * time.Millisecond
+	evictPause         = 5 * time.Millisecond
 )
 
 // Maker is a memory limiter maker.
@@ -159,42 +162,64 @@ func (m *Maker) cleanup() {
 		case <-m.ctx.Done():
 			return
 		case <-ticker.C:
-			m.evict()
+			m.sweep(maxEvictPasses)
 		}
 	}
 }
 
-// evict scans every shard in bounded batches.
-//
-// Each shard keeps a cursor over its key slice, so one pass scans at most evictScanBatchSize
-// buckets per shard instead of scanning the whole map.
-func (m *Maker) evict() {
-	now := time.Now().UnixNano()
-
-	for _, s := range m.shards {
-		m.evictShard(s, now)
+// sweep visits shards round-robin. Only shards with at least 1/8 expired keys
+// continue beyond the first batch. Never chase new arrivals indefinitely.
+func (m *Maker) sweep(passes int) {
+	var (
+		remaining [shardCount]int
+		start     = time.Now()
+		now       = start.UnixNano()
+		deadline  = start.Add(evictWorkWindow)
+	)
+	for pass := range passes {
+		more := false
+		for i, s := range m.shards {
+			if pass > 0 && remaining[i] == 0 {
+				continue
+			}
+			if m.ctx.Err() != nil {
+				return
+			}
+			if passes > 1 && time.Now().After(deadline) {
+				timer := time.NewTimer(evictPause)
+				select {
+				case <-m.ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+					deadline = time.Now().Add(evictWorkWindow)
+				}
+			}
+			remaining[i] = m.evictShard(s, now, remaining[i])
+			more = more || remaining[i] > 0
+		}
+		if !more {
+			return
+		}
 	}
 }
 
-// evictShard scans a bounded window of one shard and removes expired buckets.
-//
-// A deleted bucket is replaced by the last key in the slice, so the cursor can continue without an
-// extra index and the slice stays compact.
-func (m *Maker) evictShard(s *shard, now int64) {
+// evictShard returns the remaining scan budget for a shard with many expired keys.
+// A zero budget starts a new sweep, bounded by the current number of keys.
+func (m *Maker) evictShard(s *shard, now int64, remaining int) int {
+	var (
+		scanned int
+		removed int
+	)
 	s.mu.Lock()
-
-	if len(s.keys) == 0 {
-		s.cursor = 0
-		s.keys = nil
-		s.mu.Unlock()
-		return
+	if remaining == 0 {
+		remaining = len(s.keys)
 	}
-
-	if s.cursor >= len(s.keys) {
-		s.cursor = 0
-	}
-
-	for processed := 0; processed < evictScanBatchSize && s.cursor < len(s.keys); processed++ {
+	scanned = min(remaining, evictScanBatchSize, len(s.keys))
+	for range scanned {
+		if s.cursor >= len(s.keys) {
+			s.cursor = 0
+		}
 		key := s.keys[s.cursor]
 		b := s.buckets[key]
 
@@ -213,25 +238,40 @@ func (m *Maker) evictShard(s *shard, now int64) {
 		s.keys[last] = bucketKey{}
 		s.keys = s.keys[:last]
 		delete(s.buckets, key)
+		removed++
 	}
 
 	if s.cursor >= len(s.keys) {
 		s.cursor = 0
 	}
 
+	if len(s.keys) == 0 {
+		s.keys = nil
+	}
 	s.mu.Unlock()
+	if scanned == 0 || removed*8 < scanned {
+		return 0
+	}
+	return remaining - scanned
 }
 
 // bucket returns the bucket for key, creating it when it does not exist.
-func (m *Maker) bucket(key bucketKey, l *Limiter) *bucket {
-	s := m.shards[shardIndex(key)]
-
+// Refresh lastSeen while the shard still protects the lookup from eviction.
+func (m *Maker) bucket(key bucketKey, l *Limiter) (*bucket, time.Time) {
+	var (
+		now time.Time
+		b   *bucket
+		s   = m.shards[shardIndex(key)]
+	)
 	s.mu.RLock()
-	b := s.buckets[key]
-	s.mu.RUnlock()
+	b = s.buckets[key]
 	if b != nil {
-		return b
+		now = time.Now()
+		b.touch(now.UnixNano())
+		s.mu.RUnlock()
+		return b, now
 	}
+	s.mu.RUnlock()
 
 	s.mu.Lock()
 	b = s.buckets[key]
@@ -240,13 +280,22 @@ func (m *Maker) bucket(key bucketKey, l *Limiter) *bucket {
 			tokens: newTokenBucket(float64(l.burst), l.rate),
 			ttl:    l.ttl,
 		}
-		b.lastSeen.Store(time.Now().UnixNano())
 		s.keys = append(s.keys, key)
 		s.buckets[key] = b
 	}
+	now = time.Now()
+	b.lastSeen.Store(now.UnixNano())
 	s.mu.Unlock()
+	return b, now
+}
 
-	return b
+// Concurrent readers may finish out of order. Keep the most recent timestamp.
+func (b *bucket) touch(now int64) {
+	for seen := b.lastSeen.Load(); seen < now; seen = b.lastSeen.Load() {
+		if b.lastSeen.CompareAndSwap(seen, now) {
+			return
+		}
+	}
 }
 
 // shard is a shard of the bucket map.

@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"math/rand/v2"
+	"sync"
 	"sync/atomic"
 
 	"github.com/dobyte/due/v2/cluster"
@@ -11,14 +12,15 @@ import (
 )
 
 type Route struct {
-	eps1       []*serviceEndpoint                 // All endpoints, including instances in the work state
-	eps2       []*serviceEndpoint                 // All endpoints, including instances in the busy state
-	eps3       map[string]*serviceEndpoint        // All endpoints, including instances in the work, busy and hang states
-	route      registry.Route                     // Route information
-	group      string                             // Group the route belongs to
-	counter    atomic.Uint64                      // Round-robin counter
-	wrSeq      atomic.Pointer[[]*serviceEndpoint] // Precomputed smooth weighted round-robin sequence (built lazily)
-	dispatcher *Dispatcher                        // Dispatcher
+	eps1       []*serviceEndpoint          // All endpoints, including instances in the work state
+	eps2       []*serviceEndpoint          // All endpoints, including instances in the busy state
+	eps3       map[string]*serviceEndpoint // All endpoints, including instances in the work, busy and hang states
+	route      registry.Route              // Route information
+	group      string                      // Group the route belongs to
+	counter    atomic.Uint64               // Round-robin counter
+	wrOnce     sync.Once
+	wr         *smoothWR
+	dispatcher *Dispatcher // Dispatcher
 }
 
 func newRoute(dispatcher *Dispatcher, group string, route registry.Route) *Route {
@@ -104,82 +106,52 @@ func (r *Route) roundRobinDispatch() (*endpoint.Endpoint, error) {
 	}
 }
 
-// weightedRoundRobinDispatch picks an available endpoint using smooth weighted round-robin.
-//
-// It selects endpoints from a precomputed smooth sequence through an atomic cursor, leaving the hot
-// path lock-free. Because the selection sequence of smooth weighted round-robin (SWRR) is periodic,
-// the precomputed distribution is exactly equivalent to the online one.
+// weightedRoundRobinDispatch prepares one picker per immutable route snapshot.
 func (r *Route) weightedRoundRobinDispatch() (*endpoint.Endpoint, error) {
 	eps := r.loadAvailableEndpoints()
-	if len(eps) == 0 {
+	switch len(eps) {
+	case 0:
 		return nil, errors.ErrNotFoundEndpoint
+	case 1:
+		return eps[0].endpoint, nil
 	}
 
-	seq := r.loadWRSequence(eps)
-
-	return seq[(r.counter.Add(1)-1)%uint64(len(seq))].endpoint, nil
-}
-
-// loadWRSequence returns the smooth weighted round-robin sequence built from eps.
-//
-// The sequence is built lazily. Concurrent builds produce identical content, so a failed
-// compare-and-swap simply reuses the stored value.
-func (r *Route) loadWRSequence(eps []*serviceEndpoint) []*serviceEndpoint {
-	if seq := r.wrSeq.Load(); seq != nil {
-		return *seq
-	}
-
-	seq := buildSmoothWRSequence(eps)
-
-	if r.wrSeq.CompareAndSwap(nil, &seq) {
-		return seq
-	}
-
-	return *r.wrSeq.Load()
-}
-
-// buildSmoothWRSequence builds the smooth weighted round-robin sequence from eps.
-//
-// The selection sequence is generated offline with the smooth weighted round-robin algorithm, and
-// the weights are reduced by their GCD to bound the sequence length. A weight that is unset (<= 0)
-// falls back to the default weight 1, matching the behavior of the original online algorithm.
-func buildSmoothWRSequence(eps []*serviceEndpoint) []*serviceEndpoint {
-	weights := make([]int, len(eps))
-
-	g := 0
-	for i, se := range eps {
-		weight := se.weight
-		if weight <= 0 {
-			weight = 1
-		}
-		weights[i] = weight
-		g = gcd(g, weight)
-	}
-
-	var total int
-	for i := range weights {
-		weights[i] /= g
-		total += weights[i]
-	}
-
+	r.wrOnce.Do(func() { r.wr = newSmoothWR(eps) })
 	var (
-		curr = make([]int, len(eps))
-		seq  = make([]*serviceEndpoint, 0, total)
+		i int
+		p = r.wr
 	)
-
-	for range total {
-		selected := 0
-		for i := range eps {
-			curr[i] += weights[i]
-			if curr[i] > curr[selected] {
-				selected = i
-			}
+	if seq := p.seq; len(seq) > 0 {
+		if p.total <= maxWRPeriod {
+			return seq[(r.counter.Add(1)-1)%uint64(len(seq))].endpoint, nil
 		}
-		curr[selected] -= total
-		seq = append(seq, eps[selected])
+		var (
+			n     = uint64(len(seq))
+			index = (r.counter.Add(1) - 1) % uint64(p.total)
+		)
+		// Avoid a second division when the round length is a power of two.
+		if n&(n-1) == 0 {
+			return seq[index&(n-1)].endpoint, nil
+		}
+		return seq[index%n].endpoint, nil
+	}
+	if p.pairWeight != 0 {
+		// After t picks, endpoint zero has round(t*weight/total) picks,
+		// with ties rounded up. Select it when the next step crosses a multiple.
+		var (
+			total = uint64(p.total)
+			index = (r.counter.Add(1) - 1) % total
+		)
+		if (index*p.pairWeight+total/2)%total >= total-p.pairWeight {
+			return eps[0].endpoint, nil
+		}
+		return eps[1].endpoint, nil
 	}
 
-	return seq
+	p.mu.Lock()
+	i = p.next()
+	p.mu.Unlock()
+	return eps[i].endpoint, nil
 }
 
 // gcd returns the greatest common divisor of a and b.

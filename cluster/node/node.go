@@ -185,6 +185,9 @@ func (n *Node) Destroy() {
 		return
 	}
 
+	// A dispatcher may be waiting on an actor with no write timeout.
+	n.scheduler.stopDelivery()
+
 	// Release the Close waiters that may be interrupted by a timeout.
 	if n.state.CompareAndSwap(int32(cluster.Hang), int32(cluster.Shut)) {
 		close(n.done)

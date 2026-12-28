@@ -35,22 +35,23 @@ const (
 // An actor owns an independent message queue and task queue, which keeps its internal processing
 // thread-safe.
 type Actor struct {
-	opts                *actorOptions          // Actor options
-	pid                 string                 // Unique identifier (Kind/ID), cached at creation time to avoid repeated concatenation
-	scheduler           *Scheduler             // Scheduler
-	state               atomic.Int32           // Actor state
-	routes              map[int32]RouteHandler // Route handlers
-	events              sync.Map               // Event handlers
-	defaultRouteHandler RouteHandler           // Default route handler
-	processor           Processor              // Processor
-	starting            bool                   // Start is running outside rw
-	destroyPending      bool                   // Start must finish destruction after its callback returns
-	rw                  *sync.RWMutex          // Read-write lock
-	taskQueue           *queue.Tasker          // Task queue
-	messageQueue        *queue.Queue[Context]  // Message queue
-	binds               sync.Map               // Bound users
-	registered          atomic.Bool            // Whether the actor has been registered in the scheduler's kind reference count
-	dispatchGoid        atomic.Int64           // Goroutine ID of the dispatcher
+	opts                *actorOptions                   // Actor options
+	pid                 string                          // Unique identifier (Kind/ID), cached at creation time to avoid repeated concatenation
+	scheduler           *Scheduler                      // Scheduler
+	state               atomic.Int32                    // Actor state
+	routes              map[int32]RouteHandler          // Route handlers
+	events              sync.Map                        // Event handlers
+	defaultRouteHandler RouteHandler                    // Default route handler
+	processor           Processor                       // Processor
+	starting            bool                            // Start is running outside rw
+	destroyPending      bool                            // Start must finish destruction after its callback returns
+	rw                  *sync.RWMutex                   // Read-write lock
+	taskQueue           *queue.Tasker                   // Task queue
+	messageQueue        *queue.Queue[Context]           // Message queue
+	pressure            atomic.Pointer[mailboxPressure] // Allocated on the first delayed or failed message
+	binds               sync.Map                        // Bound users
+	registered          atomic.Bool                     // Whether the actor has been registered in the scheduler's kind reference count
+	dispatchGoid        atomic.Int64                    // Goroutine ID of the dispatcher
 }
 
 // ID returns the actor ID.
@@ -260,28 +261,44 @@ func (a *Actor) Next(ctx Context) error {
 		return errors.ErrIllegalOperation
 	}
 
-	a.rw.RLock()
+	_, err := a.enqueue(ctx, false)
+	return err
+}
 
-	if a.state.Load() != started {
-		a.rw.RUnlock()
-		return errors.ErrActorNotStarted
+// enqueue transfers ownership only on success. A nonblocking probe that
+// encounters contention leaves the clone with the caller for a later retry.
+func (a *Actor) enqueue(ctx Context, probe bool) (bool, error) {
+	if probe {
+		if !a.rw.TryRLock() {
+			return false, nil
+		}
+	} else {
+		a.rw.RLock()
 	}
-
+	if !a.started() {
+		a.rw.RUnlock()
+		a.mailboxPressure().failed.Add(1)
+		return false, errors.ErrActorNotStarted
+	}
 	ctx.storeActor(a)
 	ctx.incrVersion()
 	ctx.cancelDefer()
 
-	if err := a.messageQueue.Write(ctx); err != nil {
+	ok, err := a.messageQueue.TryWrite(ctx)
+	if !ok && err == nil && !probe {
+		err = a.waitForMailbox(ctx)
+		ok = err == nil
+	}
+	if !ok {
 		ctx.deleteActor()
 		ctx.decrVersion()
 		ctx.recoverDefer()
-		a.rw.RUnlock()
-		return err
+		if err != nil {
+			a.mailboxPressure().failed.Add(1)
+		}
 	}
-
 	a.rw.RUnlock()
-
-	return nil
+	return ok, err
 }
 
 // Deliver delivers message to the current actor for the given user.
@@ -406,6 +423,11 @@ func (a *Actor) Destroy() bool {
 func (a *Actor) destroy() bool {
 	if !a.state.CompareAndSwap(started, destroyed) {
 		return false
+	}
+
+	// Wake blocked senders before waiting for their read locks.
+	if p := a.pressure.Load(); p != nil {
+		close(p.stop)
 	}
 
 	if a.opts.dispatch && a.registered.Load() {

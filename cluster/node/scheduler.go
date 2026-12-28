@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -14,6 +15,9 @@ import (
 // relationShardNum is the number of user binding relation shards (a power of two, so that the shard
 // can be located with a bit operation).
 const relationShardNum = 256
+
+// One synchronous caller and at most 15 additional workers per scheduler.
+const maxEventWorkers = 15
 
 // relationShard is a shard of user binding relations.
 //
@@ -31,13 +35,16 @@ type relationShard struct {
 // It is responsible for creating and destroying actors as well as maintaining the relations between
 // users and actors and dispatching messages.
 type Scheduler struct {
-	node   *Node
-	rw     sync.RWMutex // Protects the lifetime consistency of actors/kinds/routes
-	actors sync.Map
-	routes sync.Map
-	kinds  sync.Map
-	events sync.Map                        // Event subscriptions of schedulable actors (cluster.Event → *eventEntity)
-	shards [relationShardNum]relationShard // Shards of the binding relations between users and actors
+	delivery     context.Context
+	stopDelivery context.CancelFunc
+	eventWorkers chan struct{}
+	node         *Node
+	rw           sync.RWMutex // Protects the lifetime consistency of actors/kinds/routes
+	actors       sync.Map
+	routes       sync.Map
+	kinds        sync.Map
+	events       sync.Map                        // Event subscriptions of schedulable actors (cluster.Event → *eventEntity)
+	shards       [relationShardNum]relationShard // Shards of the binding relations between users and actors
 }
 
 // kindEntity is a kind entity.
@@ -105,7 +112,8 @@ func (e *eventEntity) snapshot() []*Actor {
 
 // newScheduler creates a new scheduler for the given node server.
 func newScheduler(node *Node) *Scheduler {
-	s := &Scheduler{node: node}
+	s := &Scheduler{node: node, eventWorkers: make(chan struct{}, maxEventWorkers)}
+	s.delivery, s.stopDelivery = context.WithCancel(context.Background())
 	for i := range s.shards {
 		s.shards[i].relations = make(map[string]map[int64]*Actor)
 	}
@@ -440,15 +448,65 @@ func (s *Scheduler) dispatchEvent(ctx Context) error {
 		return nil
 	}
 
-	actors := value.(*eventEntity).snapshot()
-
-	for _, act := range actors {
+	var pending []eventDelivery
+	for _, act := range value.(*eventEntity).snapshot() {
 		c := ctx.Clone()
-
-		if err := act.Next(c); err != nil {
+		if sent, err := act.enqueue(c, true); err != nil {
 			c.release()
+		} else if !sent {
+			pending = append(pending, eventDelivery{act, c})
 		}
 	}
-
+	if len(pending) > 0 {
+		s.flushEvents(pending)
+	}
 	return nil
+}
+
+type eventDelivery struct {
+	actor *Actor
+	ctx   Context
+}
+
+func (d eventDelivery) send() {
+	if err := d.actor.Next(d.ctx); err != nil {
+		d.ctx.release()
+	}
+}
+
+// flushEvents joins all retries before the next synchronous dispatch. Each
+// actor occurs once per snapshot. Concurrent broadcasts share the helper
+// budget and always make progress on the calling goroutine.
+func (s *Scheduler) flushEvents(pending []eventDelivery) {
+	if len(pending) == 1 {
+		pending[0].send()
+		return
+	}
+	var (
+		wg   sync.WaitGroup
+		next atomic.Uint64
+		work = func() {
+			for {
+				i := next.Add(1) - 1
+				if i >= uint64(len(pending)) {
+					return
+				}
+				pending[i].send()
+			}
+		}
+	)
+launch:
+	for range min(len(pending)-1, cap(s.eventWorkers)) {
+		select {
+		case s.eventWorkers <- struct{}{}:
+			wg.Go(func() {
+				work()
+				<-s.eventWorkers
+			})
+		default:
+			break launch
+		}
+	}
+	work()
+	wg.Wait()
 }

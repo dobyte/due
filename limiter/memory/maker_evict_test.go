@@ -204,3 +204,79 @@ func TestMaker_EvictConcurrent(t *testing.T) {
 
 	wait.Wait()
 }
+
+// evict performs one bounded pass for callers measuring individual cleanup batches.
+func (m *Maker) evict() {
+	m.sweep(1)
+}
+
+func TestSweepExpiredBacklog(t *testing.T) {
+	const count = 100000
+	var (
+		maker = newEvictMaker(t)
+		ctx   = t.Context()
+	)
+	l, err := maker.Make("sweep", limiter.Rule{Quota: 1, Period: time.Hour, Burst: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range count {
+		if _, err = l.Allow(ctx, strconv.Itoa(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range maker.shards {
+		s.mu.Lock()
+		for _, b := range s.buckets {
+			b.lastSeen.Store(0)
+		}
+		s.cursor = len(s.keys) / 2
+		s.mu.Unlock()
+	}
+	if result, err := l.Allow(ctx, "0"); err != nil || result.Allowed {
+		t.Fatalf("hot key before sweep: %v %v", result, err)
+	}
+	maker.sweep(maxEvictPasses)
+	if n := bucketCount(maker); n != 1 {
+		t.Fatalf("remaining buckets: %d", n)
+	}
+	if result, err := l.Allow(ctx, "0"); err != nil || result.Allowed {
+		t.Fatalf("hot key after sweep: %v %v", result, err)
+	}
+}
+
+func TestSweepBoundsWorkAndStops(t *testing.T) {
+	var (
+		maker = newEvictMaker(t)
+		s     = maker.shards[0]
+		now   = time.Now().UnixNano()
+	)
+	for i := range 3 * evictScanBatchSize {
+		var (
+			k = bucketKey{dimension: strconv.Itoa(i)}
+			b = &bucket{ttl: time.Hour}
+		)
+		b.touch(now)
+		b.touch(0)
+		s.keys = append(s.keys, k)
+		s.buckets[k] = b
+	}
+	maker.sweep(maxEvictPasses)
+	if s.cursor != evictScanBatchSize || len(s.keys) != 3*evictScanBatchSize {
+		t.Fatal("active shard was rescanned or evicted")
+	}
+	for _, b := range s.buckets {
+		b.lastSeen.Store(0)
+	}
+	maker.sweep(2)
+	if len(s.keys) != evictScanBatchSize {
+		t.Fatalf("remaining after two passes: %d", len(s.keys))
+	}
+	if err := maker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	maker.sweep(maxEvictPasses)
+	if len(s.keys) != evictScanBatchSize {
+		t.Fatal("cleanup after close")
+	}
+}

@@ -97,6 +97,17 @@ func (d *Dispatcher) ReplaceServices(services ...*registry.ServiceInstance) {
 		}
 
 		endpoints[service.ID] = ep
+		if len(service.Routes) == 0 && len(service.Events) == 0 {
+			continue
+		}
+
+		// Share only within this immutable service snapshot.
+		se := &serviceEndpoint{
+			insID:    service.ID,
+			state:    service.State,
+			endpoint: ep,
+			weight:   service.Weight,
+		}
 
 		for _, item := range service.Routes {
 			route, ok := routes[item.ID]
@@ -104,12 +115,7 @@ func (d *Dispatcher) ReplaceServices(services ...*registry.ServiceInstance) {
 				route = newRoute(d, service.Alias, item)
 				routes[item.ID] = route
 			}
-			route.addServiceEndpoint(&serviceEndpoint{
-				insID:    service.ID,
-				state:    service.State,
-				endpoint: ep,
-				weight:   service.Weight,
-			})
+			route.addServiceEndpoint(se)
 		}
 
 		for _, evt := range service.Events {
@@ -118,12 +124,7 @@ func (d *Dispatcher) ReplaceServices(services ...*registry.ServiceInstance) {
 				event = newEvent(evt)
 				events[evt] = event
 			}
-			event.addServiceEndpoint(&serviceEndpoint{
-				insID:    service.ID,
-				state:    service.State,
-				endpoint: ep,
-				weight:   service.Weight,
-			})
+			event.addServiceEndpoint(se)
 		}
 	}
 
