@@ -185,7 +185,18 @@ func (w *Writer) WriteUint32s(order binary.ByteOrder, values ...uint32) {
 
 // WriteInt64s writes the given int64 values using order.
 func (w *Writer) WriteInt64s(order binary.ByteOrder, values ...int64) {
-	w.grow(b64 * len(values))
+	size := b64 * len(values)
+	w.grow(size)
+	// Batch target IDs without dispatching through ByteOrder for each ID.
+	if len(values) > 1 && order == binary.BigEndian {
+		data := w.buf[w.upper : w.upper+size]
+		for _, v := range values {
+			binary.BigEndian.PutUint64(data, uint64(v))
+			data = data[b64:]
+		}
+		w.upper += size
+		return
+	}
 	for _, v := range values {
 		order.PutUint64(w.buf[w.upper:w.upper+b64], uint64(v))
 		w.upper += b64

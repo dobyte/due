@@ -142,7 +142,7 @@ func (d *Dispatcher) ReplaceServices(services ...*registry.ServiceInstance) {
 	}
 
 	if uniform || groups != nil {
-		// Only the immutable indexes are shared. Counters and WRR state are per route.
+		// Counters and mutable WRR scores remain private to each route.
 		for id, r := range routes {
 			shared := common.index
 			if groups != nil {
@@ -206,9 +206,12 @@ func (s *routeSet) add(d *Dispatcher, routes map[int32]*Route, service *registry
 	if s.index == nil {
 		// The first valid instance defines each route's own metadata.
 		s.index = newRoute(d, service.Alias, service.Routes[0])
+		if d.dispatch == cluster.WeightedRoundRobin && len(service.Routes) > 1 {
+			s.index.shared = &sharedWR{}
+		}
 		routes[s.index.ID()] = s.index
 		for _, item := range service.Routes[1:] {
-			routes[item.ID] = &Route{dispatcher: d, route: item, group: service.Alias}
+			routes[item.ID] = &Route{dispatcher: d, route: item, group: service.Alias, shared: s.index.shared}
 		}
 	}
 	s.index.addServiceEndpoint(se)

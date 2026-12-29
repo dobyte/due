@@ -7,6 +7,7 @@ package memory
 
 import (
 	"context"
+	"hash/maphash"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -275,8 +276,15 @@ func (m *Maker) bucket(key bucketKey, l *Limiter) (*bucket, time.Time) {
 	var (
 		now time.Time
 		b   *bucket
-		s   = m.shards[shardIndex(key)]
+		s   *shard
 	)
+	// Keep the small FNV loop inline on the common short-key path.
+	if len(key.dimension) < 32 {
+		s = m.shards[shortShardIndex(key)]
+	} else {
+		hash := uint32(maphash.String(dimensionSeed, key.dimension)) ^ key.scene
+		s = m.shards[hash%shardCount]
+	}
 	s.mu.RLock()
 	b = s.buckets[key]
 	if b != nil {
@@ -370,8 +378,11 @@ type bucketKey struct {
 	dimension string
 }
 
-// shardIndex returns the shard index of key using the FNV-1a hash.
-func shardIndex(key bucketKey) uint32 {
+// Keep long dimensions in the same shard for the lifetime of the process.
+var dimensionSeed = maphash.MakeSeed()
+
+// shortShardIndex keeps the original FNV-1a mapping for short dimensions.
+func shortShardIndex(key bucketKey) uint32 {
 	const (
 		offset32 = 2166136261
 		prime32  = 16777619

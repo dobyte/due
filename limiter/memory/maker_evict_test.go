@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,38 @@ func newEvictMaker(t *testing.T) *Maker {
 	t.Cleanup(func() { _ = maker.Close() })
 
 	return maker
+}
+
+func TestDimensionShardBoundary(t *testing.T) {
+	var (
+		wg   sync.WaitGroup
+		m    = newEvictMaker(t)
+		rule = limiter.Rule{Quota: 1, Period: time.Hour, Burst: 1}
+	)
+	for _, scene := range []string{"first", "second"} {
+		l, err := m.Make(scene, rule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range []int{31, 32, 33, 256} {
+			key := strings.Repeat("a", n)
+			if r, err := l.Allow(t.Context(), key); err != nil || !r.Allowed {
+				t.Fatal(n, scene, r, err)
+			}
+			for range 8 {
+				wg.Go(func() {
+					r, err := l.Allow(t.Context(), strings.Clone(key))
+					if err != nil || r.Allowed {
+						t.Errorf("dimension %d in %s: lost bucket: %v", n, scene, err)
+					}
+				})
+			}
+		}
+	}
+	wg.Wait()
+	if n := bucketCount(m); n != 8 {
+		t.Fatalf("got %d buckets for 8 scene/dimension pairs", n)
+	}
 }
 
 func bucketCount(maker *Maker) int {
@@ -55,7 +88,7 @@ func TestMaker_Evict(t *testing.T) {
 		activeKey  = bucketKey{scene: ml.scene, dimension: "active"}
 	)
 
-	expiredShard := maker.shards[shardIndex(expiredKey)]
+	expiredShard := maker.shards[shortShardIndex(expiredKey)]
 	expiredShard.mu.RLock()
 	expiredBucket := expiredShard.buckets[expiredKey]
 	expiredShard.mu.RUnlock()
@@ -74,7 +107,7 @@ func TestMaker_Evict(t *testing.T) {
 		t.Fatal("expired bucket was not removed")
 	}
 
-	activeShard := maker.shards[shardIndex(activeKey)]
+	activeShard := maker.shards[shortShardIndex(activeKey)]
 	activeShard.mu.RLock()
 	_, ok = activeShard.buckets[activeKey]
 	activeShard.mu.RUnlock()
@@ -409,7 +442,7 @@ func TestSparseCompactionPreservesBuckets(t *testing.T) {
 	}
 	wg.Wait()
 	for k, b := range originals {
-		s := m.shards[shardIndex(k)]
+		s := m.shards[shortShardIndex(k)]
 		if s.buckets[k] != b || cap(s.keys) >= releaseThreshold {
 			t.Fatal("lost active bucket or retained oversized slice")
 		}

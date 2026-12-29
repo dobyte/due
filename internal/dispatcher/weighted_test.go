@@ -276,3 +276,59 @@ func TestWeightedRoundRobinTableBudget(t *testing.T) {
 		t.Fatal("oversized adjacent round must use the online picker")
 	}
 }
+
+func TestSharedWRIndependentPicks(t *testing.T) {
+	for _, weights := range [][]int{
+		{5, 1, 2}, {1, 1}, {501, 500, 501}, {1301, 1302},
+		{601, 701, 800}, {math.MaxInt, math.MaxInt - 1, 3},
+	} {
+		var (
+			wg       sync.WaitGroup
+			d        = NewDispatcher(cluster.WeightedRoundRobin)
+			services = make([]*registry.ServiceInstance, len(weights))
+			routes   = make([]*Route, 8)
+		)
+		for i, weight := range weights {
+			s := newWRRTestInstance(strconv.Itoa(i), "localhost:"+strconv.Itoa(8000+i), weight)
+			s.Routes = make([]registry.Route, len(routes))
+			for j := range routes {
+				s.Routes[j].ID = int32((i+j)%len(routes) + 1)
+			}
+			services[i] = s
+		}
+		d.ReplaceServices(services...)
+		for i := range routes {
+			r, err := d.FindRoute(int32(i + 1))
+			if err != nil || r.shared == nil || r.wr != nil {
+				t.Fatal("expected a lazy shared schedule", err)
+			}
+			routes[i] = r
+			wg.Go(func() {
+				ref := Route{eps1: r.eps1}
+				for j := range 3000 + i {
+					got, err := r.FindEndpoint()
+					want, _ := ref.weightedRoundRobinDispatch()
+					if err != nil || got != want {
+						t.Errorf("weights %v route %d pick %d: %v", weights, r.ID(), j, err)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+		first := routes[0]
+		for _, r := range routes[1:] {
+			if first.shared != r.shared || first.wr == r.wr {
+				t.Fatal("expected a common schedule and separate pickers")
+			}
+			if len(first.wr.seq) > 0 && &first.wr.seq[0] != &r.wr.seq[0] {
+				t.Fatal("duplicated immutable table")
+			}
+		}
+		d.ReplaceServices(services...)
+		fresh, _ := d.FindRoute(1)
+		if fresh.shared == first.shared {
+			t.Fatal("schedule reused across snapshots")
+		}
+	}
+}

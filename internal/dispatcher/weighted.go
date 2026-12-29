@@ -9,13 +9,43 @@ import (
 // Limit each precomputed table to 8 KiB on 64-bit systems.
 const maxWRPeriod = 1024
 
-type smoothWR struct {
+// wrSchedule contains only immutable data. Each route advances its own counter.
+type wrSchedule struct {
 	seq        []*serviceEndpoint
-	mu         sync.Mutex
-	weights    []smoothWeight
 	total      int64
 	pairWeight uint64 // First endpoint's normalized weight for direct two-way picks.
-	wide       *wideWR
+}
+
+type smoothWR struct {
+	wrSchedule
+	mu      sync.Mutex
+	weights []smoothWeight
+	wide    *wideWR
+}
+
+// sharedWR belongs to one group of routes with identical ordered endpoints
+// in one snapshot. Online pickers keep all mutable weights local to a route.
+type sharedWR struct {
+	once     sync.Once
+	schedule wrSchedule
+}
+
+func (s *sharedWR) picker(eps []*serviceEndpoint) *smoothWR {
+	if s == nil {
+		return newSmoothWR(eps)
+	}
+	var first *smoothWR
+	s.once.Do(func() {
+		first = newSmoothWR(eps)
+		s.schedule = first.wrSchedule
+	})
+	if first != nil {
+		return first
+	}
+	if len(s.schedule.seq) != 0 || s.schedule.pairWeight != 0 {
+		return &smoothWR{wrSchedule: s.schedule}
+	}
+	return newSmoothWR(eps)
 }
 
 type smoothWeight struct {

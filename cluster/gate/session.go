@@ -550,17 +550,64 @@ func (s *session) multicast(kind cluster.Session, targets []int64, disconnect bo
 		return 0, errors.ErrInvalidSessionKind
 	}
 
-	list := acquireRecipients(len(targets))
-
-	for _, target := range targets {
-		if ref, err := s.delivery(kind, target); err == nil {
-			list.refs = append(list.refs, ref)
-		}
+	var list *recipientList
+	if len(targets) > 1<<maxRecipientGrade {
+		list = s.largeMulticast(kind, targets)
+	} else {
+		list = acquireRecipients(len(targets))
+		list.refs = s.collectRecipients(kind, targets, list.refs)
 	}
 
 	sent, err := s.doBatchPush(disconnect, buf, list.refs)
 	list.release()
 	return sent, err
+}
+
+// collectRecipients captures each occurrence once, including repeated IDs.
+// The caller reserves enough space for the entire range.
+func (s *session) collectRecipients(kind cluster.Session, targets []int64, refs []connRef) []connRef {
+	for _, target := range targets {
+		if ref, err := s.delivery(kind, target); err == nil {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+// largeMulticast keeps sparse batches in the largest pool. A fully live
+// prefix and enough sessions suggest a dense batch, so reserve it directly.
+// Counts are hints only: bindings may change and targets can repeat.
+func (s *session) largeMulticast(kind cluster.Session, targets []int64) *recipientList {
+	const limit = 1 << maxRecipientGrade
+	var (
+		prefix [64]connRef
+		head   = s.collectRecipients(kind, targets[:len(prefix)], prefix[:0])
+		rest   = targets[len(prefix):]
+	)
+	if len(head) == len(prefix) {
+		if count, _ := s.stat(kind); count >= int64(len(targets)) {
+			list := acquireRecipients(len(targets))
+			list.refs = s.collectRecipients(kind, rest, append(list.refs, head...))
+			return list
+		}
+	}
+	list := acquireRecipients(limit)
+	list.refs = append(list.refs, head...)
+	for i, target := range rest {
+		ref, err := s.delivery(kind, target)
+		if err != nil {
+			continue
+		}
+		if len(list.refs) == limit {
+			next := acquireRecipients(limit + len(rest) - i)
+			next.refs = append(next.refs, list.refs...)
+			list.release()
+			next.refs = s.collectRecipients(kind, rest[i+1:], append(next.refs, ref))
+			return next
+		}
+		list.refs = append(list.refs, ref)
+	}
+	return list
 }
 
 // broadcast pushes buf to every session of the given kind asynchronously. When disconnect is true,

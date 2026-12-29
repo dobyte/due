@@ -201,6 +201,57 @@ func TestRecipientListReuse(t *testing.T) {
 	}
 }
 
+func TestLargeMulticastRecipients(t *testing.T) {
+	const (
+		limit = 1 << maxRecipientGrade
+		size  = 2 * limit
+	)
+	var (
+		s   = newSession()
+		ids = make([]int64, size)
+	)
+	for i := range size {
+		conn := newMockConn(int64(i + 1))
+		s.addConn(conn)
+		if err := s.bind(conn.ID(), conn.ID()+size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, kind := range []cluster.Session{cluster.Conn, cluster.User} {
+		for _, n := range []int{0, 1, 64, limit, limit + 1, size} {
+			// Put misses first, then repeat IDs across the pool boundary.
+			clear(ids)
+			for i := range n {
+				ids[size-n+i] = int64(i%97 + 1)
+				if kind == cluster.User {
+					ids[size-n+i] += size
+				}
+			}
+			list := s.largeMulticast(kind, ids)
+			if len(list.refs) != n || (n <= limit && cap(list.refs) > limit) {
+				t.Fatalf("kind=%v hits=%d len=%d cap=%d", kind, n, len(list.refs), cap(list.refs))
+			}
+			for i, ref := range list.refs {
+				if ref.id != int64(i%97+1) || ref.conn.ID() != ref.id {
+					t.Fatalf("kind=%v hits=%d wrong generation at %d", kind, n, i)
+				}
+			}
+			list.release()
+		}
+	}
+	// A low count must not truncate the result, including a final hit after a gap.
+	s.connCount.Store(1)
+	for i := range ids {
+		ids[i] = 1
+	}
+	ids[limit] = 0
+	var buf countedBatchBuffer
+	if sent, err := s.multicast(cluster.Conn, ids, false, &buf); err != nil || sent != size-1 ||
+		buf.delayed != size-1 || buf.releases.Load() != size-1 {
+		t.Fatal(sent, err, buf.delayed, buf.releases.Load())
+	}
+}
+
 func TestConcurrentFanOutSnapshots(t *testing.T) {
 	const n = defaultBatchPushConcurrency + 1
 	var (

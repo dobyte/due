@@ -20,6 +20,7 @@ type Route struct {
 	counter    atomic.Uint64               // Round-robin counter
 	wrOnce     sync.Once
 	wr         *smoothWR
+	shared     *sharedWR
 	dispatcher *Dispatcher // Dispatcher
 }
 
@@ -90,20 +91,26 @@ func (r *Route) directDispatch(insID string) (*endpoint.Endpoint, error) {
 
 // randomDispatch picks an available endpoint at random.
 func (r *Route) randomDispatch() (*endpoint.Endpoint, error) {
-	if eps := r.loadAvailableEndpoints(); len(eps) == 0 {
-		return nil, errors.ErrNotFoundEndpoint
-	} else {
+	eps := r.loadAvailableEndpoints()
+	if len(eps) > 1 {
 		return eps[rand.IntN(len(eps))].endpoint, nil
 	}
+	if len(eps) == 1 {
+		return eps[0].endpoint, nil
+	}
+	return nil, errors.ErrNotFoundEndpoint
 }
 
 // roundRobinDispatch picks an available endpoint in round-robin order.
 func (r *Route) roundRobinDispatch() (*endpoint.Endpoint, error) {
-	if eps := r.loadAvailableEndpoints(); len(eps) == 0 {
-		return nil, errors.ErrNotFoundEndpoint
-	} else {
+	eps := r.loadAvailableEndpoints()
+	if len(eps) > 1 {
 		return eps[(r.counter.Add(1)-1)%uint64(len(eps))].endpoint, nil
 	}
+	if len(eps) == 1 {
+		return eps[0].endpoint, nil
+	}
+	return nil, errors.ErrNotFoundEndpoint
 }
 
 // weightedRoundRobinDispatch prepares one picker per immutable route snapshot.
@@ -116,7 +123,7 @@ func (r *Route) weightedRoundRobinDispatch() (*endpoint.Endpoint, error) {
 		return eps[0].endpoint, nil
 	}
 
-	r.wrOnce.Do(func() { r.wr = newSmoothWR(eps) })
+	r.wrOnce.Do(func() { r.wr = r.shared.picker(eps) })
 	var (
 		i int
 		p = r.wr

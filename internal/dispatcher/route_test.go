@@ -348,3 +348,29 @@ func TestDisjointRouteSetsFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestSingleAvailableEndpoint(t *testing.T) {
+	for _, strategy := range []cluster.Dispatch{cluster.Random, cluster.RoundRobin, cluster.WeightedRoundRobin} {
+		var (
+			d    = NewDispatcher(strategy)
+			work = newWRRTestInstance("work", "localhost:1", 1)
+			busy = newWRRTestInstance("busy", "localhost:2", 1)
+		)
+		busy.State = cluster.Busy.String()
+		for _, state := range []string{cluster.Work.String(), cluster.Hang.String()} {
+			work.State = state
+			d.ReplaceServices(work, busy)
+			r, _ := d.FindRoute(1)
+			want := "work"
+			if state == cluster.Hang.String() {
+				want = "busy"
+			}
+			if ep, err := r.FindEndpoint(); err != nil || ep != r.eps3[want].endpoint || r.counter.Load() != 0 {
+				t.Fatal(strategy, state, err)
+			}
+			if ep, err := r.FindEndpoint("work"); err != nil || ep != r.eps3["work"].endpoint {
+				t.Fatal("direct lookup changed", err)
+			}
+		}
+	}
+}
