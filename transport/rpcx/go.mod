@@ -3,7 +3,7 @@ module github.com/dobyte/due/transport/rpcx/v2
 go 1.27.0
 
 require (
-	github.com/dobyte/due/v2 v2.6.8
+	github.com/dobyte/due/v2 v2.7.0
 	github.com/petermattis/goid v0.0.0-20260820044319-269ab09b5261
 	github.com/smallnest/rpcx v1.9.4
 	github.com/tinylib/msgp v1.2.5
