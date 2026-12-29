@@ -10,10 +10,7 @@ import (
 	"github.com/dobyte/due/v2/internal/transporter/internal/route"
 )
 
-const (
-	pushReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B64 + def.B8
-	pushResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes
-)
+const pushReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B64 + def.B8
 
 // EncodePushReq encodes a push request.
 // Note that buf contains the full protocol.
@@ -90,14 +87,12 @@ func DecodePushReq(req *buffer.Bytes) (cluster.Session, int64, bool, *buffer.Byt
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code}
 func EncodePushRes(seq uint64, code uint16) *buffer.NocopyBuffer {
-	writer := buffer.MallocWriter(pushResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(pushResBytes-def.SizeBytes))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.Push)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
+	return buffer.NewNocopyBuffer(EncodePushResFrame(seq, code))
+}
 
-	return buffer.NewNocopyBuffer(writer)
+// EncodePushResFrame encodes a complete single-segment response for direct writes.
+func EncodePushResFrame(seq uint64, code uint16) *buffer.Writer {
+	return encodeResponseFrame(route.Push, seq, code)
 }
 
 // DecodePushRes decodes a push response.

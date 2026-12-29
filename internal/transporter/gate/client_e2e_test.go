@@ -149,28 +149,27 @@ func TestClientGetIPIPv6(t *testing.T) {
 // TestClientPushInPlace verifies that a pooled push buffer with reserved transport headroom is
 // encoded in place and reaches the server with the original payload.
 func TestClientPushInPlace(t *testing.T) {
-	pushes := make(chan []byte, 1)
-	server := startGateServer(t, &captureProvider{provider: &provider{}, pushes: pushes})
-	client := buildGateClient(t, server.ListenAddr(), nil)
-
-	payload := []byte("in-place-payload")
-	message := buffer.MallocBytesWithHeadroom(gate.PushReqHeadroom(), len(payload))
-	if message == nil {
-		t.Fatal("MallocBytesWithHeadroom returned nil")
-	}
-	copy(message.Bytes(), payload)
-
-	if err := client.Push(context.Background(), cluster.User, 1, false, message, false); err != nil {
-		t.Fatalf("Push failed: %v", err)
-	}
-
-	select {
-	case got := <-pushes:
-		if !bytes.Equal(got, payload) {
-			t.Errorf("payload = %q, want %q", got, payload)
+	var (
+		pushes  = make(chan []byte, 1)
+		server  = startGateServer(t, &captureProvider{provider: &provider{}, pushes: pushes})
+		client  = buildGateClient(t, server.ListenAddr(), nil)
+		payload = []byte("in-place-payload")
+	)
+	defer client.Close()
+	for _, ack := range []bool{false, true} {
+		message := buffer.MallocBytesWithHeadroom(gate.PushReqHeadroom(), len(payload))
+		copy(message.Bytes(), payload)
+		if err := client.Push(t.Context(), cluster.User, 1, false, message, ack); err != nil {
+			t.Fatalf("Push(ack=%t): %v", ack, err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("push not received")
+		select {
+		case got := <-pushes:
+			if !bytes.Equal(got, payload) {
+				t.Errorf("ack=%t payload=%q, want %q", ack, got, payload)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("push not received, ack=%t", ack)
+		}
 	}
 }
 

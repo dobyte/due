@@ -167,12 +167,18 @@ func (c *Client) Close() error {
 
 // Call sends a request and waits for its response.
 func (c *Client) Call(ctx context.Context, seq uint64, buf *buffer.NocopyBuffer, idx ...int64) (buffer.Buffer, error) {
-	if conn, err := c.doLoadConn(ctx, idx...); err != nil {
+	return c.CallFrame(ctx, seq, buf, idx...)
+}
+
+// CallFrame takes ownership of a complete request frame, including on failure.
+// It selects a connection exactly as Call does.
+func (c *Client) CallFrame(ctx context.Context, seq uint64, buf buffer.Buffer, idx ...int64) (buffer.Buffer, error) {
+	conn, err := c.doLoadConn(ctx, idx...)
+	if err != nil {
 		buf.Release()
 		return nil, err
-	} else {
-		return conn.call(ctx, seq, buf)
 	}
+	return conn.call(ctx, seq, buf)
 }
 
 // Push sends a message without waiting for a response.

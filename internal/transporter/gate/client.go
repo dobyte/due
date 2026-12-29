@@ -161,31 +161,33 @@ func (c *Client) Disconnect(ctx context.Context, kind cluster.Session, target in
 
 // Push pushes a message to the target. When ack is true it waits for the response.
 func (c *Client) Push(ctx context.Context, kind cluster.Session, target int64, disconnect bool, buf buffer.Buffer, ack bool) error {
+	var (
+		seq uint64
+		req buffer.Buffer
+	)
 	if ack {
-		seq := c.doGenSequence()
-		req := protocol.EncodePushReq(seq, kind, target, disconnect, buf)
-
-		res, err := c.cli.Call(ctx, seq, req)
-		if err != nil {
-			return err
-		}
-
-		code, err := protocol.DecodePushRes(res)
-
-		res.Release()
-
-		if err != nil {
-			return err
-		} else {
-			return codes.CodeToError(code)
-		}
-	} else {
-		if payload, ok := buf.(*buffer.Bytes); ok {
-			return c.cli.Push(ctx, protocol.EncodePushReqBuffer(0, kind, target, disconnect, payload), target)
-		}
-
-		return c.cli.Push(ctx, protocol.EncodePushReq(0, kind, target, disconnect, buf), target)
+		seq = c.doGenSequence()
 	}
+	if payload, ok := buf.(*buffer.Bytes); ok {
+		req = protocol.EncodePushReqBuffer(seq, kind, target, disconnect, payload)
+	} else {
+		req = protocol.EncodePushReq(seq, kind, target, disconnect, buf)
+	}
+	if !ack {
+		return c.cli.Push(ctx, req, target)
+	}
+
+	// ACKs use round-robin selection, independent of the target.
+	res, err := c.cli.CallFrame(ctx, seq, req)
+	if err != nil {
+		return err
+	}
+	code, err := protocol.DecodePushRes(res)
+	res.Release()
+	if err != nil {
+		return err
+	}
+	return codes.CodeToError(code)
 }
 
 // Multicast pushes a message to multiple targets. When ack is true it waits for the response and
@@ -287,9 +289,9 @@ func (c *Client) Subscribe(ctx context.Context, kind cluster.Session, targets []
 	}
 
 	seq := c.doGenSequence()
-	req := protocol.EncodeSubscribeReq(seq, kind, targets, channel)
+	req := protocol.EncodeSubscribeReqFrame(seq, kind, targets, channel)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return err
 	}
@@ -316,9 +318,9 @@ func (c *Client) Unsubscribe(ctx context.Context, kind cluster.Session, targets 
 	}
 
 	seq := c.doGenSequence()
-	req := protocol.EncodeUnsubscribeReq(seq, kind, targets, channel)
+	req := protocol.EncodeUnsubscribeReqFrame(seq, kind, targets, channel)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return err
 	}

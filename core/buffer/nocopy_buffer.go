@@ -19,6 +19,28 @@ var _ Buffer = &NocopyBuffer{}
 
 // NewNocopyBuffer creates a zero-copy buffer mounting the given blocks.
 func NewNocopyBuffer(blocks ...any) *NocopyBuffer {
+	// Keep both nodes addressable for VisitNodes and Slide. The allocation
+	// belongs to this buffer and is never recycled independently of its nodes.
+	if len(blocks) == 2 {
+		var (
+			header, _ = blocks[0].(*Writer)
+			body, _   = blocks[1].(*Bytes)
+			raw, _    = blocks[1].([]byte)
+		)
+		if header != nil && (body != nil || len(raw) > 0) {
+			pair := new(struct {
+				buf   NocopyBuffer
+				first NocopyNode
+				last  NocopyNode
+			})
+			pair.first.block = header
+			pair.last.block = blocks[1]
+			pair.buf.addToTail(&pair.first)
+			pair.buf.addToTail(&pair.last)
+			return &pair.buf
+		}
+	}
+
 	buf := &NocopyBuffer{}
 	buf.len.Store(-1)
 

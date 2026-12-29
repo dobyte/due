@@ -297,3 +297,37 @@ func TestServerRestartWhileAccepting(t *testing.T) {
 		})
 	}
 }
+
+// Both deadlines must cover reconnect, before a pending call even exists.
+func TestCallFrameReconnectDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		parent time.Duration
+		call   time.Duration
+	}{
+		{time.Second, 2 * time.Second},
+		{2 * time.Second, time.Second},
+		{time.Second, 0},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			var (
+				cli   = &Client{opts: &ClientOptions{CallTimeout: tc.call}}
+				c     = newClientConn(cli)
+				frame = buffer.NewWriterWithCapacity(1)
+				start = time.Now()
+			)
+			defer c.destroy()
+			cli.conns = []*ClientConn{c}
+			c.state.Store(connHanged)
+			frame.WriteString("a")
+			ctx, cancel := context.WithTimeout(t.Context(), tc.parent)
+			defer cancel()
+			_, err := cli.CallFrame(ctx, 1, frame)
+			if err != context.DeadlineExceeded || time.Since(start) != time.Second || frame.Len() != 0 {
+				t.Fatalf("parent=%v call=%v: err=%v elapsed=%v remaining=%d", tc.parent, tc.call, err, time.Since(start), frame.Len())
+			}
+			if tc.parent > time.Second && ctx.Err() != nil {
+				t.Fatal("call timeout canceled its parent")
+			}
+		})
+	}
+}

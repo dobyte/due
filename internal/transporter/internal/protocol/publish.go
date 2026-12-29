@@ -10,10 +10,7 @@ import (
 	"github.com/dobyte/due/v2/internal/transporter/internal/route"
 )
 
-const (
-	publishReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B8
-	publishResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes + def.B64
-)
+const publishReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B8
 
 // EncodePublishReq encodes a publish request.
 // Note that buf contains the full protocol.
@@ -62,23 +59,12 @@ func DecodePublishReq(req *buffer.Bytes) (string, bool, *buffer.Bytes, error) {
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code + [total]}
 func EncodePublishRes(seq uint64, code uint16, total ...uint64) *buffer.NocopyBuffer {
-	size := publishResBytes - def.SizeBytes
-	if code != codes.OK || len(total) == 0 || total[0] == 0 {
-		size -= def.B64
-	}
+	return buffer.NewNocopyBuffer(EncodePublishResFrame(seq, code, total...))
+}
 
-	writer := buffer.MallocWriter(publishResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(size))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.Publish)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
-
-	if code == codes.OK && len(total) > 0 && total[0] != 0 {
-		writer.WriteUint64s(binary.BigEndian, total[0])
-	}
-
-	return buffer.NewNocopyBuffer(writer)
+// EncodePublishResFrame encodes a complete single-segment response for direct writes.
+func EncodePublishResFrame(seq uint64, code uint16, total ...uint64) *buffer.Writer {
+	return encodeResponseFrame(route.Publish, seq, code, total...)
 }
 
 // DecodePublishRes decodes a publish response.

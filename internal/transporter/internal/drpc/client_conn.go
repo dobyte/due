@@ -18,6 +18,10 @@ import (
 	"github.com/dobyte/due/v2/mode"
 )
 
+var responseChannels = sync.Pool{
+	New: func() any { return make(chan *buffer.Bytes, 1) },
+}
+
 // session represents the lifetime of one connection; the read and write goroutines use it to
 // access the connection and its context.
 type session struct {
@@ -311,11 +315,13 @@ func (c *ClientConn) push(ctx context.Context, buf buffer.Buffer) error {
 }
 
 // call sends a request and waits for its response.
-func (c *ClientConn) call(ctx context.Context, seq uint64, buf *buffer.NocopyBuffer) (buffer.Buffer, error) {
-	if c.cli.opts.CallTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.cli.opts.CallTimeout)
-		defer cancel()
+func (c *ClientConn) call(ctx context.Context, seq uint64, buf buffer.Buffer) (buffer.Buffer, error) {
+	if timeout := c.cli.opts.CallTimeout; timeout > 0 {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > timeout {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
 	}
 
 	if err := c.ready(ctx); err != nil {
@@ -323,7 +329,7 @@ func (c *ClientConn) call(ctx context.Context, seq uint64, buf *buffer.NocopyBuf
 		return nil, err
 	}
 
-	call := make(chan *buffer.Bytes, 1)
+	call := responseChannels.Get().(chan *buffer.Bytes)
 	c.pending.store(seq, call)
 	if err := c.enqueue(ctx, buf); err != nil {
 		buf.Release()
@@ -339,6 +345,9 @@ func (c *ClientConn) call(ctx context.Context, seq uint64, buf *buffer.NocopyBuf
 		if !ok {
 			return nil, errors.ErrConnectionHanged
 		}
+		// reply removes the entry before sending its only value. Only this
+		// receive proves the channel is empty and cannot be closed by pending.
+		responseChannels.Put(call)
 		return res, nil
 	}
 }

@@ -65,6 +65,11 @@ func newServerConn(svr *Server, conn *net.TCPConn) *ServerConn {
 
 // Push pushes a message to the connection.
 func (c *ServerConn) Push(buf *buffer.NocopyBuffer) error {
+	return c.PushFrame(buf)
+}
+
+// PushFrame takes ownership of a complete frame, including on failure.
+func (c *ServerConn) PushFrame(buf buffer.Buffer) error {
 	c.rw.RLock()
 
 	if err := c.checkState(); err != nil {

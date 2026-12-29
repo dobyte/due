@@ -830,24 +830,7 @@ func (l *GateLinker) doDirectSubscribe(ctx context.Context, args *SubscribeArgs)
 
 // doIndirectSubscribe subscribes each target on the gate that owns it.
 func (l *GateLinker) doIndirectSubscribe(ctx context.Context, args *SubscribeArgs) error {
-	if len(args.Targets) == 0 {
-		return errors.ErrReceiveTargetEmpty
-	}
-
-	eg, ctx := errgroup.WithContext(ctx)
-
-	for _, target := range args.Targets {
-		func(target int64) {
-			eg.Go(func() error {
-				_, err := l.doRPC(ctx, target, func(_ string, client *gate.Client, index, total int) (bool, any, error) {
-					return false, nil, client.Subscribe(ctx, args.Kind, []int64{target}, args.Channel)
-				})
-				return err
-			})
-		}(target)
-	}
-
-	return eg.Wait()
+	return l.doIndirectSubscription(ctx, args.Kind, args.Targets, args.Channel, (*gate.Client).Subscribe)
 }
 
 // Unsubscribe unsubscribes the targets from a channel.
@@ -882,23 +865,33 @@ func (l *GateLinker) doDirectUnsubscribe(ctx context.Context, args *UnsubscribeA
 
 // doIndirectUnsubscribe unsubscribes each target on the gate that owns it.
 func (l *GateLinker) doIndirectUnsubscribe(ctx context.Context, args *UnsubscribeArgs) error {
-	if len(args.Targets) == 0 {
+	return l.doIndirectSubscription(ctx, args.Kind, args.Targets, args.Channel, (*gate.Client).Unsubscribe)
+}
+
+// A single target needs the same location and retry logic, without a worker or group context.
+func (l *GateLinker) doIndirectSubscription(ctx context.Context, kind cluster.Session, targets []int64, channel string,
+	send func(*gate.Client, context.Context, cluster.Session, []int64, string) error,
+) error {
+	if len(targets) == 0 {
 		return errors.ErrReceiveTargetEmpty
 	}
 
-	eg, ctx := errgroup.WithContext(ctx)
-
-	for _, target := range args.Targets {
-		func(target int64) {
-			eg.Go(func() error {
-				_, err := l.doRPC(ctx, target, func(_ string, client *gate.Client, index, total int) (bool, any, error) {
-					return false, nil, client.Unsubscribe(ctx, args.Kind, []int64{target}, args.Channel)
-				})
-				return err
-			})
-		}(target)
+	invoke := func(ctx context.Context, target []int64) error {
+		_, err := l.doRPC(ctx, target[0], func(_ string, client *gate.Client, _, _ int) (bool, any, error) {
+			return false, nil, send(client, ctx, kind, target, channel)
+		})
+		return err
+	}
+	if len(targets) == 1 {
+		return invoke(ctx, targets)
 	}
 
+	eg, groupCtx := errgroup.WithContext(ctx)
+	for i := range targets {
+		eg.Go(func() error {
+			return invoke(groupCtx, targets[i:i+1:i+1])
+		})
+	}
 	return eg.Wait()
 }
 

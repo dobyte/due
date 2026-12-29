@@ -374,7 +374,7 @@ func (g *Gate) handleReceive(conn network.Conn, buf buffer.Buffer) {
 //
 // It creates and asynchronously starts the internal RPC link server.
 func (g *Gate) startLinkerServer() {
-	linker, err := gate.NewServer(&provider{gate: g}, &gate.ServerOptions{
+	linker, err := gate.NewServerWithBorrowedTargets(&provider{gate: g}, &gate.ServerOptions{
 		Addr:   g.opts.addr,
 		Expose: g.opts.expose,
 	})

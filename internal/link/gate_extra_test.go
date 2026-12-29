@@ -1241,3 +1241,44 @@ func TestGateLinkerWatchClusterInstance(t *testing.T) {
 		t.Errorf("expect gate-1 to be replaced by the newest service list")
 	}
 }
+
+func TestIndirectSubscriptionTargets(t *testing.T) {
+	var (
+		received = make(chan int64, 3)
+		handle   = func(_ context.Context, kind cluster.Session, targets []int64, channel string) error {
+			if kind != cluster.User || len(targets) != 1 || channel != "room" {
+				return errors.ErrInvalidArgument
+			}
+			received <- targets[0]
+			return nil
+		}
+		provider = &gateProviderStub{subscribeFn: handle, unsubscribeFn: handle}
+		l        = newGateLinker()
+		targets  = []int64{7, 9, 7}
+	)
+	defer l.Close()
+	_, addr := startGateServer(t, provider)
+	l.dispatcher.ReplaceServices(gateService("g", addr))
+	for _, id := range targets {
+		l.sources.Store(id, "g")
+	}
+	for _, call := range []func() error{
+		func() error {
+			return l.Subscribe(t.Context(), &SubscribeArgs{Kind: cluster.User, Targets: targets, Channel: "room"})
+		},
+		func() error {
+			return l.Unsubscribe(t.Context(), &UnsubscribeArgs{Kind: cluster.User, Targets: targets, Channel: "room"})
+		},
+	} {
+		if err := call(); err != nil {
+			t.Fatal(err)
+		}
+		counts := make(map[int64]int)
+		for len(received) > 0 {
+			counts[<-received]++
+		}
+		if counts[7] != 2 || counts[9] != 1 {
+			t.Fatalf("received %v", counts)
+		}
+	}
+}
