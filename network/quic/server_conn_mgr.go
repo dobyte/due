@@ -32,6 +32,7 @@ type serverConnMgr struct {
 	partitions []partition
 	closed     atomic.Bool
 	closeOnce  sync.Once
+	active     sync.WaitGroup // Linked connections, through disconnect and recycling
 }
 
 func newServerConnMgr(s *server) *serverConnMgr {
@@ -114,6 +115,7 @@ func (m *serverConnMgr) linkConn(id int64, c *serverConn) bool {
 		return false
 	}
 
+	m.active.Add(1)
 	entry.conn = c
 	p.connections[id] = entry
 
@@ -147,6 +149,7 @@ func (m *serverConnMgr) recycleConn(c *serverConn) {
 
 	c.reset()
 	m.connPool.Put(c)
+	m.active.Done()
 }
 
 // close closes the connection manager.
@@ -158,9 +161,7 @@ func (m *serverConnMgr) close() {
 		var wg sync.WaitGroup
 		for i := range m.partitions {
 			p := &m.partitions[i]
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				p.mu.Lock()
 				entries := make([]managedConn, 0, len(p.connections))
 				for id, entry := range p.connections {
@@ -176,8 +177,11 @@ func (m *serverConnMgr) close() {
 						_ = entry.qc.CloseWithError(0, "server stopped")
 					}
 				}
-			}()
+			})
 		}
 		wg.Wait()
+		// Every partition has now excluded new links. A concurrent close may
+		// already own cleanup, even when forceClose reports a closed state.
+		m.active.Wait()
 	})
 }
