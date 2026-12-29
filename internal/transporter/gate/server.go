@@ -76,7 +76,7 @@ func (s *Server) bind(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) erro
 		return err
 	}
 
-	return conn.Push(protocol.EncodeBindRes(seq, codes.ErrorToCode(err)))
+	return conn.PushFrame(protocol.EncodeBindResFrame(seq, codes.ErrorToCode(err)))
 }
 
 // unbind unbinds the user from its connection.
@@ -95,7 +95,7 @@ func (s *Server) unbind(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) er
 		return err
 	}
 
-	return conn.Push(protocol.EncodeUnbindRes(seq, codes.ErrorToCode(err)))
+	return conn.PushFrame(protocol.EncodeUnbindResFrame(seq, codes.ErrorToCode(err)))
 }
 
 // getIP returns the client IP address.
@@ -114,7 +114,7 @@ func (s *Server) getIP(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) err
 		return err
 	}
 
-	return conn.Push(protocol.EncodeGetIPRes(seq, codes.ErrorToCode(err), ip))
+	return conn.PushFrame(protocol.EncodeGetIPResFrame(seq, codes.ErrorToCode(err), ip))
 }
 
 // stat returns the total number of online sessions.
@@ -170,7 +170,7 @@ func (s *Server) disconnect(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeDisconnectRes(seq, codes.ErrorToCode(err)))
+		return conn.PushFrame(protocol.EncodeDisconnectResFrame(seq, codes.ErrorToCode(err)))
 	}
 }
 
@@ -331,7 +331,7 @@ func (s *Server) getState(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeGetStateRes(seq, codes.ErrorToCode(err), state))
+		return conn.PushFrame(protocol.EncodeGetStateResFrame(seq, codes.ErrorToCode(err), state))
 	}
 }
 
@@ -350,6 +350,6 @@ func (s *Server) setState(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeSetStateRes(seq, codes.ErrorToCode(err)))
+		return conn.PushFrame(protocol.EncodeSetStateResFrame(seq, codes.ErrorToCode(err)))
 	}
 }

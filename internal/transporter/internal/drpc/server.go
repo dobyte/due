@@ -18,6 +18,29 @@ import (
 
 const scheme = "drpc"
 
+var handlerTasks sync.Pool
+
+// handlerTask keeps its bound method across submissions. Only the handler owns
+// the request buffer once the task starts.
+type handlerTask struct {
+	execute func()
+	handler RouteHandler
+	conn    *ServerConn
+	seq     uint64
+	buf     *buffer.Bytes
+}
+
+func (t *handlerTask) run() {
+	// Leave panic handling to the task pool, but always drop request references.
+	defer t.recycle()
+	t.handler(t.conn, t.seq, t.buf)
+}
+
+func (t *handlerTask) recycle() {
+	t.handler, t.conn, t.seq, t.buf = nil, nil, 0, nil
+	handlerTasks.Put(t)
+}
+
 type Server struct {
 	opts       *ServerOptions     // Options
 	listenAddr string             // Listen address
@@ -238,18 +261,23 @@ func (s *Server) check() {
 
 // handleMessage dispatches a message to the handler registered for its route.
 func (s *Server) handleMessage(conn *ServerConn, rt uint8, seq uint64, buf *buffer.Bytes) error {
-	if handler := s.handlers[rt]; handler == nil {
+	handler := s.handlers[rt]
+	if handler == nil {
 		buf.Release()
-
 		return errors.ErrNotFoundRoute
-	} else {
-		switch rt {
-		case route.Push, route.Multicast, route.Broadcast, route.Publish, route.Deliver, route.Trigger:
-			return handler(conn, seq, buf)
-		default:
-			taskpool.Add(func() { handler(conn, seq, buf) })
-		}
+	}
 
+	switch rt {
+	case route.Push, route.Multicast, route.Broadcast, route.Publish, route.Deliver, route.Trigger:
+		return handler(conn, seq, buf)
+	default:
+		task, _ := handlerTasks.Get().(*handlerTask)
+		if task == nil {
+			task = new(handlerTask)
+			task.execute = task.run
+		}
+		task.handler, task.conn, task.seq, task.buf = handler, conn, seq, buf
+		taskpool.Add(task.execute)
 		return nil
 	}
 }

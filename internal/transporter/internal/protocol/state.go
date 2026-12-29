@@ -11,23 +11,27 @@ import (
 )
 
 const (
-	getStateReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes
-	getStateResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes + def.B8
-	setStateReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8
-	setStateResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes
+	getStateReqBytes = def.MinFrameSize
+	getStateResBytes = def.MinFrameSize + def.CodeBytes + def.B8
+	setStateReqBytes = def.MinFrameSize + def.B8
 )
 
 // EncodeGetStateReq encodes a get-state request.
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq}
 func EncodeGetStateReq(seq uint64) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeGetStateReqFrame(seq))
+}
+
+// EncodeGetStateReqFrame encodes a complete single-segment frame for direct writes.
+func EncodeGetStateReqFrame(seq uint64) *buffer.Writer {
 	writer := buffer.MallocWriter(getStateReqBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(getStateReqBytes-def.SizeBytes))
 	writer.WriteUint8s(def.DataBit)
 	writer.WriteUint8s(route.GetState)
 	writer.WriteUint64s(binary.BigEndian, seq)
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeGetStateReq decodes a get-state request.
@@ -45,6 +49,11 @@ func DecodeGetStateReq(buf buffer.Buffer) error {
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code + cluster state}
 func EncodeGetStateRes(seq uint64, code uint16, state cluster.State) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeGetStateResFrame(seq, code, state))
+}
+
+// EncodeGetStateResFrame encodes a complete single-segment frame for direct writes.
+func EncodeGetStateResFrame(seq uint64, code uint16, state cluster.State) *buffer.Writer {
 	writer := buffer.MallocWriter(getStateResBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(getStateResBytes-def.SizeBytes))
 	writer.WriteUint8s(def.DataBit)
@@ -53,7 +62,7 @@ func EncodeGetStateRes(seq uint64, code uint16, state cluster.State) *buffer.Noc
 	writer.WriteUint16s(binary.BigEndian, code)
 	writer.WriteUint8s(uint8(state))
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeGetStateRes decodes a get-state response.
@@ -76,6 +85,11 @@ func DecodeGetStateRes(buf buffer.Buffer) (code uint16, state cluster.State, err
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {cluster state}
 func EncodeSetStateReq(seq uint64, state cluster.State) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeSetStateReqFrame(seq, state))
+}
+
+// EncodeSetStateReqFrame encodes a complete single-segment frame for direct writes.
+func EncodeSetStateReqFrame(seq uint64, state cluster.State) *buffer.Writer {
 	writer := buffer.MallocWriter(setStateReqBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(setStateReqBytes-def.SizeBytes))
 	writer.WriteUint8s(def.DataBit)
@@ -83,7 +97,7 @@ func EncodeSetStateReq(seq uint64, state cluster.State) *buffer.NocopyBuffer {
 	writer.WriteUint64s(binary.BigEndian, seq)
 	writer.WriteUint8s(uint8(state))
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeSetStateReq decodes a set-state request.
@@ -104,14 +118,12 @@ func DecodeSetStateReq(buf buffer.Buffer) (state cluster.State, err error) {
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code}
 func EncodeSetStateRes(seq uint64, code uint16) *buffer.NocopyBuffer {
-	writer := buffer.MallocWriter(setStateResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(setStateResBytes-def.SizeBytes))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.SetState)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
+	return buffer.NewNocopyBuffer(EncodeSetStateResFrame(seq, code))
+}
 
-	return buffer.NewNocopyBuffer(writer)
+// EncodeSetStateResFrame encodes a complete single-segment frame for direct writes.
+func EncodeSetStateResFrame(seq uint64, code uint16) *buffer.Writer {
+	return encodeResponseFrame(route.SetState, seq, code)
 }
 
 // DecodeSetStateRes decodes a set-state response.

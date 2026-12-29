@@ -339,15 +339,18 @@ func (l *GateLinker) doDirectGetIP(ctx context.Context, gid string, kind cluster
 
 // doIndirectGetIP locates the user's gate and gets the IP from it.
 func (l *GateLinker) doIndirectGetIP(ctx context.Context, uid int64) (string, error) {
-	v, err := l.doRPC(ctx, uid, func(_ string, client *gate.Client, index, total int) (bool, any, error) {
-		ip, err := client.GetIP(ctx, cluster.User, uid)
-		return sessionResult(index, total, ip, err)
+	// doRPC invokes each attempt in sequence. Keep the last IP out of the interface result.
+	var ip string
+	_, err := l.doRPC(ctx, uid, func(_ string, client *gate.Client, index, total int) (bool, any, error) {
+		var callErr error
+		ip, callErr = client.GetIP(ctx, cluster.User, uid)
+		return sessionResult(index, total, nil, callErr)
 	})
 	if err != nil {
 		return "", err
 	}
 
-	return v.(string), nil
+	return ip, nil
 }
 
 // Stat returns the total number of sessions of the given kind across all gates.
@@ -922,11 +925,18 @@ func (l *GateLinker) doIndirectSubscription(ctx context.Context, kind cluster.Se
 		return invoke(ctx, targets)
 	}
 
-	eg, groupCtx := errgroup.WithContext(ctx)
-	for i := range targets {
-		eg.Go(func() error {
+	// Share one closure across tasks. Each occurrence, including duplicate UIDs,
+	// still gets its own lookup and RPC with a capacity-limited target slice.
+	var (
+		next         atomic.Int64
+		eg, groupCtx = errgroup.WithContext(ctx)
+		run          = func() error {
+			i := next.Add(1) - 1
 			return invoke(groupCtx, targets[i:i+1:i+1])
-		})
+		}
+	)
+	for range targets {
+		eg.Go(run)
 	}
 	return eg.Wait()
 }

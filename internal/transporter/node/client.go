@@ -29,7 +29,7 @@ func (c *Client) Close() error {
 
 // Trigger triggers an event on the node.
 func (c *Client) Trigger(ctx context.Context, event cluster.Event, cid, uid int64) error {
-	return c.cli.Push(ctx, protocol.EncodeTriggerReq(0, event, cid, uid), cid)
+	return c.cli.Push(ctx, protocol.EncodeTriggerReqFrame(0, event, cid, uid), cid)
 }
 
 // DeliverReqHeadroom returns the space needed to prepend the deliver header.
@@ -48,10 +48,12 @@ func (c *Client) Deliver(ctx context.Context, cid, uid int64, buf buffer.Buffer)
 
 // GetState returns the state of the node.
 func (c *Client) GetState(ctx context.Context) (cluster.State, error) {
-	seq := c.doGenSequence()
-	req := protocol.EncodeGetStateReq(seq)
+	var (
+		seq = c.doGenSequence()
+		req = protocol.EncodeGetStateReqFrame(seq)
+	)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return 0, err
 	}
@@ -69,10 +71,12 @@ func (c *Client) GetState(ctx context.Context) (cluster.State, error) {
 
 // SetState sets the state of the node.
 func (c *Client) SetState(ctx context.Context, state cluster.State) error {
-	seq := c.doGenSequence()
-	req := protocol.EncodeSetStateReq(seq, state)
+	var (
+		seq = c.doGenSequence()
+		req = protocol.EncodeSetStateReqFrame(seq, state)
+	)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return err
 	}

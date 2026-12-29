@@ -9,15 +9,17 @@ import (
 	"github.com/dobyte/due/v2/internal/transporter/internal/route"
 )
 
-const (
-	unbindReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B64
-	unbindResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes
-)
+const unbindReqBytes = def.MinFrameSize + def.B64
 
 // EncodeUnbindReq encodes an unbind request.
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {uid}
 func EncodeUnbindReq(seq uint64, uid int64) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeUnbindReqFrame(seq, uid))
+}
+
+// EncodeUnbindReqFrame encodes a complete single-segment frame for direct writes.
+func EncodeUnbindReqFrame(seq uint64, uid int64) *buffer.Writer {
 	writer := buffer.MallocWriter(unbindReqBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(unbindReqBytes-def.SizeBytes))
 	writer.WriteUint8s(def.DataBit)
@@ -25,7 +27,7 @@ func EncodeUnbindReq(seq uint64, uid int64) *buffer.NocopyBuffer {
 	writer.WriteUint64s(binary.BigEndian, seq)
 	writer.WriteInt64s(binary.BigEndian, uid)
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeUnbindReq decodes an unbind request.
@@ -46,14 +48,12 @@ func DecodeUnbindReq(buf buffer.Buffer) (uid int64, err error) {
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code}
 func EncodeUnbindRes(seq uint64, code uint16) *buffer.NocopyBuffer {
-	writer := buffer.MallocWriter(unbindResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(unbindResBytes-def.SizeBytes))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.Unbind)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
+	return buffer.NewNocopyBuffer(EncodeUnbindResFrame(seq, code))
+}
 
-	return buffer.NewNocopyBuffer(writer)
+// EncodeUnbindResFrame encodes a complete single-segment frame for direct writes.
+func EncodeUnbindResFrame(seq uint64, code uint16) *buffer.Writer {
+	return encodeResponseFrame(route.Unbind, seq, code)
 }
 
 // DecodeUnbindRes decodes an unbind response.

@@ -129,6 +129,72 @@ func TestGateRebindDuringRelocation(t *testing.T) {
 	}
 }
 
+func TestIndirectGetIPAfterSessionMiss(t *testing.T) {
+	var (
+		linker  *GateLinker
+		opts    = baseLinkOptions()
+		oldGate = &gateProviderStub{getIPFn: func(context.Context, cluster.Session, int64) (string, error) {
+			return "", errors.ErrNotFoundSession
+		}}
+		newGate = &gateProviderStub{getIPFn: func(context.Context, cluster.Session, int64) (string, error) {
+			return "2001:db8::1", nil
+		}}
+	)
+	_, oldAddr := startGateServer(t, oldGate)
+	_, newAddr := startGateServer(t, newGate)
+	opts.Locator = &locatorStub{locateGateFn: func(_ context.Context, uid int64) (string, error) {
+		if uid == 1 {
+			return "new", nil
+		}
+		return "old", nil
+	}}
+	linker = NewGateLinker(t.Context(), opts)
+	defer linker.Close()
+	linker.dispatcher.ReplaceServices(gateService("old", oldAddr), gateService("new", newAddr))
+	for _, tc := range []struct {
+		uid  int64
+		want string
+	}{{1, "2001:db8::1"}, {2, ""}} {
+		linker.sources.Store(tc.uid, "old")
+		ip, err := linker.GetIP(t.Context(), &GetIPArgs{Kind: cluster.User, Target: tc.uid})
+		if err != nil || ip != tc.want {
+			t.Fatalf("uid %d: got %q, %v, want %q", tc.uid, ip, err, tc.want)
+		}
+	}
+	if oldGate.getIPCount.Load() != 2 || newGate.getIPCount.Load() != 1 {
+		t.Fatalf("unexpected calls to old/new gates: %d/%d", oldGate.getIPCount.Load(), newGate.getIPCount.Load())
+	}
+}
+
+func TestIndirectSubscriptionCancelsSiblingLookup(t *testing.T) {
+	var (
+		linker  *GateLinker
+		opts    = baseLinkOptions()
+		started = make(chan struct{})
+		args    = &SubscribeArgs{Kind: cluster.User, Targets: []int64{1, 2}, Channel: "room"}
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	opts.Locator = &locatorStub{locateGateFn: func(c context.Context, uid int64) (string, error) {
+		if uid == 1 {
+			select {
+			case <-started:
+				return "", errors.ErrNotFoundUserLocation
+			case <-c.Done():
+				return "", c.Err()
+			}
+		}
+		close(started)
+		<-c.Done()
+		return "", c.Err()
+	}}
+	linker = NewGateLinker(ctx, opts)
+	defer linker.Close()
+	if err := linker.Subscribe(ctx, args); !errors.Is(err, errors.ErrNotFoundUserLocation) || ctx.Err() != nil {
+		t.Fatalf("first error = %v, caller context = %v", err, ctx.Err())
+	}
+}
+
 func TestGatePushRelocationBoundaries(t *testing.T) {
 	var (
 		calls    int

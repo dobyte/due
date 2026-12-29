@@ -62,10 +62,13 @@ func TestHandleMessageDispatchPolicy(t *testing.T) {
 		}
 	}
 
-	if got := results[route.Deliver]; got != callerGoid {
+	mu.Lock()
+	deliverGoid, triggerGoid := results[route.Deliver], results[route.Trigger]
+	mu.Unlock()
+	if got := deliverGoid; got != callerGoid {
 		t.Fatalf("deliver should execute on the read goroutine, caller: %d, got: %d", callerGoid, got)
 	}
-	if got := results[route.Trigger]; got != callerGoid {
+	if got := triggerGoid; got != callerGoid {
 		t.Fatalf("trigger should execute on the read goroutine, caller: %d, got: %d", callerGoid, got)
 	}
 
@@ -90,6 +93,65 @@ func TestHandleMessageDispatchPolicy(t *testing.T) {
 
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestManagementTaskIsolation(t *testing.T) {
+	const count = 256
+	var (
+		server  Server
+		conns   [2]ServerConn
+		seen    [count]bool
+		done    = make(chan uint64, count)
+		routes  = [...]uint8{route.Bind, route.GetState}
+		timeout = time.After(3 * time.Second)
+	)
+	for i, rt := range routes {
+		server.RegisterHandler(rt, func(conn *ServerConn, seq uint64, buf *buffer.Bytes) error {
+			if conn != &conns[i] || seq%2 != uint64(i) || buf.Len() != 1 || buf.Bytes()[0] != byte(seq) {
+				t.Errorf("mismatched request for route %d, sequence %d", rt, seq)
+			}
+			buf.Release()
+			done <- seq
+			return nil
+		})
+	}
+	for seq := range uint64(count) {
+		i := seq % 2
+		if err := server.handleMessage(&conns[i], routes[i], seq, buffer.NewBytes([]byte{byte(seq)})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range count {
+		select {
+		case seq := <-done:
+			if seq >= count || seen[seq] {
+				t.Fatalf("unexpected sequence %d", seq)
+			}
+			seen[seq] = true
+		case <-timeout:
+			t.Fatal("management tasks did not finish")
+		}
+	}
+}
+
+func TestManagementTaskPanicPreservesBufferOwnership(t *testing.T) {
+	var (
+		buf  = buffer.NewBytes([]byte{42})
+		task = &handlerTask{buf: buf, handler: func(_ *ServerConn, _ uint64, req *buffer.Bytes) error {
+			req.Release()
+			panic("handler panic")
+		}}
+	)
+	task.execute = task.run
+	// The handler and the test own one reference each. Recycling owns none.
+	buf.Delay(2)
+	defer buf.Release()
+	defer func() {
+		if got := recover(); got != "handler panic" || buf.Len() != 1 {
+			t.Fatalf("panic = %v, retained bytes = %d", got, buf.Len())
+		}
+	}()
+	task.execute()
 }
 
 // TestServerDeliverOrdering sends multiple Deliver messages over one connection and requires the

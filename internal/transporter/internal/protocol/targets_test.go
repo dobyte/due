@@ -77,6 +77,15 @@ func TestDirectResponseWireFormat(t *testing.T) {
 		frame buffer.Buffer
 		want  string
 	}{
+		{EncodeBindReqFrame(1, 7, 42), "0000001a000200000000000000010000000000000007000000000000002a"},
+		{EncodeBindResFrame(1, codes.OK), "0000000c000200000000000000010000"},
+		{EncodeUnbindReqFrame(1, 42), "0000001200030000000000000001000000000000002a"},
+		{EncodeUnbindResFrame(1, codes.NotFoundSession), "0000000c000300000000000000010001"},
+		{EncodeGetIPReqFrame(1, cluster.User, 42), "000000130004000000000000000102000000000000002a"},
+		{EncodeGetIPResFrame(1, codes.OK, "::ffff:127.0.0.1"), "000000100004000000000000000100007f000001"},
+		{EncodeGetIPResFrame(1, codes.OK, "::1"), "0000001c00040000000000000001000000000000000000000000000000000001"},
+		{EncodeGetIPResFrame(1, codes.NotFoundSession, "::1"), "0000000c000400000000000000010001"},
+		{EncodeGetIPRes(1, codes.OK, "invalid"), "0000000c000400000000000000010000"},
 		{EncodeStatReqFrame(1, cluster.User), "0000000b0005000000000000000102"},
 		{EncodeStatResFrame(1, codes.OK, 42), "00000014000500000000000000010000000000000000002a"},
 		{EncodeStatResFrame(1, codes.OK, 0), "0000000c000500000000000000010000"},
@@ -84,6 +93,8 @@ func TestDirectResponseWireFormat(t *testing.T) {
 		{EncodeIsOnlineReqFrame(1, cluster.Conn, 42), "000000130006000000000000000101000000000000002a"},
 		{EncodeIsOnlineResFrame(1, codes.OK, true), "0000000d00060000000000000001000001"},
 		{EncodeIsOnlineRes(1, codes.NotFoundSession, false), "0000000d00060000000000000001000100"},
+		{EncodeDisconnectReqFrame(1, cluster.Conn, 7, true), "000000140007000000000000000101000000000000000701"},
+		{EncodeDisconnectResFrame(1, codes.OK), "0000000c000700000000000000010000"},
 		{EncodePushResFrame(1, codes.OK), "0000000c000800000000000000010000"},
 		{EncodePushResFrame(1, codes.InternalError), "0000000c000800000000000000010002"},
 		{EncodeMulticastResFrame(1, codes.OK), "0000000c000900000000000000010000"},
@@ -98,6 +109,14 @@ func TestDirectResponseWireFormat(t *testing.T) {
 		{EncodeUnsubscribeReqFrame(1, cluster.User, []int64{42}, "r"), "00000016000d0000000000000001020001000000000000002a72"},
 		{EncodeSubscribeResFrame(1, codes.OK), "0000000c000c00000000000000010000"},
 		{EncodeUnsubscribeResFrame(1, codes.NotFoundSession), "0000000c000d00000000000000010001"},
+		{EncodeTriggerReqFrame(1, cluster.Connect, 7), "00000013000e0000000000000001010000000000000007"},
+		{EncodeTriggerReq(1, cluster.Connect, 7, 0), "00000013000e0000000000000001010000000000000007"},
+		{EncodeTriggerReqFrame(1, cluster.Disconnect, 7, 42), "0000001b000e0000000000000001030000000000000007000000000000002a"},
+		{EncodeTriggerResFrame(1, codes.InternalError), "0000000c000e00000000000000010002"},
+		{EncodeGetStateReqFrame(1), "0000000a00100000000000000001"},
+		{EncodeGetStateResFrame(1, codes.OK, cluster.Work), "0000000d00100000000000000001000001"},
+		{EncodeSetStateReqFrame(1, cluster.Busy), "0000000b0011000000000000000102"},
+		{EncodeSetStateResFrame(1, codes.OK), "0000000c001100000000000000010000"},
 	}
 	for _, tt := range tests {
 		if got := hex.EncodeToString(tt.frame.Bytes()); got != tt.want {

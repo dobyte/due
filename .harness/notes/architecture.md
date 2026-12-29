@@ -216,7 +216,7 @@ Gate Destroy 先切换 Shut 以拒绝新业务请求；内部断连清理仍可�
 
 Gate 内部的 session 支持 push、multicast、broadcast、subscribe、unsubscribe、publish。频道成员存储在具体 Gate 的内存中，断开连接时移除；跨 Gate 发布由链接器扇出，不是持久消息订阅系统。
 
-按 UID 订阅或退订且没有指定 Gate 时，[GateLinker](../../internal/link/gate.go) 对单个目标直接执行定位和 RPC，多个目标仍按每次出现的 UID 并发执行。两条路径共用定位和重试规则。
+按 UID 订阅或退订且没有指定 Gate 时，[GateLinker](../../internal/link/gate.go) 对单个目标直接执行定位和 RPC。多个目标共享同一个任务函数，各任务通过原子计数领取一个下标。重复 UID 仍逐次并发执行，首个错误会取消同批次的其他任务。两条路径共用定位和重试规则。
 
 按 UID 间接多播时，每个目标仍独立定位和重试。调用方可取消、需要 ACK 且目标数至少为 128 时，按目标下标轮流使用 8 个子上下文，减少并发等待同一个取消通道的竞争。每个 RPC 独立计算超时，调用方取消时所有组都会收到通知。分组不限制并发数，也不合并重复 UID。
 
@@ -449,7 +449,9 @@ TCP 默认最大连接数 5000、写队列 1024、心跳间隔 10 秒、resp 心
 
 多播正文可在 Provider 返回后继续由多个连接共享。接收缓冲区容量至少为 32 KiB、正文非空且不超过 4 KiB 时，[Gate 传输层](../../internal/transporter/gate/server.go)在分发前将正文复制一次并释放原帧，避免慢连接长期占用目标列表所在的大块内存。
 
-Push、Multicast、Broadcast、Publish 的响应以及 Subscribe、Unsubscribe、Stat、IsOnline 的请求和响应由单段 Writer 直接入队，失败时仍由 DRPC 释放。
+Push、Multicast、Broadcast、Publish 的响应，以及 Bind、Unbind、GetIP、Disconnect、Subscribe、Unsubscribe、Stat、IsOnline、GetState、SetState 和 Trigger 的请求和响应由单段 Writer 直接入队，失败时仍由 DRPC 释放。Node Trigger 仍按 CID 选择连接，默认不等待响应。
+
+[DRPC 服务端](../../internal/transporter/internal/drpc/server.go)复用异步管理命令的任务对象，处理结束后清空连接、处理器和请求引用再归池。请求缓冲区仍由处理器释放。Push、Multicast、Broadcast、Publish、Deliver 和 Trigger 继续在读取协程内同步执行。
 
 Push 请求在独占的 Bytes 缓冲区且预留空间足够时原地写入包头。共享的 Bytes 或预留空间不足时，传输层为每个目标借用一个[双段推送帧](../../internal/transporter/internal/protocol/push_frame.go)。各帧独立保存包头和读取位置，各持有正文的一次释放权。写完、写入失败或清理队列时，帧释放正文引用并清空指针后归池。其他缓冲区继续使用原分段编码。带 ACK 的 Push 保留轮询选连接方式。Writer 与非空原始字节切片组成的双段缓冲区将容器和两个节点合并分配，原始字节仍由调用方提供，发送完成前不能修改。
 
