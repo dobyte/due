@@ -86,6 +86,7 @@ var (
 	ErrInvalidCertFile         = New("invalid cert file")
 	ErrMissingCacheInstance    = New("missing cache instance")
 	ErrMissingEventbusInstance = New("missing eventbus instance")
+	ErrUnsupportedEventbusOp   = New("unsupported eventbus operation")
 	ErrMissingLimiterInstance  = New("missing limiter instance")
 	ErrInvalidLimiterRule      = New("invalid limiter rule")
 	ErrConflictLimiterRule     = New("conflicting limiter rule")

@@ -25,15 +25,16 @@ var _ locate.Locator = &Locator{}
 
 // Locator is a redis locator.
 type Locator struct {
-	err              error
-	opts             *options
-	builtin          bool
-	ctx              context.Context
-	cancel           context.CancelFunc
-	mu               sync.Mutex
-	watchers         sync.Map
-	unbindGateScript *redis.Script
-	unbindNodeScript *redis.Script
+	err       error
+	opts      *options
+	builtin   bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	watchers  sync.Map
+	receivers sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewLocator creates a redis locator.
@@ -52,8 +53,6 @@ func NewLocator(opts ...Option) *Locator {
 		if l.err == nil {
 			l.opts = o
 			l.ctx, l.cancel = context.WithCancel(o.ctx)
-			l.unbindGateScript = redis.NewScript(unbindGateScript)
-			l.unbindNodeScript = redis.NewScript(unbindNodeScript)
 		}
 	}()
 
@@ -139,17 +138,9 @@ func (l *Locator) BindGate(ctx context.Context, uid int64, gid string) error {
 		return l.err
 	}
 
-	key := fmt.Sprintf(userGateKey, l.opts.prefix, uid)
-
-	if err := l.opts.client.Set(ctx, key, gid, redis.KeepTTL).Err(); err != nil {
-		return err
-	}
-
-	if err := l.broadcast(ctx, locate.BindGate, uid, gid); err != nil {
-		log.Errorf("location event broadcast failed: %v", err)
-	}
-
-	return nil
+	return l.update(ctx, bindGateScript, userGateKey, &locate.Event{
+		UID: uid, Type: locate.BindGate, InsKind: cluster.Gate.String(), InsID: gid,
+	}, gid)
 }
 
 // BindNode binds the user to a node.
@@ -160,17 +151,9 @@ func (l *Locator) BindNode(ctx context.Context, uid int64, name, nid string) err
 		return l.err
 	}
 
-	key := fmt.Sprintf(userNodeKey, l.opts.prefix, uid)
-
-	if err := l.opts.client.HSet(ctx, key, name, nid).Err(); err != nil {
-		return err
-	}
-
-	if err := l.broadcast(ctx, locate.BindNode, uid, nid, name); err != nil {
-		log.Errorf("location event broadcast failed: %v", err)
-	}
-
-	return nil
+	return l.update(ctx, bindNodeScript, userNodeKey, &locate.Event{
+		UID: uid, Type: locate.BindNode, InsKind: cluster.Node.String(), InsID: nid, InsName: name,
+	}, name, nid)
 }
 
 // UnbindGate unbinds the user from a gate.
@@ -181,20 +164,9 @@ func (l *Locator) UnbindGate(ctx context.Context, uid int64, gid string) error {
 		return l.err
 	}
 
-	key := fmt.Sprintf(userGateKey, l.opts.prefix, uid)
-
-	rst, err := l.unbindGateScript.Run(ctx, l.opts.client, []string{key}, gid).StringSlice()
-	if err != nil {
-		return err
-	}
-
-	if len(rst) > 0 && rst[0] == "OK" {
-		if err = l.broadcast(ctx, locate.UnbindGate, uid, gid); err != nil {
-			log.Errorf("location event broadcast failed: %v", err)
-		}
-	}
-
-	return nil
+	return l.update(ctx, unbindGateScript, userGateKey, &locate.Event{
+		UID: uid, Type: locate.UnbindGate, InsKind: cluster.Gate.String(), InsID: gid,
+	}, gid)
 }
 
 // UnbindNode unbinds the user from a node.
@@ -205,20 +177,9 @@ func (l *Locator) UnbindNode(ctx context.Context, uid int64, name, nid string) e
 		return l.err
 	}
 
-	key := fmt.Sprintf(userNodeKey, l.opts.prefix, uid)
-
-	rst, err := l.unbindNodeScript.Run(ctx, l.opts.client, []string{key}, name, nid).StringSlice()
-	if err != nil {
-		return err
-	}
-
-	if len(rst) > 0 && rst[0] == "OK" {
-		if err = l.broadcast(ctx, locate.UnbindNode, uid, nid, name); err != nil {
-			log.Errorf("location event broadcast failed: %v", err)
-		}
-	}
-
-	return nil
+	return l.update(ctx, unbindNodeScript, userNodeKey, &locate.Event{
+		UID: uid, Type: locate.UnbindNode, InsKind: cluster.Node.String(), InsID: nid, InsName: name,
+	}, name, nid)
 }
 
 // Close closes the locator.
@@ -229,48 +190,38 @@ func (l *Locator) Close() error {
 		return l.err
 	}
 
-	l.cancel()
-
-	l.watchers.Range(func(key, value any) bool {
-		if wm, ok := value.(*watcherMgr); ok {
-			wm.cancel()
-			wm.wg.Wait()
+	l.closeOnce.Do(func() {
+		l.cancel()
+		// Join any manager still being installed before waiting for receivers.
+		l.mu.Lock()
+		l.mu.Unlock()
+		l.receivers.Wait()
+		l.watchers.Clear()
+		if l.builtin {
+			l.closeErr = l.opts.client.Close()
 		}
-		l.watchers.Delete(key)
-		return true
 	})
-
-	if l.builtin {
-		return l.opts.client.Close()
-	}
-
-	return nil
+	return l.closeErr
 }
 
-// broadcast broadcasts a locate event.
-//
-// It broadcasts a locate event to every listener through redis publish/subscribe and returns an
-// error when broadcasting fails.
-func (l *Locator) broadcast(ctx context.Context, typ locate.EventType, uid int64, insID string, insName ...string) error {
-	evt := &locate.Event{UID: uid, Type: typ, InsID: insID}
-
-	switch typ {
-	case locate.BindGate, locate.UnbindGate:
-		evt.InsKind = cluster.Gate.String()
-	case locate.BindNode, locate.UnbindNode:
-		evt.InsKind = cluster.Node.String()
-	}
-
-	if len(insName) > 0 {
-		evt.InsName = insName[0]
-	}
-
+func (l *Locator) update(ctx context.Context, script *redis.Script, pattern string, evt *locate.Event, values ...any) error {
 	msg, err := marshal(evt)
 	if err != nil {
 		return err
 	}
-
-	return l.opts.client.Publish(ctx, fmt.Sprintf(clusterEventKey, l.opts.prefix, l.opts.db, evt.InsKind), msg).Err()
+	var (
+		key     = fmt.Sprintf(pattern, l.opts.prefix, evt.UID)
+		channel = fmt.Sprintf(clusterEventKey, l.opts.prefix, l.opts.db, evt.InsKind)
+		args    = append([]any{channel, msg}, values...)
+	)
+	warning, err := script.Run(ctx, l.opts.client, []string{key}, args...).Text()
+	if err != nil {
+		return err
+	}
+	if warning != "" {
+		log.Errorf("location event broadcast failed: %s", warning)
+	}
+	return nil
 }
 
 // Watch watches changes of user locations.
@@ -281,48 +232,59 @@ func (l *Locator) Watch(ctx context.Context, kinds ...string) (locate.Watcher, e
 		return nil, l.err
 	}
 
-	mgr, err := l.doBuildWatcherMgr(kinds...)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	return mgr.fork()
-}
-
-// doBuildWatcherMgr builds a locate watch manager.
-//
-// It reuses the watch manager of the same combination of instance kinds and creates a new one when
-// none exists.
-//
-// It returns the locate watch manager and an error when building fails.
-func (l *Locator) doBuildWatcherMgr(kinds ...string) (*watcherMgr, error) {
-	key := toUniqueKey(kinds...)
-
-	v, ok := l.watchers.Load(key)
-	if ok {
-		return v.(*watcherMgr), nil
+	if len(kinds) == 0 {
+		return nil, errors.ErrInvalidArgument
 	}
-
+	var (
+		w     *watcher
+		ready <-chan struct{}
+		key   = toUniqueKey(kinds...)
+	)
+	// Install the first consumer before receiving anything. Never hold
+	// the locator lock across a dial or a subscription acknowledgement.
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if v, ok = l.watchers.Load(key); ok {
-		return v.(*watcherMgr), nil
-	}
-
-	mgr, err := newWatcherMgr(l, key, kinds...)
-	if err != nil {
-		return nil, err
-	}
-
-	l.watchers.Store(key, mgr)
-
-	// Handle the race where the receiving goroutine has already stopped because the reconnect
-	// failed completely before Store.
-	if mgr.stopped.Load() {
-		l.watchers.Delete(key)
+	if l.ctx.Err() != nil {
+		l.mu.Unlock()
 		return nil, errors.ErrWatcherStopped
 	}
+	for {
+		value, ok := l.watchers.Load(key)
+		if !ok {
+			mgr := newWatcherMgr(l, key, kinds...)
+			w, ready = mgr.fork()
+			l.watchers.Store(key, mgr)
+			l.receivers.Go(mgr.watch)
+			break
+		}
+		mgr := value.(*watcherMgr)
+		if w, ready = mgr.fork(); w != nil {
+			break
+		}
+		l.watchers.CompareAndDelete(key, mgr)
+	}
+	l.mu.Unlock()
 
-	return mgr, nil
+	ctx, cancel := context.WithTimeout(ctx, subscribeTimeout)
+	defer cancel()
+	select {
+	case <-ready:
+	case <-w.ctx.Done():
+	case <-ctx.Done():
+	}
+	if err := ctx.Err(); err != nil {
+		_ = w.Stop()
+		return nil, err
+	}
+	if w.ctx.Err() != nil {
+		_ = w.Stop()
+		return nil, errors.ErrWatcherStopped
+	}
+	if err := w.watcherMgr.initialErr; err != nil {
+		_ = w.Stop()
+		return nil, err
+	}
+	return w, nil
 }

@@ -14,14 +14,19 @@ import (
 )
 
 const (
-	getIPReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B64
-	getIPResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes + def.B128
+	getIPReqBytes = def.MinFrameSize + def.B8 + def.B64
+	getIPResBytes = def.MinFrameSize + def.CodeBytes + def.B128
 )
 
 // EncodeGetIPReq encodes a get-IP request.
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {session kind + target}
 func EncodeGetIPReq(seq uint64, kind cluster.Session, target int64) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeGetIPReqFrame(seq, kind, target))
+}
+
+// EncodeGetIPReqFrame encodes a complete single-segment frame for direct writes.
+func EncodeGetIPReqFrame(seq uint64, kind cluster.Session, target int64) *buffer.Writer {
 	writer := buffer.MallocWriter(getIPReqBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(getIPReqBytes-def.SizeBytes))
 	writer.WriteUint8s(def.DataBit)
@@ -30,7 +35,7 @@ func EncodeGetIPReq(seq uint64, kind cluster.Session, target int64) *buffer.Noco
 	writer.WriteUint8s(uint8(kind))
 	writer.WriteInt64s(binary.BigEndian, target)
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeGetIPReq decodes a get-IP request.
@@ -56,11 +61,17 @@ func DecodeGetIPReq(buf buffer.Buffer) (kind cluster.Session, target int64, err 
 // The IP is encoded as 4 bytes for IPv4 and 16 bytes for IPv6, and omitted when the address is
 // absent or cannot be parsed.
 func EncodeGetIPRes(seq uint64, code uint16, ip string) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeGetIPResFrame(seq, code, ip))
+}
+
+// EncodeGetIPResFrame encodes a complete single-segment frame for direct writes.
+func EncodeGetIPResFrame(seq uint64, code uint16, ip string) *buffer.Writer {
 	var (
-		size    = getIPResBytes - def.SizeBytes
+		writer  *buffer.Writer
 		ipBytes int
 		ip4     [4]byte
 		ip16    [16]byte
+		size    = getIPResBytes - def.SizeBytes
 	)
 
 	if code == codes.OK && ip != "" {
@@ -77,7 +88,7 @@ func EncodeGetIPRes(seq uint64, code uint16, ip string) *buffer.NocopyBuffer {
 
 	size -= def.B128 - ipBytes
 
-	writer := buffer.MallocWriter(getIPResBytes)
+	writer = buffer.MallocWriter(getIPResBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(size))
 	writer.WriteUint8s(def.DataBit)
 	writer.WriteUint8s(route.GetIP)
@@ -91,7 +102,7 @@ func EncodeGetIPRes(seq uint64, code uint16, ip string) *buffer.NocopyBuffer {
 		writer.WriteBytes(ip16[:]...)
 	}
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeGetIPRes decodes a get-IP response.

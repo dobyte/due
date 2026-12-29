@@ -21,23 +21,24 @@ const (
 )
 
 const (
-	defaultModeKey        = "etc.config.nacos.mode"
-	defaultUrlsKey        = "etc.config.nacos.urls"
-	defaultClusterNameKey = "etc.config.nacos.clusterName"
-	defaultGroupNameKey   = "etc.config.nacos.groupName"
-	defaultFilesKey       = "etc.config.nacos.files"
-	defaultTimeoutKey     = "etc.config.nacos.timeout"
-	defaultNamespaceIdKey = "etc.config.nacos.namespaceId"
-	defaultEndpointKey    = "etc.config.nacos.endpoint"
-	defaultRegionIdKey    = "etc.config.nacos.regionId"
-	defaultAccessKeyKey   = "etc.config.nacos.accessKey"
-	defaultSecretKeyKey   = "etc.config.nacos.secretKey"
-	defaultOpenKMSKey     = "etc.config.nacos.openKMS"
-	defaultCacheDirKey    = "etc.config.nacos.cacheDir"
-	defaultUsernameKey    = "etc.config.nacos.username"
-	defaultPasswordKey    = "etc.config.nacos.password"
-	defaultLogDirKey      = "etc.config.nacos.logDir"
-	defaultLogLevelKey    = "etc.config.nacos.logLevel"
+	defaultModeKey          = "etc.config.nacos.mode"
+	defaultUrlsKey          = "etc.config.nacos.urls"
+	defaultClusterNameKey   = "etc.config.nacos.clusterName"
+	defaultGroupNameKey     = "etc.config.nacos.groupName"
+	defaultFilesKey         = "etc.config.nacos.files"
+	defaultTimeoutKey       = "etc.config.nacos.timeout"
+	defaultNamespaceIdKey   = "etc.config.nacos.namespaceId"
+	defaultEndpointKey      = "etc.config.nacos.endpoint"
+	defaultRegionIdKey      = "etc.config.nacos.regionId"
+	defaultAccessKeyKey     = "etc.config.nacos.accessKey"
+	defaultSecretKeyKey     = "etc.config.nacos.secretKey"
+	defaultOpenKMSKey       = "etc.config.nacos.openKMS"
+	defaultAllowSnapshotKey = "etc.config.nacos.allowSnapshot"
+	defaultCacheDirKey      = "etc.config.nacos.cacheDir"
+	defaultUsernameKey      = "etc.config.nacos.username"
+	defaultPasswordKey      = "etc.config.nacos.password"
+	defaultLogDirKey        = "etc.config.nacos.logDir"
+	defaultLogLevelKey      = "etc.config.nacos.logLevel"
 )
 
 // Option is a config option.
@@ -65,10 +66,7 @@ type options struct {
 	// Group name, defaulting to DEFAULT_GROUP.
 	groupName string
 
-	// List of dataIds to load and listen to, defaulting to empty. When empty, every
-	// configuration under the group is loaded and listened to. An entry without "*" is an
-	// exact dataId; an entry containing "*" is a pattern where "*" matches any sequence of
-	// characters. An explicit load or store of a file outside this list is rejected.
+	// Selected dataIds in the group. An empty list selects nothing.
 	files []string
 
 	// Timeout for requests to the Nacos server, defaulting to 3 seconds.
@@ -96,7 +94,8 @@ type options struct {
 	openKMS bool
 
 	// Directory caching service information, defaulting to ./run/nacos/config/cache.
-	cacheDir string
+	cacheDir      string
+	allowSnapshot bool
 
 	// Username for Nacos server API authentication, defaulting to empty.
 	username string
@@ -114,24 +113,25 @@ type options struct {
 // defaultOptions returns the default config options.
 func defaultOptions() *options {
 	return &options{
-		ctx:         context.Background(),
-		mode:        config.Mode(etc.Get(defaultModeKey, defaultMode).String()),
-		urls:        etc.Get(defaultUrlsKey, []string{defaultUrl}).Strings(),
-		clusterName: etc.Get(defaultClusterNameKey, defaultClusterName).String(),
-		groupName:   etc.Get(defaultGroupNameKey, defaultGroupName).String(),
-		files:       etc.Get(defaultFilesKey, []string{}).Strings(),
-		timeout:     etc.Get(defaultTimeoutKey, defaultTimeout).Duration(),
-		namespaceId: etc.Get(defaultNamespaceIdKey).String(),
-		endpoint:    etc.Get(defaultEndpointKey).String(),
-		regionId:    etc.Get(defaultRegionIdKey).String(),
-		accessKey:   etc.Get(defaultAccessKeyKey).String(),
-		secretKey:   etc.Get(defaultSecretKeyKey).String(),
-		openKMS:     etc.Get(defaultOpenKMSKey).Bool(),
-		cacheDir:    etc.Get(defaultCacheDirKey, defaultCacheDir).String(),
-		username:    etc.Get(defaultUsernameKey).String(),
-		password:    etc.Get(defaultPasswordKey).String(),
-		logDir:      etc.Get(defaultLogDirKey, defaultLogDir).String(),
-		logLevel:    etc.Get(defaultLogLevelKey, defaultLogLevel).String(),
+		ctx:           context.Background(),
+		mode:          config.Mode(etc.Get(defaultModeKey, defaultMode).String()),
+		urls:          etc.Get(defaultUrlsKey, []string{defaultUrl}).Strings(),
+		clusterName:   etc.Get(defaultClusterNameKey, defaultClusterName).String(),
+		groupName:     etc.Get(defaultGroupNameKey, defaultGroupName).String(),
+		files:         etc.Get(defaultFilesKey, []string{}).Strings(),
+		timeout:       etc.Get(defaultTimeoutKey, defaultTimeout).Duration(),
+		namespaceId:   etc.Get(defaultNamespaceIdKey).String(),
+		endpoint:      etc.Get(defaultEndpointKey).String(),
+		regionId:      etc.Get(defaultRegionIdKey).String(),
+		accessKey:     etc.Get(defaultAccessKeyKey).String(),
+		secretKey:     etc.Get(defaultSecretKeyKey).String(),
+		openKMS:       etc.Get(defaultOpenKMSKey).Bool(),
+		allowSnapshot: etc.Get(defaultAllowSnapshotKey, false).Bool(),
+		cacheDir:      etc.Get(defaultCacheDirKey, defaultCacheDir).String(),
+		username:      etc.Get(defaultUsernameKey).String(),
+		password:      etc.Get(defaultPasswordKey).String(),
+		logDir:        etc.Get(defaultLogDirKey, defaultLogDir).String(),
+		logLevel:      etc.Get(defaultLogLevelKey, defaultLogLevel).String(),
 	}
 }
 
@@ -165,19 +165,16 @@ func WithGroupName(groupName string) Option {
 	return func(o *options) { o.groupName = groupName }
 }
 
-// WithFiles sets the list of dataIds to load and listen to. When it is empty,
-// every configuration under the group is loaded and listened to.
+// WithFiles selects dataIds in the group for loading, storing and watching.
+// The default list is empty. WithFiles() clears any configured list, selecting
+// no files. Use WithFiles("*") to select all files.
 //
-// An entry is an exact dataId unless it contains "*", in which case it is a
-// pattern where "*" matches any sequence of characters and every other character
-// is literal; only "*" is supported as a wildcard. When the list is not empty, an
-// explicit load or store of a file outside the list is rejected.
+// Entries match literally except for "*", which matches any sequence of characters,
+// including path separators. Empty and duplicate entries are ignored.
+// Explicit loads and stores of files outside the selection are rejected.
 //
-// Exact entries are fetched individually, so the group export shortcut and the
-// md5-based content cache do not apply to them. A list containing a pattern
-// searches the group at start and at every refresh interval, narrowed by the
-// server-side blur pattern of each entry, and only the content of matching items
-// is loaded. Empty and duplicate entries are ignored.
+// Exact lists use point reads. Patterns use group searches and local filtering.
+// Only WithFiles("*") allows a full group export on the first load.
 func WithFiles(files ...string) Option {
 	return func(o *options) { o.files = files }
 }
@@ -240,4 +237,10 @@ func WithLogDir(logDir string) Option {
 // WithLogLevel sets the log output level.
 func WithLogLevel(logLevel string) Option {
 	return func(o *options) { o.logLevel = logLevel }
+}
+
+// WithAllowSnapshot permits the built-in SDK to fall back to its local snapshot
+// on remote read failure. External clients own their own fallback policy.
+func WithAllowSnapshot(allow bool) Option {
+	return func(o *options) { o.allowSnapshot = allow }
 }

@@ -16,7 +16,7 @@ func NewSource(opts ...Option) config.Source {
 		opt(o)
 	}
 
-	if o.path == "" {
+	if o.path == "" && len(o.files) > 0 {
 		log.Warnf("no config file path specified, loading the config will fail")
 	}
 

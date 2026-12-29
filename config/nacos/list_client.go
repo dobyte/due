@@ -44,29 +44,50 @@ const reLoginWindowSeconds = 60
 // error page is not carried around in memory and logs.
 const maxErrorBodyLength = 512
 
+const (
+	apiCooldown      = time.Minute
+	maxDownloadBytes = 32 << 20
+	maxEntryBytes    = 8 << 20
+	maxExpandedBytes = 64 << 20
+	maxExportEntries = 10000
+)
+
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("Nacos response exceeds size limit")
+	}
+	return data, nil
+}
+
 // listClient decorates a config client so that SearchConfig lists configurations through the Nacos
 // v3 admin API. Every other method is delegated to the wrapped client.
 //
 // The v3 admin API is not available on Nacos servers earlier than 3.0, and an account may lack the
-// permission to use it. When a list request reports such a permanent failure, the client falls back
-// to the wrapped SearchConfig and disables the v3 path for the rest of its lifetime.
+// permission to use it. When a list request reports such a failure, the client falls back
+// to the wrapped SearchConfig and temporarily backs off that endpoint.
 type listClient struct {
 	config_client.IConfigClient
-	servers      []constant.ServerConfig // Server address list used by the list requests
-	tenant       string                  // Namespace id
-	username     string                  // Nacos account username for v3 admin auth
-	password     string                  // Nacos account password for v3 admin auth
-	timeout      uint64                  // Request timeout in milliseconds
-	agent        http_agent.IHttpAgent   // HTTP agent shared by the list requests
-	accessToken  atomic.Value            // Cached access token (string), set by login
-	tokenTtl     int64                   // Token lifetime in seconds, 0 when unknown
-	lastRefresh  int64                   // Unix timestamp of the last successful login
-	lastAttempt  int64                   // Unix timestamp of the last login attempt, successful or not
-	reLoginFlag  atomic.Bool             // Whether the next login must bypass the ttl window
-	loginMu      sync.Mutex              // Serializes concurrent login attempts
-	disabled     atomic.Bool             // Whether the v3 path is permanently unavailable
-	warnOnce     sync.Once               // Ensures the unavailable warning is logged once
-	fallbackOnce sync.Once               // Ensures the transient failure warning is logged once
+	servers       []constant.ServerConfig // Server address list used by the list requests
+	tenant        string                  // Namespace id
+	username      string                  // Nacos account username for v3 admin auth
+	password      string                  // Nacos account password for v3 admin auth
+	timeout       uint64                  // Request timeout in milliseconds
+	agent         http_agent.IHttpAgent   // HTTP agent shared by the list requests
+	accessToken   atomic.Value            // Cached access token (string), set by login
+	tokenTtl      int64                   // Token lifetime in seconds, 0 when unknown
+	lastRefresh   int64                   // Unix timestamp of the last successful login
+	lastFailure   time.Time               // Completion time of the last failed login
+	loginErr      error
+	reLoginFlag   atomic.Bool  // Whether the next login must bypass the ttl window
+	loginMu       sync.Mutex   // Serializes concurrent login attempts
+	listRetryAt   atomic.Int64 // Unix nanoseconds, independent of export support
+	exportRetryAt atomic.Int64
+	warnOnce      sync.Once // Ensures the unavailable warning is logged once
+	fallbackOnce  sync.Once // Ensures the transient failure warning is logged once
 }
 
 // NewListConfigClient wraps client so that SearchConfig lists configurations through the Nacos v3
@@ -80,7 +101,7 @@ type listClient struct {
 //
 // The caller owns the returned client and must call CloseClient when it is no longer needed. The
 // wrapper starts no goroutine of its own: the access token is refreshed lazily when a list request
-// is rejected.
+// is rejected or the token approaches expiry.
 func NewListConfigClient(client config_client.IConfigClient, opts ...Option) config_client.IConfigClient {
 	if client == nil {
 		return nil
@@ -144,7 +165,7 @@ func newListConfigClient(client config_client.IConfigClient, o *options) config_
 // SearchConfig lists configurations through the v3 admin API. It falls back to the wrapped client
 // when the API is unsupported by the server or when the caller asks for an accurate search.
 func (c *listClient) SearchConfig(param vo.SearchConfigParam) (*model.ConfigPage, error) {
-	if c.disabled.Load() || (param.Search != "" && param.Search != "blur") {
+	if time.Now().UnixNano() < c.listRetryAt.Load() || (param.Search != "" && param.Search != "blur") {
 		return c.IConfigClient.SearchConfig(param)
 	}
 
@@ -161,9 +182,6 @@ func (c *listClient) SearchConfig(param vo.SearchConfigParam) (*model.ConfigPage
 
 		// The cached access token may have expired; refresh it once and retry.
 		c.invalidateToken()
-		if loginErr := c.login(); loginErr != nil {
-			log.Warnf("nacos v3 login failed after auth rejection: %v", loginErr)
-		}
 		page, err = c.list(param)
 	}
 	if err == nil {
@@ -171,7 +189,7 @@ func (c *listClient) SearchConfig(param vo.SearchConfigParam) (*model.ConfigPage
 	}
 
 	if isListUnavailable(err) {
-		c.disabled.Store(true)
+		c.listRetryAt.Store(time.Now().Add(apiCooldown).UnixNano())
 		c.warnOnce.Do(func() {
 			log.Warnf("nacos v3 config list is unavailable, falling back to the config client search: %v", err)
 		})
@@ -198,30 +216,23 @@ func (c *listClient) login() error {
 	c.loginMu.Lock()
 	defer c.loginMu.Unlock()
 
-	now := time.Now().Unix()
-
-	switch {
-	case c.reLoginFlag.Load():
-		// The token was rejected, so the ttl window does not apply. A successful login within the
-		// window still means the token is fresh, keeping the previous rate limit for retries.
-		if c.lastRefresh > 0 && now-c.lastRefresh < reLoginWindowSeconds {
-			return nil
-		}
-	case c.accessToken.Load() != nil && c.tokenTtl > 0:
-		// Refresh two windows before expiration to keep the token valid.
-		refreshAt := c.lastRefresh + c.tokenTtl - 2*(c.tokenTtl/10)
-		if now < refreshAt {
-			return nil
-		}
-	case c.lastAttempt > 0 && now-c.lastAttempt < reLoginWindowSeconds:
-		// The previous attempt failed; wait for the backoff window before probing the endpoint
-		// again so that every request does not pay for a full round of login timeouts.
-		return nil
+	if c.loginErr != nil && time.Since(c.lastFailure) < reLoginWindowSeconds*time.Second {
+		return c.loginErr
 	}
 
-	c.lastAttempt = now
-
-	var lastErr error
+	var (
+		lastErr error
+		now     = time.Now().Unix()
+	)
+	if c.accessToken.Load() != nil {
+		if c.reLoginFlag.Load() {
+			if now-c.lastRefresh < reLoginWindowSeconds {
+				return nil
+			}
+		} else if c.tokenTtl <= 0 || now < c.lastRefresh+c.tokenTtl-2*(c.tokenTtl/10) {
+			return nil
+		}
+	}
 
 	for _, server := range c.servers {
 		token, ttl, err := c.loginAt(server)
@@ -232,7 +243,8 @@ func (c *listClient) login() error {
 
 		c.accessToken.Store(token)
 		c.tokenTtl = ttl
-		c.lastRefresh = now
+		c.lastRefresh = time.Now().Unix()
+		c.loginErr = nil
 		c.reLoginFlag.Store(false)
 		return nil
 	}
@@ -241,6 +253,8 @@ func (c *listClient) login() error {
 		lastErr = errors.New("nacos v3 login failed: no server available")
 	}
 
+	c.lastFailure = time.Now()
+	c.loginErr = lastErr
 	return lastErr
 }
 
@@ -281,7 +295,7 @@ func (c *listClient) loginAt(server constant.ServerConfig) (token string, ttl in
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readLimited(resp.Body, 1<<20)
 	if err != nil {
 		return "", 0, err
 	}
@@ -318,10 +332,6 @@ func truncateBody(body []byte) string {
 // getAccessToken returns the cached access token, logging in if it is missing or expired. It
 // returns an empty string when no credentials are configured.
 func (c *listClient) getAccessToken() (string, error) {
-	if v := c.accessToken.Load(); v != nil {
-		return v.(string), nil
-	}
-
 	if err := c.login(); err != nil {
 		return "", err
 	}
@@ -340,9 +350,9 @@ func (c *listClient) invalidateToken() {
 
 // Export exports the content of every configuration under group as a map keyed by dataId.
 // The v3 admin export endpoint returns a ZIP archive whose entries are named as group/dataId.
-// Export returns nil when the v3 admin API is permanently unavailable.
+// Export returns nil during the export endpoint cooldown.
 func (c *listClient) Export(group string) (map[string]string, error) {
-	if c.disabled.Load() {
+	if time.Now().UnixNano() < c.exportRetryAt.Load() {
 		return nil, nil
 	}
 
@@ -361,14 +371,11 @@ func (c *listClient) Export(group string) (map[string]string, error) {
 		}
 
 		c.invalidateToken()
-		if loginErr := c.login(); loginErr != nil {
-			log.Warnf("nacos v3 login failed after auth rejection: %v", loginErr)
-		}
 		raw, err = c.doGet(configExportPath, params)
 	}
 	if err != nil {
 		if isListUnavailable(err) {
-			c.disabled.Store(true)
+			c.exportRetryAt.Store(time.Now().Add(apiCooldown).UnixNano())
 			c.warnOnce.Do(func() {
 				log.Warnf("nacos v3 config export is unavailable, falling back to per-config fetch: %v", err)
 			})
@@ -383,7 +390,11 @@ func (c *listClient) Export(group string) (map[string]string, error) {
 // the body of the first successful response. The cached access token is injected once, so that a
 // login attempt is not repeated for every server.
 func (c *listClient) doGet(path string, params map[string]string) ([]byte, error) {
-	if token, err := c.getAccessToken(); err == nil && token != "" {
+	token, err := c.getAccessToken()
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
 		params[constant.KEY_ACCESS_TOKEN] = token
 	}
 
@@ -413,7 +424,7 @@ func (c *listClient) get(server constant.ServerConfig, path string, params map[s
 		return nil, err
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readLimited(resp.Body, maxDownloadBytes)
 	resp.Body.Close()
 	if err != nil {
 		return nil, err
@@ -435,8 +446,14 @@ func parseExport(data []byte, group string) (map[string]string, error) {
 		return nil, err
 	}
 
-	result := make(map[string]string, len(zr.File))
-	prefix := group + "/"
+	if len(zr.File) > maxExportEntries {
+		return nil, errors.New("too many Nacos export entries")
+	}
+	var (
+		remaining = int64(maxExpandedBytes)
+		result    = make(map[string]string, len(zr.File))
+		prefix    = group + "/"
+	)
 
 	for _, f := range zr.File {
 		// Skip directory entries and empty files, whose content cannot be distinguished from a
@@ -453,17 +470,22 @@ func parseExport(data []byte, group string) (map[string]string, error) {
 			continue
 		}
 
+		limit := min(remaining, int64(maxEntryBytes))
+		if f.UncompressedSize64 > uint64(limit) {
+			return nil, errors.New("Nacos export exceeds expanded size limit")
+		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, err
 		}
 
-		content, err := io.ReadAll(rc)
+		content, err := readLimited(rc, limit)
 		rc.Close()
 		if err != nil {
 			return nil, err
 		}
 
+		remaining -= int64(len(content))
 		result[name] = string(content)
 	}
 
@@ -518,6 +540,9 @@ func parseConfigList(raw []byte) (*model.ConfigPage, error) {
 		return nil, &listError{code: result.Code, message: result.Message}
 	}
 
+	if result.Data.PageItems == nil {
+		return nil, errors.New("missing Nacos config list items")
+	}
 	page := &model.ConfigPage{
 		TotalCount:     result.Data.TotalCount,
 		PageNumber:     result.Data.PageNumber,
@@ -573,7 +598,7 @@ func isListUnavailable(err error) bool {
 // isUnavailableCode reports whether the HTTP status code means the v3 list endpoint cannot be used
 // by this deployment. A 401 is not included: it may be caused by an expired token or a temporarily
 // unavailable login endpoint, so the v3 path keeps retrying with the login backoff instead of being
-// disabled for the rest of the process lifetime.
+// subject to the unavailable endpoint cooldown.
 func isUnavailableCode(code string) bool {
 	switch code {
 	case "400", "403", "404", "405":

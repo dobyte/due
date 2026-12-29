@@ -24,6 +24,7 @@ type ServerConn struct {
 	rw                sync.RWMutex                // Lock
 	ctx               context.Context             // Context
 	cancel            context.CancelFunc          // Cancel function
+	closed            chan struct{}               // Closed after both workers and queue cleanup finish
 	wg1               *sync.WaitGroup             // Read wait group
 	wg2               *sync.WaitGroup             // Write wait group
 	conn              *net.TCPConn                // Underlying connection
@@ -47,17 +48,28 @@ func newServerConn(svr *Server, conn *net.TCPConn) *ServerConn {
 	c.state.Store(connOpened)
 	c.lastHeartbeatTime.Store(time.Now().UnixNano())
 	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.closed = make(chan struct{})
 	c.queue = queue.NewQueue[buffer.Buffer](int32(max(128, c.svr.opts.WriteQueueSize)), c.svr.opts.WriteTimeout)
 	c.wg1 = &sync.WaitGroup{}
 	c.wg2 = &sync.WaitGroup{}
+	// Publish before either goroutine can remove the connection. forceClose
+	// takes the same lock before waiting for the two workers.
+	c.rw.Lock()
+	svr.conns.Store(conn, c)
+	c.wg2.Go(func() { c.write(conn) })
 	c.wg1.Go(func() { c.read(conn) })
-	c.wg2.Go(func() { c.write(c.conn) })
+	c.rw.Unlock()
 
 	return c
 }
 
 // Push pushes a message to the connection.
 func (c *ServerConn) Push(buf *buffer.NocopyBuffer) error {
+	return c.PushFrame(buf)
+}
+
+// PushFrame takes ownership of a complete frame, including on failure.
+func (c *ServerConn) PushFrame(buf buffer.Buffer) error {
 	c.rw.RLock()
 
 	if err := c.checkState(); err != nil {
@@ -68,7 +80,7 @@ func (c *ServerConn) Push(buf *buffer.NocopyBuffer) error {
 		return err
 	}
 
-	if err := c.queue.Write(buf); err != nil {
+	if err := c.enqueue(buf); err != nil {
 		c.rw.RUnlock()
 
 		buf.Release()
@@ -79,6 +91,12 @@ func (c *ServerConn) Push(buf *buffer.NocopyBuffer) error {
 	c.rw.RUnlock()
 
 	return nil
+}
+
+// enqueue runs under rw. Cancellation must unblock the sender before
+// forceClose can take the exclusive lock and close the queue.
+func (c *ServerConn) enqueue(buf buffer.Buffer) error {
+	return c.queue.WriteContext(c.ctx, buf, nil)
 }
 
 // HandshakeInfo returns the instance kind and instance ID negotiated during the handshake.
@@ -154,10 +172,7 @@ func (c *ServerConn) read(conn *net.TCPConn) {
 	}
 }
 
-// write writes queued messages to the connection.
-//
-// It also checks for heartbeat timeouts at a fixed interval and triggers a forced close on
-// timeout.
+// write writes queued messages to the socket captured during registration.
 func (c *ServerConn) write(conn *net.TCPConn) {
 	for {
 		if c.ctx.Err() != nil {
@@ -177,10 +192,7 @@ func (c *ServerConn) write(conn *net.TCPConn) {
 	}
 }
 
-// doBatchWrite writes messages in batches.
-//
-// It takes tasks from the write queue in batches and sends the collected bytes through a single
-// net.Buffers.WriteTo call to reduce the number of system calls.
+// doBatchWrite drains a batch in queue order and writes its segments together.
 func (c *ServerConn) doBatchWrite(conn net.Conn, first buffer.Buffer) {
 	closeSig := first.Len() == 0
 
@@ -205,13 +217,14 @@ func (c *ServerConn) doBatchWrite(conn net.Conn, first buffer.Buffer) {
 
 			closeSig = buf.Len() == 0
 
-			c.queue.Done(closeSig)
-
+			// A graceful close may interrupt socket I/O once acknowledged.
+			// Acknowledge the marker only after writing its preceding data.
 			if closeSig {
 				buf.Release()
 				goto OVER
 			}
 
+			c.queue.Done(false)
 			c.dueBuffers = append(c.dueBuffers, buf)
 		default:
 			goto OVER
@@ -219,15 +232,7 @@ func (c *ServerConn) doBatchWrite(conn net.Conn, first buffer.Buffer) {
 	}
 
 OVER:
-	c.netBuffers = c.netBuffers[:0]
-
-	for _, buf := range c.dueBuffers {
-		buf.VisitBytes(func(bytes []byte) bool {
-			c.netBuffers = append(c.netBuffers, bytes)
-			return true
-		})
-	}
-
+	collectBatch(&c.netBuffers, c.dueBuffers)
 	if len(c.netBuffers) > 0 {
 		if timeout := c.svr.opts.WriteTimeout; timeout > 0 {
 			now := time.Now()
@@ -239,7 +244,7 @@ OVER:
 			}
 		}
 
-		if _, err := c.netBuffers.WriteTo(conn); err != nil {
+		if err := writeBatch(&c.netBuffers, conn); err != nil {
 			if !errors.Is(err, net.ErrClosed) {
 				log.Errorf("write message error: %v", err)
 				taskpool.Add(func() { c.forceClose() })
@@ -247,12 +252,14 @@ OVER:
 		}
 	}
 
-	for _, buf := range c.dueBuffers {
+	for i, buf := range c.dueBuffers {
 		buf.Release()
+		c.dueBuffers[i] = nil
 	}
-
-	c.netBuffers = c.netBuffers[:0]
 	c.dueBuffers = c.dueBuffers[:0]
+	if closeSig {
+		c.queue.Done(true)
+	}
 }
 
 // checkHeartbeat force-closes the connection when its heartbeat has timed out at time t.
@@ -301,7 +308,7 @@ func (c *ServerConn) graceClose() error {
 		return errors.ErrConnectionClosed
 	}
 
-	err := c.queue.Write(buffer.NewBytes(nil))
+	err := c.enqueue(buffer.NewBytes(nil))
 
 	c.rw.RUnlock()
 
@@ -317,6 +324,9 @@ func (c *ServerConn) graceClose() error {
 // It switches the state to closed and closes the connection without waiting for the write queue to
 // drain. It reports [errors.ErrConnectionClosed] when the connection is already closed.
 func (c *ServerConn) forceClose() error {
+	if c.cancel != nil {
+		c.cancel()
+	}
 	c.rw.Lock()
 
 	if c.state.Swap(connClosed) == connClosed {
@@ -329,14 +339,17 @@ func (c *ServerConn) forceClose() error {
 		return errors.ErrConnectionClosed
 	}
 
-	c.cancel()
-	conn := c.conn
+	var (
+		err  error
+		conn = c.conn
+		key  = c.key
+	)
 	c.conn = nil
-	key := c.key
 	c.rw.Unlock()
 
-	// The queue is not closed yet, so the write goroutine can only exit through ctx and no longer
-	// drains the remaining messages.
+	// Canceling the context cannot wake a socket write. Interrupt I/O first,
+	// then let the writer release its current batch before caching the rest.
+	err = conn.Close()
 	c.wg2.Wait()
 
 	// Close the queue so that a replaying range loop terminates after reading the remaining
@@ -345,12 +358,13 @@ func (c *ServerConn) forceClose() error {
 
 	if key != "" {
 		c.svr.doCacheQueue(key, c.queue)
+	} else {
+		c.queue.Clean(func(buf buffer.Buffer) { buf.Release() })
 	}
-
-	err := conn.Close()
 
 	c.wg1.Wait()
 	c.svr.deleteConn(conn)
+	close(c.closed)
 
 	return err
 }
@@ -387,7 +401,7 @@ func (c *ServerConn) doHandshake(seq uint64, buf buffer.Buffer) error {
 		}
 	}
 
-	if err := c.queue.Write(buf); err != nil {
+	if err := c.enqueue(buf); err != nil {
 		buf.Release()
 		return err
 	}
@@ -397,7 +411,7 @@ func (c *ServerConn) doHandshake(seq uint64, buf buffer.Buffer) error {
 
 	if queue, ok := c.svr.doLoadQueue(c.key); ok {
 		for buf = range queue.Read() {
-			if err := c.queue.Write(buf); err != nil {
+			if err := c.enqueue(buf); err != nil {
 				buf.Release()
 				log.Warnf("write cache message failed: %v", err)
 			}

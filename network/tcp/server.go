@@ -14,6 +14,7 @@ import (
 )
 
 type server struct {
+	writes            writeCounters
 	opts              *serverOptions            // Options
 	mu                sync.Mutex                // Lock
 	listener          net.Listener              // Listener

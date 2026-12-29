@@ -12,6 +12,7 @@
 package queue
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,6 +74,95 @@ func (q *Queue[T]) Write(t T, block ...bool) (err error) {
 	}
 
 	return
+}
+
+// TryWrite transfers t only if it can be queued immediately. A busy lock or
+// full queue returns false, nil. The caller retains t on every false result.
+func (q *Queue[T]) TryWrite(t T) (bool, error) {
+	if q.rw != nil {
+		if !q.rw.TryRLock() {
+			return false, nil
+		}
+		ok, err := q.tryWrite(t)
+		q.rw.RUnlock()
+		return ok, err
+	}
+	return q.tryWrite(t)
+}
+
+func (q *Queue[T]) tryWrite(t T) (bool, error) {
+	switch q.state.Load() {
+	case Hanged:
+		return false, errors.ErrQueueHanged
+	case Closed:
+		return false, errors.ErrQueueClosed
+	}
+	select {
+	case q.ch <- t:
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+// WriteContext writes t with the configured timeout. A canceled context aborts
+// a pending send. Closing stop interrupts blocked producers with ErrQueueClosed
+// before the owner acquires the exclusive lock to close the queue. Pass nil for
+// stop when only context cancellation is needed. A successful send transfers
+// ownership even if cancellation happens concurrently.
+func (q *Queue[T]) WriteContext(ctx context.Context, t T, stop <-chan struct{}) error {
+	if q.rw == nil {
+		return q.writeContext(ctx, t, stop)
+	}
+	q.rw.RLock()
+	err := q.writeContext(ctx, t, stop)
+	q.rw.RUnlock()
+	return err
+}
+
+func (q *Queue[T]) writeContext(ctx context.Context, t T, stop <-chan struct{}) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch q.state.Load() {
+	case Hanged:
+		return errors.ErrQueueHanged
+	case Closed:
+		return errors.ErrQueueClosed
+	}
+
+	select {
+	case <-stop:
+		return errors.ErrQueueClosed
+	default:
+	}
+	// Keep the uncontended path free of timers and context Done allocations.
+	select {
+	case q.ch <- t:
+		return nil
+	default:
+	}
+
+	return q.waitWrite(ctx, t, stop)
+}
+
+func (q *Queue[T]) waitWrite(ctx context.Context, t T, stop <-chan struct{}) error {
+	var timeout <-chan time.Time
+	if q.timeout > 0 {
+		timer := time.NewTimer(q.timeout)
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-stop:
+		return errors.ErrQueueClosed
+	case <-timeout:
+		return errors.ErrWriteTimeout
+	case q.ch <- t:
+		return nil
+	}
 }
 
 // write writes t to the queue. For a non-blocking write when the queue is full, it waits for the

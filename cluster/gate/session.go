@@ -1,7 +1,7 @@
 package gate
 
 import (
-	"context"
+	"fmt"
 	"hash/maphash"
 	"net"
 	"sync"
@@ -118,15 +118,15 @@ type channelShard struct {
 // read by publish. Every change invalidates the snapshot; it is rebuilt lazily on the next publish.
 type channelSubscribers struct {
 	mu       sync.Mutex
-	members  map[network.Conn]struct{}
-	snapshot atomic.Pointer[[]network.Conn]
+	members  map[network.Conn]int64
+	snapshot atomic.Pointer[[]connRef]
 }
 
 // add adds conn to the subscriber set.
 func (c *channelSubscribers) add(conn network.Conn) {
 	c.mu.Lock()
 	if _, ok := c.members[conn]; !ok {
-		c.members[conn] = struct{}{}
+		c.members[conn] = conn.ID()
 		c.snapshot.Store(nil)
 	}
 	c.mu.Unlock()
@@ -148,7 +148,7 @@ func (c *channelSubscribers) remove(conn network.Conn) (removed, empty bool) {
 
 // subscribers returns an immutable snapshot of the subscriber set. The snapshot is rebuilt after
 // the set changes and then reused by subsequent publishes.
-func (c *channelSubscribers) subscribers() []network.Conn {
+func (c *channelSubscribers) subscribers() []connRef {
 	if snapshot := c.snapshot.Load(); snapshot != nil {
 		return *snapshot
 	}
@@ -164,9 +164,9 @@ func (c *channelSubscribers) subscribers() []network.Conn {
 		return nil
 	}
 
-	conns := make([]network.Conn, 0, len(c.members))
-	for conn := range c.members {
-		conns = append(conns, conn)
+	conns := make([]connRef, 0, len(c.members))
+	for conn, cid := range c.members {
+		conns = append(conns, newConnRef(cid, conn))
 	}
 	c.snapshot.Store(&conns)
 	c.mu.Unlock()
@@ -347,7 +347,14 @@ func (s *session) isBound(cid, uid int64) bool {
 // bind binds the user ID uid to the connection identified by cid. When uid is already bound to
 // another connection, that connection is closed and replaced.
 func (s *session) bind(cid, uid int64) error {
-	connShard := s.loadConnShard(cid)
+	var (
+		first     *sessionShard
+		second    *sessionShard
+		newShard  *sessionShard
+		oldID     int64
+		oldUID    int64
+		connShard = s.loadConnShard(cid)
+	)
 	connShard.rw.Lock()
 
 	conn, ok := connShard.conns[cid]
@@ -356,16 +363,11 @@ func (s *session) bind(cid, uid int64) error {
 		return errors.ErrNotFoundSession
 	}
 
-	oldUID := conn.UID()
+	oldUID = conn.UID()
 	if oldUID == uid {
 		connShard.rw.Unlock()
 		return nil
 	}
-
-	var (
-		first, second *sessionShard
-		old           network.Conn
-	)
 
 	if oldUID != 0 {
 		first, second = s.lockUserShards(oldUID, uid)
@@ -388,10 +390,12 @@ func (s *session) bind(cid, uid int64) error {
 		}
 	}
 
-	newShard := s.loadUserShard(uid)
+	newShard = s.loadUserShard(uid)
 	old, exists := newShard.conns[uid]
 	if !exists {
 		s.userCount.Add(1)
+	} else {
+		oldID = old.ID()
 	}
 	newShard.conns[uid] = conn
 
@@ -399,8 +403,8 @@ func (s *session) bind(cid, uid int64) error {
 	connShard.rw.Unlock()
 
 	if old != nil {
-		if err := old.Close(true); err != nil {
-			log.Warnf("close conn failed: cid = %d, uid = %d, err = %v", cid, uid, err)
+		if err := old.CloseIf(oldID); err != nil {
+			log.Warnf("close conn failed: cid = %d, uid = %d, err = %v", oldID, uid, err)
 		}
 	}
 
@@ -477,39 +481,56 @@ func (s *session) remoteAddr(kind cluster.Session, target int64) (net.Addr, erro
 	return conn.RemoteAddr()
 }
 
-// close closes the session identified by target. The kind selects whether target is a connection
-// ID or a user ID. Pass force as true to close the connection forcibly.
-func (s *session) close(kind cluster.Session, target int64, force ...bool) error {
-	conn, err := s.conn(kind, target)
-	if err != nil {
-		return err
+// delivery captures the connection generation before releasing the shard lock.
+// Disconnect removes both mappings before the transport can reuse the object.
+func (s *session) delivery(kind cluster.Session, target int64) (connRef, error) {
+	var (
+		shard *sessionShard
+		ref   connRef
+	)
+	switch kind {
+	case cluster.Conn:
+		shard = s.loadConnShard(target)
+	case cluster.User:
+		shard = s.loadUserShard(target)
+	default:
+		return ref, errors.ErrInvalidSessionKind
 	}
-
-	return conn.Close(force...)
+	shard.rw.RLock()
+	if conn := shard.conns[target]; conn != nil {
+		ref = newConnRef(conn.ID(), conn)
+	}
+	shard.rw.RUnlock()
+	if ref.conn == nil {
+		return ref, errors.ErrNotFoundSession
+	}
+	return ref, nil
 }
 
-// push pushes buf to the session identified by target asynchronously. The kind selects whether
-// target is a connection ID or a user ID. When disconnect is true, the connection is closed after
-// the push.
+// close closes the captured generation of the session.
+func (s *session) close(kind cluster.Session, target int64, force ...bool) error {
+	ref, err := s.delivery(kind, target)
+	if err != nil {
+		return err
+	}
+	if len(force) > 0 && force[0] {
+		return ref.conn.CloseIf(ref.id)
+	}
+	return ref.graceClose()
+}
+
+// push transfers one buffer reference to the captured session on success.
 func (s *session) push(kind cluster.Session, target int64, disconnect bool, buf buffer.Buffer) error {
-	conn, err := s.conn(kind, target)
+	return s.pushOne(kind, target, disconnect, buf, false)
+}
+
+func (s *session) pushOne(kind cluster.Session, target int64, disconnect bool, buf buffer.Buffer, noAck bool) error {
+	ref, err := s.delivery(kind, target)
 	if err != nil {
 		buf.Release()
 		return err
 	}
-
-	if err = conn.Push(buf); err != nil {
-		buf.Release()
-		return err
-	}
-
-	if disconnect {
-		if err = conn.Close(); err != nil {
-			log.Warnf("close conn failed: cid = %d, uid = %d, err = %v", conn.ID(), conn.UID(), err)
-		}
-	}
-
-	return nil
+	return deliverConn(ref, buf, disconnect, noAck)
 }
 
 // multicast pushes buf to every session in targets asynchronously. The kind selects whether each
@@ -529,20 +550,64 @@ func (s *session) multicast(kind cluster.Session, targets []int64, disconnect bo
 		return 0, errors.ErrInvalidSessionKind
 	}
 
-	conns := make([]network.Conn, 0, len(targets))
+	var list *recipientList
+	if len(targets) > 1<<maxRecipientGrade {
+		list = s.largeMulticast(kind, targets)
+	} else {
+		list = acquireRecipients(len(targets))
+		list.refs = s.collectRecipients(kind, targets, list.refs)
+	}
 
+	sent, err := s.doBatchPush(disconnect, buf, list.refs)
+	list.release()
+	return sent, err
+}
+
+// collectRecipients captures each occurrence once, including repeated IDs.
+// The caller reserves enough space for the entire range.
+func (s *session) collectRecipients(kind cluster.Session, targets []int64, refs []connRef) []connRef {
 	for _, target := range targets {
-		if conn, err := s.conn(kind, target); err == nil {
-			conns = append(conns, conn)
+		if ref, err := s.delivery(kind, target); err == nil {
+			refs = append(refs, ref)
 		}
 	}
+	return refs
+}
 
-	if len(conns) == 0 {
-		buf.Release()
-		return 0, nil
+// largeMulticast keeps sparse batches in the largest pool. A fully live
+// prefix and enough sessions suggest a dense batch, so reserve it directly.
+// Counts are hints only: bindings may change and targets can repeat.
+func (s *session) largeMulticast(kind cluster.Session, targets []int64) *recipientList {
+	const limit = 1 << maxRecipientGrade
+	var (
+		prefix [64]connRef
+		head   = s.collectRecipients(kind, targets[:len(prefix)], prefix[:0])
+		rest   = targets[len(prefix):]
+	)
+	if len(head) == len(prefix) {
+		if count, _ := s.stat(kind); count >= int64(len(targets)) {
+			list := acquireRecipients(len(targets))
+			list.refs = s.collectRecipients(kind, rest, append(list.refs, head...))
+			return list
+		}
 	}
-
-	return s.doBatchPush(disconnect, buf, len(conns), conns)
+	list := acquireRecipients(limit)
+	list.refs = append(list.refs, head...)
+	for i, target := range rest {
+		ref, err := s.delivery(kind, target)
+		if err != nil {
+			continue
+		}
+		if len(list.refs) == limit {
+			next := acquireRecipients(limit + len(rest) - i)
+			next.refs = append(next.refs, list.refs...)
+			list.release()
+			next.refs = s.collectRecipients(kind, rest[i+1:], append(next.refs, ref))
+			return next
+		}
+		list.refs = append(list.refs, ref)
+	}
+	return list
 }
 
 // broadcast pushes buf to every session of the given kind asynchronously. When disconnect is true,
@@ -550,33 +615,36 @@ func (s *session) multicast(kind cluster.Session, targets []int64, disconnect bo
 // pushed to, or [errors.ErrInvalidSessionKind] for an unknown kind.
 func (s *session) broadcast(kind cluster.Session, disconnect bool, buf buffer.Buffer) (int64, error) {
 	var (
-		total  int
-		conns  [][]network.Conn
+		count  int64
+		list   *recipientList
 		shards []sessionShard
 	)
 
 	switch kind {
 	case cluster.Conn:
 		shards = s.conns[:]
+		count = s.connCount.Load()
 	case cluster.User:
 		shards = s.users[:]
+		count = s.userCount.Load()
 	default:
 		buf.Release()
 		return 0, errors.ErrInvalidSessionKind
 	}
 
-	conns = make([][]network.Conn, len(shards))
+	// Counts can change while the shards are copied. Only the snapshot length
+	// determines how many references we transfer to the network.
+	list = acquireRecipients(int(max(count, 0)))
 	for i := range shards {
 		shards[i].rw.RLock()
-		total += len(shards[i].conns)
-		conns[i] = make([]network.Conn, 0, len(shards[i].conns))
 		for _, conn := range shards[i].conns {
-			conns[i] = append(conns[i], conn)
+			list.refs = append(list.refs, newConnRef(conn.ID(), conn))
 		}
 		shards[i].rw.RUnlock()
 	}
-
-	return s.doBatchPush(disconnect, buf, total, conns[:]...)
+	sent, err := s.doBatchPush(disconnect, buf, list.refs)
+	list.release()
+	return sent, err
 }
 
 // publish pushes buf to every session subscribed to channel asynchronously. When disconnect is
@@ -589,13 +657,7 @@ func (s *session) publish(channel string, disconnect bool, buf buffer.Buffer) (i
 		return 0, nil
 	}
 
-	conns := subscribers.subscribers()
-	if len(conns) == 0 {
-		buf.Release()
-		return 0, nil
-	}
-
-	return s.doBatchPush(disconnect, buf, len(conns), conns)
+	return s.doBatchPush(disconnect, buf, subscribers.subscribers())
 }
 
 // subscribe subscribes the sessions in targets to channel. The kind selects whether each target is
@@ -653,18 +715,14 @@ func (s *session) unsubscribe(kind cluster.Session, targets []int64, channel str
 			shard := s.loadConnShard(target)
 			shard.rw.Lock()
 			if conn, ok := shard.conns[target]; ok {
-				if conn.Attr().Del(channel) {
-					s.removeSubscription(channel, conn)
-				}
+				s.removeSubscription(channel, conn)
 			}
 			shard.rw.Unlock()
 		case cluster.User:
 			shard := s.loadUserShard(target)
 			shard.rw.Lock()
 			if conn, ok := shard.conns[target]; ok {
-				if conn.Attr().Del(channel) {
-					s.removeSubscription(channel, conn)
-				}
+				s.removeSubscription(channel, conn)
 			}
 			shard.rw.Unlock()
 		}
@@ -677,14 +735,15 @@ func (s *session) unsubscribe(kind cluster.Session, targets []int64, channel str
 // user shard lock, which keeps conn from being removed and serializes subscription changes for the
 // shard.
 func (s *session) addSubscription(conn network.Conn, channel string) {
-	conn.Attr().Set(channel, struct{}{})
-
 	shard := s.loadChannelShard(channel)
 	shard.rw.Lock()
+	// CID and UID operations use different session locks. Serialize the
+	// attribute and channel index changes under their common channel lock.
+	conn.Attr().Set(channel, struct{}{})
 	subscribers := shard.channels[channel]
 	if subscribers == nil {
 		subscribers = &channelSubscribers{
-			members: make(map[network.Conn]struct{}),
+			members: make(map[network.Conn]int64),
 		}
 		shard.channels[channel] = subscribers
 	}
@@ -696,6 +755,7 @@ func (s *session) addSubscription(conn network.Conn, channel string) {
 func (s *session) removeSubscription(channel string, conn network.Conn) {
 	shard := s.loadChannelShard(channel)
 	shard.rw.Lock()
+	conn.Attr().Del(channel)
 	subscribers := shard.channels[channel]
 	if subscribers == nil {
 		shard.rw.Unlock()
@@ -751,76 +811,188 @@ func (s *session) stat(kind cluster.Session) (int64, error) {
 	}
 }
 
-// doBatchPush pushes buf to every conn in lists asynchronously. When disconnect is true, each
-// connection is closed after the push. It returns the number of sessions the message was pushed to.
-//
-// The pushes run concurrently with a bounded fan-out: a push may block while the write queue of a
-// slow connection is full, and the bound keeps such a connection from delaying the rest of the
-// batch without spawning one goroutine per session. A single push runs inline.
-func (s *session) doBatchPush(disconnect bool, buf buffer.Buffer, total int, lists ...[]network.Conn) (int64, error) {
-	switch total {
+// doBatchPush first offers each reference without waiting. Never modify the
+// snapshot: publishers may share it. Only deferred recipients need workers.
+func (s *session) doBatchPush(disconnect bool, buf buffer.Buffer, conns []connRef) (int64, error) {
+	switch len(conns) {
 	case 0:
 		buf.Release()
 		return 0, nil
 	case 1:
-		for _, list := range lists {
-			for _, conn := range list {
-				if err := conn.Push(buf); err != nil {
-					buf.Release()
-					return 0, err
-				}
-
-				if disconnect {
-					if err := conn.Close(); err != nil {
-						log.Warnf("close conn failed: cid = %d, uid = %d, err = %v", conn.ID(), conn.UID(), err)
-					}
-				}
-			}
+		if err := pushBatchConn(conns[0], buf, disconnect); err != nil {
+			return 0, err
 		}
-
 		return 1, nil
-	default:
-		var (
-			num   int64
-			eg, _ = task.WithContext(context.Background())
-		)
-
-		// Bound the fan-out so a slow connection cannot spawn one goroutine per session.
-		eg.SetLimit(defaultBatchPushConcurrency)
-
-		buf.Delay(total)
-
-		for _, list := range lists {
-			for _, conn := range list {
-				eg.Go(func() error {
-					if err := conn.Push(buf); err != nil {
-						buf.Release()
-						return err
-					}
-
-					atomic.AddInt64(&num, 1)
-
-					if disconnect {
-						if err := conn.Close(); err != nil {
-							log.Warnf("close conn failed: cid = %d, uid = %d, err = %v", conn.ID(), conn.UID(), err)
-						}
-					}
-
-					return nil
-				})
-			}
-		}
-
-		if err := eg.Wait(); err != nil {
-			if num == 0 {
-				return 0, err
-			}
-
-			log.Warnf("batch push partial failed: total = %d, err = %v", num, err)
-		}
-
-		return num, nil
 	}
+
+	var (
+		first   error
+		total   int64
+		pending *recipientList
+	)
+	buf.Delay(len(conns))
+	if !disconnect {
+		total, pending, first = offerBatch(conns, buf)
+		if pending != nil {
+			conns = pending.refs
+		} else if total != 0 || first != nil {
+			conns = nil
+		}
+	}
+	if len(conns) != 0 {
+		sent, err := pushDeferred(conns, buf, disconnect)
+		total += sent
+		if first == nil {
+			first = err
+		}
+	}
+	if pending != nil {
+		pending.release()
+	}
+	if first != nil {
+		if total == 0 {
+			return 0, first
+		}
+		log.Warnf("batch push partial failed: total = %d, err = %v", total, first)
+	}
+	return total, nil
+}
+
+// Avoid copying a snapshot when all recipients need the original worker
+// path (e.g. encrypted connections), or all offers completed inline.
+func offerBatch(conns []connRef, buf buffer.Buffer) (total int64, pending *recipientList, first error) {
+	// Track only the current run of missed offers. A run starting at zero
+	// that reaches the end can use the original snapshot unchanged.
+	start := -1
+	for i, ref := range conns {
+		if c, ok := ref.conn.(immediatePusher); ok {
+			sent, err := tryBatchConn(c, ref.id, buf)
+			if sent || err != nil {
+				if sent {
+					total++
+				} else if first == nil {
+					first = err
+				}
+				if start >= 0 {
+					pending = appendPending(pending, conns[start:i], len(conns)-i-1)
+					start = -1
+				}
+				continue
+			}
+		}
+		if start < 0 {
+			start = i
+		}
+	}
+	if start > 0 {
+		pending = appendPending(pending, conns[start:], 0)
+	}
+	return total, pending, first
+}
+
+func tryBatchConn(c immediatePusher, id int64, buf buffer.Buffer) (sent bool, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			buf.Release()
+			err = errors.New(fmt.Sprintf("push conn panicked: %v", v))
+		}
+	}()
+	return c.TryPushIf(id, buf), nil
+}
+
+func pushDeferred(conns []connRef, buf buffer.Buffer, disconnect bool) (int64, error) {
+	var (
+		batch   = pushBatch{refs: conns, buf: buf, disconnect: disconnect}
+		work    = batch.run
+		workers = min(len(conns), defaultBatchPushConcurrency)
+	)
+	// The task pool owns the goroutines. Submit the same bound method for
+	// every worker and wait for all of them before recycling the snapshot.
+	batch.wg.Add(workers)
+	for range workers {
+		task.Add(work)
+	}
+	batch.wg.Wait()
+	return batch.sent.Load(), batch.err
+}
+
+type pushBatch struct {
+	refs       []connRef
+	buf        buffer.Buffer
+	disconnect bool
+	sent       atomic.Int64
+	wg         sync.WaitGroup
+	once       sync.Once
+	err        error
+	next       atomic.Int64
+}
+
+// run claims one recipient at a time so that a blocked push holds up only
+// its own worker. Publish each worker's count and first failure once.
+func (b *pushBatch) run() {
+	defer b.wg.Done()
+
+	var (
+		first      error
+		sent       int64
+		refs       = b.refs
+		buf        = b.buf
+		disconnect = b.disconnect
+	)
+	for {
+		i := b.next.Add(1) - 1
+		if i >= int64(len(refs)) {
+			break
+		}
+		if err := pushBatchConn(refs[i], buf, disconnect); err != nil {
+			if first == nil {
+				first = err
+			}
+			continue
+		}
+		sent++
+	}
+	b.sent.Add(sent)
+	if first != nil {
+		b.once.Do(func() { b.err = first })
+	}
+}
+
+// pushBatchConn isolates a faulty connection without abandoning the remaining
+// recipients. Once Push succeeds, even a panic in Close cannot revoke ownership.
+func pushBatchConn(ref connRef, buf buffer.Buffer, disconnect bool) error {
+	return deliverConn(ref, buf, disconnect, false)
+}
+
+func deliverConn(ref connRef, buf buffer.Buffer, disconnect, noAck bool) (err error) {
+	sent := false
+	defer func() {
+		if v := recover(); v != nil {
+			if sent {
+				log.Warnf("close conn panicked: %v", v)
+				return
+			}
+			err = errors.New(fmt.Sprintf("push conn panicked: %v", v))
+		}
+		if !sent {
+			buf.Release()
+		}
+	}()
+	if c, ok := ref.conn.(noAckPusher); noAck && !disconnect && ok {
+		err = c.PushNoAckIf(ref.id, buf)
+	} else {
+		err = ref.push(buf)
+	}
+	if err != nil {
+		return err
+	}
+	sent = true
+	if disconnect {
+		if closeErr := ref.graceClose(); closeErr != nil {
+			log.Warnf("close conn failed: cid = %d, err = %v", ref.id, closeErr)
+		}
+	}
+	return nil
 }
 
 // conn returns the connection of the session identified by target. The kind selects whether target

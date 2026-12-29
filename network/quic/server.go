@@ -136,12 +136,19 @@ func (s *server) Stop() error {
 func (s *server) serve(r *serverRun) {
 	var pending sync.WaitGroup
 	for {
-		qc, err := r.listener.Accept(r.ctx)
+		// Listener.Close rejects in-flight handshakes and unblocks Accept after
+		// queued connections drain. Canceling Accept could strand those peers
+		// outside the manager when the UDP socket closes.
+		qc, err := r.listener.Accept(context.Background())
 		if err != nil {
 			if r.ctx.Err() == nil {
 				log.Warnf("quic accept error: %v", err)
 			}
 			break
+		}
+		if r.ctx.Err() != nil {
+			_ = qc.CloseWithError(0, "server stopped")
+			continue
 		}
 		id, ok := r.manager.reserve(qc)
 		if !ok {
@@ -153,8 +160,7 @@ func (s *server) serve(r *serverRun) {
 			_ = qc.CloseWithError(0, "connection limit reached")
 			continue
 		}
-		pending.Add(1)
-		go func() { defer pending.Done(); s.handleConn(r, id, qc) }()
+		pending.Go(func() { s.handleConn(r, id, qc) })
 	}
 	r.cancel()
 	_ = r.listener.Close()
@@ -164,20 +170,17 @@ func (s *server) serve(r *serverRun) {
 	// connections have been drained.
 	_ = r.conn.Close()
 
+	// Keep this run visible until OnStop completes. A recursive Stop sees
+	// stopping and returns immediately, and Start cannot overlap the hook.
 	s.mu.Lock()
-	if s.run == r {
-		s.run = nil
-	}
+	r.stopping = true
 	s.mu.Unlock()
-
-	// Run the stop hook before closing done so that Stop does not return until the hook has
-	// finished. Clearing run first makes a Stop issued by the hook return immediately instead of
-	// waiting on itself.
 	if s.stopHandler != nil {
 		s.stopHandler()
 	}
 
 	s.mu.Lock()
+	s.run = nil
 	close(r.done)
 	s.mu.Unlock()
 }

@@ -63,7 +63,7 @@ func (s *Server) trigger(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) e
 			return err
 		}
 	} else {
-		return conn.Push(protocol.EncodeTriggerRes(seq, codes.ErrorToCode(err)))
+		return conn.PushFrame(protocol.EncodeTriggerResFrame(seq, codes.ErrorToCode(err)))
 	}
 }
 
@@ -114,7 +114,7 @@ func (s *Server) getState(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeGetStateRes(seq, codes.ErrorToCode(err), state))
+		return conn.PushFrame(protocol.EncodeGetStateResFrame(seq, codes.ErrorToCode(err), state))
 	}
 }
 
@@ -133,6 +133,6 @@ func (s *Server) setState(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeSetStateRes(seq, codes.ErrorToCode(err)))
+		return conn.PushFrame(protocol.EncodeSetStateResFrame(seq, codes.ErrorToCode(err)))
 	}
 }

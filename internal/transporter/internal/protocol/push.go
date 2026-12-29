@@ -10,10 +10,7 @@ import (
 	"github.com/dobyte/due/v2/internal/transporter/internal/route"
 )
 
-const (
-	pushReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B64 + def.B8
-	pushResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes
-)
+const pushReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B64 + def.B8
 
 // EncodePushReq encodes a push request.
 // Note that buf contains the full protocol.
@@ -39,13 +36,25 @@ func PushReqHeadroom() int {
 // EncodePushReqBuffer encodes a push request into the headroom reserved by message. It returns
 // message itself on success and falls back to EncodePushReq when the headroom is insufficient.
 func EncodePushReqBuffer(seq uint64, kind cluster.Session, target int64, disconnect bool, message *buffer.Bytes) buffer.Buffer {
-	payload := message.Len()
-
-	header := message.Prepend(pushReqBytes)
-	if header == nil {
+	if !prependPush(seq, kind, target, disconnect, message) {
 		return EncodePushReq(seq, kind, target, disconnect, message)
 	}
+	return message
+}
 
+func prependPush(seq uint64, kind cluster.Session, target int64, disconnect bool, message *buffer.Bytes) bool {
+	var (
+		payload = message.Len()
+		header  = message.Prepend(pushReqBytes)
+	)
+	if header == nil {
+		return false
+	}
+	writePushHeader(header, payload, seq, kind, target, disconnect)
+	return true
+}
+
+func writePushHeader(header []byte, payload int, seq uint64, kind cluster.Session, target int64, disconnect bool) {
 	binary.BigEndian.PutUint32(header, uint32(pushReqBytes-def.SizeBytes+payload))
 
 	offset := def.SizeBytes
@@ -64,8 +73,6 @@ func EncodePushReqBuffer(seq uint64, kind cluster.Session, target int64, disconn
 	} else {
 		header[offset] = 0
 	}
-
-	return message
 }
 
 // DecodePushReq decodes a push request.
@@ -90,14 +97,12 @@ func DecodePushReq(req *buffer.Bytes) (cluster.Session, int64, bool, *buffer.Byt
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code}
 func EncodePushRes(seq uint64, code uint16) *buffer.NocopyBuffer {
-	writer := buffer.MallocWriter(pushResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(pushResBytes-def.SizeBytes))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.Push)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
+	return buffer.NewNocopyBuffer(EncodePushResFrame(seq, code))
+}
 
-	return buffer.NewNocopyBuffer(writer)
+// EncodePushResFrame encodes a complete single-segment response for direct writes.
+func EncodePushResFrame(seq uint64, code uint16) *buffer.Writer {
+	return encodeResponseFrame(route.Push, seq, code)
 }
 
 // DecodePushRes decodes a push response.

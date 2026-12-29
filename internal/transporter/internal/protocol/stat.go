@@ -11,15 +11,17 @@ import (
 	"github.com/dobyte/due/v2/internal/transporter/internal/route"
 )
 
-const (
-	statReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8
-	statResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes + def.B64
-)
+const statReqBytes = def.MinFrameSize + def.B8
 
 // EncodeStatReq encodes a stat request.
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {session kind}
 func EncodeStatReq(seq uint64, kind cluster.Session) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeStatReqFrame(seq, kind))
+}
+
+// EncodeStatReqFrame encodes a complete single-segment frame for direct writes.
+func EncodeStatReqFrame(seq uint64, kind cluster.Session) *buffer.Writer {
 	writer := buffer.MallocWriter(statReqBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(statReqBytes-def.SizeBytes))
 	writer.WriteUint8s(def.DataBit)
@@ -27,7 +29,7 @@ func EncodeStatReq(seq uint64, kind cluster.Session) *buffer.NocopyBuffer {
 	writer.WriteUint64s(binary.BigEndian, seq)
 	writer.WriteUint8s(uint8(kind))
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeStatReq decodes a stat request.
@@ -48,23 +50,12 @@ func DecodeStatReq(buf buffer.Buffer) (kind cluster.Session, err error) {
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code + [total]}
 func EncodeStatRes(seq uint64, code uint16, total ...uint64) *buffer.NocopyBuffer {
-	size := statResBytes - def.SizeBytes
-	if code != codes.OK || len(total) == 0 || total[0] == 0 {
-		size -= def.B64
-	}
+	return buffer.NewNocopyBuffer(EncodeStatResFrame(seq, code, total...))
+}
 
-	writer := buffer.MallocWriter(statResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(size))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.Stat)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
-
-	if code == codes.OK && len(total) > 0 && total[0] != 0 {
-		writer.WriteUint64s(binary.BigEndian, total[0])
-	}
-
-	return buffer.NewNocopyBuffer(writer)
+// EncodeStatResFrame encodes a complete single-segment frame for direct writes.
+func EncodeStatResFrame(seq uint64, code uint16, total ...uint64) *buffer.Writer {
+	return encodeResponseFrame(route.Stat, seq, code, total...)
 }
 
 // DecodeStatRes decodes a stat response.

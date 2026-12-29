@@ -594,6 +594,42 @@ func TestServerStopClosesPendingStream(t *testing.T) {
 	await(t, qc.Context().Done())
 }
 
+func TestServerStopDrainsAcceptQueue(t *testing.T) {
+	s, cert := testServer(t)
+	startServer(t, s)
+	var (
+		r       *serverRun
+		clients [5]*quicgo.Conn
+		stopped = make(chan error, 1)
+	)
+	s.mu.Lock()
+	r = s.run
+	s.mu.Unlock()
+
+	func() {
+		// Hold the first reservation so later handshakes can finish without
+		// the accept loop taking their connections out of the listener queue.
+		first := &r.manager.partitions[1%len(r.manager.partitions)]
+		first.mu.Lock()
+		defer first.mu.Unlock()
+		for i := range clients {
+			clients[i] = rawDial(t, s, cert)
+		}
+		go func() { stopped <- s.Stop() }()
+		await(t, r.ctx.Done())
+	}()
+
+	if err := await(t, stopped); err != nil {
+		t.Fatal(err)
+	}
+	for _, client := range clients {
+		await(t, client.Context().Done())
+	}
+	if manager := r.manager; manager.total.Load() != 0 || manager.cid.Load() > 1 {
+		t.Fatalf("remaining connections = %d, reservations = %d", manager.total.Load(), manager.cid.Load())
+	}
+}
+
 func BenchmarkWriteBuffer(b *testing.B) {
 	for _, nodes := range []int{1, 3} {
 		name := "single"

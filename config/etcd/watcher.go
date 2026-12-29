@@ -32,12 +32,25 @@ type watcher struct {
 // newWatcher creates a watcher. It uses the full pull result as the initial
 // snapshot and starts watching after the revision recorded at pull time, so that
 // no configuration change is lost.
-func newWatcher(ctx context.Context, s *Source, res *clientv3.GetResponse) *watcher {
+func newWatcher(ctx context.Context, s *Source) *watcher {
 	w := &watcher{}
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	w.source = s
-	w.watcher = clientv3.NewWatcher(w.source.opts.client)
 	w.chWatch = make(chan []*config.Configuration, 2)
+	if len(s.opts.files) == 0 {
+		return w
+	}
+
+	// Record the initial snapshot and starting revision only for an active watch.
+	tctx, cancel := context.WithTimeout(w.ctx, s.opts.timeout)
+	res, err := s.opts.client.Get(tctx, s.opts.path, clientv3.WithPrefix())
+	cancel()
+	if err != nil {
+		log.Warnf("etcd watch get failed: %v", err)
+		res = nil
+	}
+
+	w.watcher = clientv3.NewWatcher(s.opts.client)
 	w.configs = make(map[string]*config.Configuration)
 
 	if res != nil {
@@ -247,7 +260,9 @@ func (w *watcher) Stop() error {
 
 	w.wg.Wait()
 
-	w.watcher.Close()
+	if w.watcher != nil {
+		w.watcher.Close()
+	}
 
 	w.source.watchers.Delete(w)
 

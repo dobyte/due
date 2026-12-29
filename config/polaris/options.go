@@ -56,11 +56,7 @@ type options struct {
 	// Config group, defaulting to default.
 	group string
 
-	// List of file names to load, store and watch, defaulting to empty. When empty,
-	// every file under the group is loaded and watched. An entry without "*" is an
-	// exact file name; an entry containing "*" is a pattern where "*" matches any
-	// sequence of characters. An explicit load or store of a file outside this list
-	// is rejected.
+	// Selected file names in the group. An empty list selects nothing.
 	files []string
 
 	// Timeout for requests to the Polaris server, defaulting to 3 seconds.
@@ -124,13 +120,13 @@ func WithGroup(group string) Option {
 	return func(o *options) { o.group = group }
 }
 
-// WithFiles sets the list of file names to load, store and watch. When it is empty,
-// every file under the group is available.
+// WithFiles selects file names in the group for loading, storing and watching.
+// The default list is empty. WithFiles() clears any configured list, selecting
+// no files. Use WithFiles("*") to select all files.
 //
-// An entry is an exact file name unless it contains "*", in which case it is a
-// pattern where "*" matches any sequence of characters and every other character is
-// literal; only "*" is supported as a wildcard. When the list is not empty, an
-// explicit load or store of a file outside the list is rejected.
+// Entries match literally except for "*", which matches any sequence of characters,
+// including path separators. Empty and duplicate entries are ignored.
+// Explicit loads and stores of files outside the selection are rejected.
 func WithFiles(files ...string) Option {
 	return func(o *options) { o.files = files }
 }

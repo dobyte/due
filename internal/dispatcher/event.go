@@ -37,3 +37,13 @@ func (e *Event) addServiceEndpoint(se *serviceEndpoint) {
 		e.eps[se.insID] = se
 	}
 }
+
+// SingleEndpoint returns the sole subscriber when exactly one is present.
+func (e *Event) SingleEndpoint() (string, *endpoint.Endpoint, bool) {
+	if len(e.eps) == 1 {
+		for id, se := range e.eps {
+			return id, se.endpoint, true
+		}
+	}
+	return "", nil, false
+}

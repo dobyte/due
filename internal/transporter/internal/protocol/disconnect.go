@@ -10,15 +10,17 @@ import (
 	"github.com/dobyte/due/v2/internal/transporter/internal/route"
 )
 
-const (
-	disconnectReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B64 + def.B8
-	disconnectResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes
-)
+const disconnectReqBytes = def.MinFrameSize + def.B8 + def.B64 + def.B8
 
 // EncodeDisconnectReq encodes a disconnect request.
 // Note that buf contains the full protocol.
 // Protocol: {size + header + route + seq} + private section: {session kind + target + force}
 func EncodeDisconnectReq(seq uint64, kind cluster.Session, target int64, force bool) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeDisconnectReqFrame(seq, kind, target, force))
+}
+
+// EncodeDisconnectReqFrame encodes a complete single-segment frame for direct writes.
+func EncodeDisconnectReqFrame(seq uint64, kind cluster.Session, target int64, force bool) *buffer.Writer {
 	writer := buffer.MallocWriter(disconnectReqBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(disconnectReqBytes-def.SizeBytes))
 	writer.WriteUint8s(def.DataBit)
@@ -28,7 +30,7 @@ func EncodeDisconnectReq(seq uint64, kind cluster.Session, target int64, force b
 	writer.WriteInt64s(binary.BigEndian, target)
 	writer.WriteBools(force)
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeDisconnectReq decodes a disconnect request.
@@ -52,14 +54,12 @@ func DecodeDisconnectReq(buf buffer.Buffer) (kind cluster.Session, target int64,
 // Note that buf contains the full protocol.
 // Protocol: {size + header + route + seq} + private section: {code}
 func EncodeDisconnectRes(seq uint64, code uint16) *buffer.NocopyBuffer {
-	writer := buffer.MallocWriter(disconnectResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(disconnectResBytes-def.SizeBytes))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.Disconnect)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
+	return buffer.NewNocopyBuffer(EncodeDisconnectResFrame(seq, code))
+}
 
-	return buffer.NewNocopyBuffer(writer)
+// EncodeDisconnectResFrame encodes a complete single-segment frame for direct writes.
+func EncodeDisconnectResFrame(seq uint64, code uint16) *buffer.Writer {
+	return encodeResponseFrame(route.Disconnect, seq, code)
 }
 
 // DecodeDisconnectRes decodes a disconnect response.

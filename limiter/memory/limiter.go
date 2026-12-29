@@ -38,10 +38,8 @@ func (l *Limiter) Allow(_ context.Context, key string, n ...int) (limiter.Result
 		return limiter.Result{}, errors.ErrInvalidLimiterCost
 	}
 
-	b := l.maker.bucket(bucketKey{scene: l.scene, dimension: key}, l)
-	now := time.Now()
+	b, now := l.maker.bucket(bucketKey{scene: l.scene, dimension: key}, l)
 	remaining, retryAfter, allowed := b.tokens.takeAt(now, cost)
-	b.lastSeen.Store(now.UnixNano())
 
 	return limiter.Result{
 		Allowed:    allowed,

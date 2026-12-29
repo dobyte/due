@@ -2,16 +2,20 @@ package node
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/dobyte/due/v2/cluster"
+	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/core/queue"
+	"github.com/dobyte/due/v2/encoding/proto"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/utils/xcall"
 	"github.com/petermattis/goid"
+	pb "google.golang.org/protobuf/proto"
 )
 
 // Creator is the function that creates an actor processor.
@@ -31,20 +35,23 @@ const (
 // An actor owns an independent message queue and task queue, which keeps its internal processing
 // thread-safe.
 type Actor struct {
-	opts                *actorOptions          // Actor options
-	pid                 string                 // Unique identifier (Kind/ID), cached at creation time to avoid repeated concatenation
-	scheduler           *Scheduler             // Scheduler
-	state               atomic.Int32           // Actor state
-	routes              map[int32]RouteHandler // Route handlers
-	events              sync.Map               // Event handlers
-	defaultRouteHandler RouteHandler           // Default route handler
-	processor           Processor              // Processor
-	rw                  *sync.RWMutex          // Read-write lock
-	taskQueue           *queue.Tasker          // Task queue
-	messageQueue        *queue.Queue[Context]  // Message queue
-	binds               sync.Map               // Bound users
-	registered          atomic.Bool            // Whether the actor has been registered in the scheduler's kind reference count
-	dispatchGoid        atomic.Int64           // Goroutine ID of the dispatcher
+	opts                *actorOptions                   // Actor options
+	pid                 string                          // Unique identifier (Kind/ID), cached at creation time to avoid repeated concatenation
+	scheduler           *Scheduler                      // Scheduler
+	state               atomic.Int32                    // Actor state
+	routes              map[int32]RouteHandler          // Route handlers
+	events              sync.Map                        // Event handlers
+	defaultRouteHandler RouteHandler                    // Default route handler
+	processor           Processor                       // Processor
+	starting            bool                            // Start is running outside rw
+	destroyPending      bool                            // Start must finish destruction after its callback returns
+	rw                  *sync.RWMutex                   // Read-write lock
+	taskQueue           *queue.Tasker                   // Task queue
+	messageQueue        *queue.Queue[Context]           // Message queue
+	pressure            atomic.Pointer[mailboxPressure] // Allocated on the first delayed or failed message
+	binds               sync.Map                        // Bound users
+	registered          atomic.Bool                     // Whether the actor has been registered in the scheduler's kind reference count
+	dispatchGoid        atomic.Int64                    // Goroutine ID of the dispatcher
 }
 
 // ID returns the actor ID.
@@ -248,30 +255,55 @@ func (a *Actor) AddEventHandler(event cluster.Event, handler EventHandler) {
 // Next delivers ctx to the actor for processing.
 //
 // The context is written to the actor's message queue and processed serially. It reports an error
-// when the actor has not been started or when enqueuing the message fails.
+// when called on a route hook's request, the actor has not started or enqueuing fails.
 func (a *Actor) Next(ctx Context) error {
-	a.rw.RLock()
-
-	if a.state.Load() != started {
-		a.rw.RUnlock()
-		return errors.ErrActorNotStarted
+	if req, ok := ctx.(*request); ok && req.routeHook {
+		return errors.ErrIllegalOperation
 	}
 
+	_, err := a.enqueue(ctx, false, nil)
+	return err
+}
+
+// enqueue transfers ownership only on success. A nonblocking probe that
+// encounters contention leaves the clone with the caller for a later retry.
+func (a *Actor) enqueue(ctx Context, probe bool, delivery context.Context) (bool, error) {
+	if probe {
+		if !a.rw.TryRLock() {
+			return false, nil
+		}
+	} else if delivery != nil {
+		if err := a.lockForDelivery(delivery); err != nil {
+			a.recordDeliveryFailure(err)
+			return false, err
+		}
+	} else {
+		a.rw.RLock()
+	}
+	if !a.started() {
+		a.rw.RUnlock()
+		a.mailboxPressure().failed.Add(1)
+		return false, errors.ErrActorNotStarted
+	}
 	ctx.storeActor(a)
 	ctx.incrVersion()
 	ctx.cancelDefer()
 
-	if err := a.messageQueue.Write(ctx); err != nil {
+	ok, err := a.messageQueue.TryWrite(ctx)
+	if !ok && err == nil && !probe {
+		err = a.waitForMailbox(ctx, delivery)
+		ok = err == nil
+	}
+	if !ok {
 		ctx.deleteActor()
 		ctx.decrVersion()
 		ctx.recoverDefer()
-		a.rw.RUnlock()
-		return err
+		if err != nil {
+			a.recordDeliveryFailure(err)
+		}
 	}
-
 	a.rw.RUnlock()
-
-	return nil
+	return ok, err
 }
 
 // Deliver delivers message to the current actor for the given user.
@@ -280,7 +312,7 @@ func (a *Actor) Next(ctx Context) error {
 //
 // It reports an error when packing the message or delivering it fails.
 func (a *Actor) Deliver(uid int64, message *cluster.Message) error {
-	buf, err := a.scheduler.node.proxy.PackBuffer(message.Data)
+	buf, err := a.packLocal(message.Data)
 	if err != nil {
 		return err
 	}
@@ -311,7 +343,7 @@ func (a *Actor) Deliver(uid int64, message *cluster.Message) error {
 //
 // It reports an error when packing the message fails.
 func (a *Actor) Push(uid int64, message *cluster.Message) error {
-	buf, err := a.scheduler.node.proxy.PackBuffer(message.Data)
+	buf, err := a.packLocal(message.Data)
 	if err != nil {
 		return err
 	}
@@ -319,14 +351,73 @@ func (a *Actor) Push(uid int64, message *cluster.Message) error {
 	return a.scheduler.node.router.deliver("", a.scheduler.node.opts.id, a.PID(), 0, uid, message.Seq, message.Route, buf)
 }
 
-// Destroy destroys the actor. It reports false when the actor does not exist or has already been
-// destroyed.
-//
-// It shares the implementation of [Scheduler.kill]: the actor is removed from the scheduler
-// before being destroyed, so that exactly one of the concurrent Destroy/kill callers reports
-// success.
+// packLocal keeps the serialization boundary between dispatchers. Only the
+// built-in protobuf codec can use its exact size and append directly here.
+// The receiving request owns the buffer, including on enqueue failure.
+func (a *Actor) packLocal(data any) (any, error) {
+	var (
+		size    int
+		n       = a.scheduler.node
+		msg, ok = data.(pb.Message)
+	)
+	if ok && n.opts.encryptor == nil && n.opts.codec == proto.DefaultCodec {
+		size = pb.Size(msg)
+	}
+	if size <= 0 || size > maxPooledPayload {
+		return n.proxy.PackBuffer(data)
+	}
+	return packLocalProto(msg, size)
+}
+
+func packLocalProto(msg pb.Message, size int) (any, error) {
+	var (
+		buf          = buffer.MallocBytes(size)
+		dst          = buf.Bytes()
+		encoded, err = proto.DefaultCodec.Append(dst[:0], msg)
+	)
+	if err != nil {
+		buf.Release()
+		return nil, err
+	}
+	if (len(encoded) > 0 && &encoded[0] != &dst[0]) || !buf.Resize(len(encoded)) {
+		// A custom protobuf marshaler may return a different view of dst.
+		data := slices.Clone(encoded)
+		buf.Release()
+		return data, nil
+	}
+	return buf, nil
+}
+
+// startProcessor claims the callback under the lifecycle lock. Never hold the
+// lock across user code: Start can invoke actor methods, including Destroy.
+func (a *Actor) startProcessor() {
+	a.rw.Lock()
+	if !a.started() {
+		a.rw.Unlock()
+		return
+	}
+	a.starting = true
+	processor := a.processor
+	a.rw.Unlock()
+
+	defer func() {
+		a.rw.Lock()
+		a.starting = false
+		pending := a.destroyPending
+		a.destroyPending = false
+		a.rw.Unlock()
+		if pending {
+			a.finishDestroy(processor)
+		}
+	}()
+	xcall.Call(processor.Start)
+}
+
+// Destroy removes this actor instance. It returns false if it has already been
+// removed, even when a replacement is running under the same PID. If Start is
+// still running, the processor's Destroy callback follows its return.
 func (a *Actor) Destroy() bool {
-	return a.scheduler.kill(a.Kind(), a.ID())
+	return a.scheduler.removeInstance(a) && a.destroy()
 }
 
 // destroy destroys the actor.
@@ -337,6 +428,11 @@ func (a *Actor) Destroy() bool {
 func (a *Actor) destroy() bool {
 	if !a.state.CompareAndSwap(started, destroyed) {
 		return false
+	}
+
+	// Wake blocked senders before waiting for their read locks.
+	if p := a.pressure.Load(); p != nil {
+		close(p.stop)
 	}
 
 	if a.opts.dispatch && a.registered.Load() {
@@ -365,15 +461,26 @@ func (a *Actor) destroy() bool {
 	// Release all messages left in the message queue.
 	a.messageQueue.Clean(func(ctx Context) { ctx.release() })
 
+	// Finish cleanup before transferring the final callback to Start. If Start
+	// already returned, the caller of destroy owns the callback.
+	a.rw.Lock()
+	if a.starting {
+		a.destroyPending = true
+		a.rw.Unlock()
+		return true
+	}
+	a.rw.Unlock()
+	a.finishDestroy(processor)
+	return true
+}
+
+func (a *Actor) finishDestroy(processor Processor) {
 	if processor != nil {
 		xcall.Call(processor.Destroy)
 	}
-
 	if a.opts.wait {
 		a.scheduler.node.doDoneWait()
 	}
-
-	return true
 }
 
 // bindUser binds the user with the given uid to the actor.

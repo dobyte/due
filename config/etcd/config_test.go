@@ -18,7 +18,7 @@ import (
 )
 
 func init() {
-	source := etcd.NewSource(etcd.WithMode(config.ReadWrite))
+	source := etcd.NewSource(etcd.WithMode(config.ReadWrite), etcd.WithFiles("*"))
 	config.SetConfigurator(config.NewConfigurator(config.WithSources(source)))
 }
 

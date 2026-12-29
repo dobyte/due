@@ -10,6 +10,9 @@ import (
 // protocol is the protocol identifier.
 const protocol = "tcp"
 
+// initialBatchSize keeps idle connections small. Busy writers grow on demand.
+const initialBatchSize = 4
+
 // maxBatchWriteNum is the maximum number of tasks in a single batch write.
 const maxBatchWriteNum = 64
 

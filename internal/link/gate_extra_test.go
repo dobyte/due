@@ -296,9 +296,7 @@ func TestGateLinkerUnbindGate(t *testing.T) {
 		linker := NewGateLinker(context.Background(), opts)
 		linker.dispatcher.ReplaceServices(gateService("gate-1", addr))
 
-		// When the second locate resolves to the same gate, doRPC stops without issuing another
-		// call. LocateGate succeeds and resets the returned error to nil, so UnbindGate reports
-		// success even though the gate reported the session missing.
+		// Unbind is idempotent when the same gate reports that the session is already gone.
 		if err := linker.UnbindGate(context.Background(), 200); err != nil {
 			t.Errorf("expect nil, got %v", err)
 		}
@@ -443,6 +441,21 @@ func TestGateLinkerGetIP(t *testing.T) {
 
 // TestGateLinkerStat verifies session counting across gate endpoints.
 func TestGateLinkerStat(t *testing.T) {
+	t.Run("multiple gates", func(t *testing.T) {
+		var (
+			first  = &gateProviderStub{}
+			second = &gateProviderStub{}
+			linker = newGateLinker()
+		)
+		defer linker.Close()
+		_, addr1 := startGateServer(t, first)
+		_, addr2 := startGateServer(t, second)
+		linker.dispatcher.ReplaceServices(gateService("first", addr1), gateService("second", addr2))
+		total, err := linker.Stat(t.Context(), cluster.User)
+		if err != nil || total != 14 || first.statCount.Load() != 1 || second.statCount.Load() != 1 {
+			t.Fatalf("total=%d err=%v calls=%d/%d", total, err, first.statCount.Load(), second.statCount.Load())
+		}
+	})
 	t.Run("success", func(t *testing.T) {
 		provider := &gateProviderStub{statFn: func(context.Context, cluster.Session) (int64, error) {
 			return 7, nil
@@ -1241,5 +1254,46 @@ func TestGateLinkerWatchClusterInstance(t *testing.T) {
 	}
 	if linker.HasGate("gate-1") {
 		t.Errorf("expect gate-1 to be replaced by the newest service list")
+	}
+}
+
+func TestIndirectSubscriptionTargets(t *testing.T) {
+	var (
+		received = make(chan int64, 3)
+		handle   = func(_ context.Context, kind cluster.Session, targets []int64, channel string) error {
+			if kind != cluster.User || len(targets) != 1 || channel != "room" {
+				return errors.ErrInvalidArgument
+			}
+			received <- targets[0]
+			return nil
+		}
+		provider = &gateProviderStub{subscribeFn: handle, unsubscribeFn: handle}
+		l        = newGateLinker()
+		targets  = []int64{7, 9, 7}
+	)
+	defer l.Close()
+	_, addr := startGateServer(t, provider)
+	l.dispatcher.ReplaceServices(gateService("g", addr))
+	for _, id := range targets {
+		l.sources.Store(id, "g")
+	}
+	for _, call := range []func() error{
+		func() error {
+			return l.Subscribe(t.Context(), &SubscribeArgs{Kind: cluster.User, Targets: targets, Channel: "room"})
+		},
+		func() error {
+			return l.Unsubscribe(t.Context(), &UnsubscribeArgs{Kind: cluster.User, Targets: targets, Channel: "room"})
+		},
+	} {
+		if err := call(); err != nil {
+			t.Fatal(err)
+		}
+		counts := make(map[int64]int)
+		for len(received) > 0 {
+			counts[<-received]++
+		}
+		if counts[7] != 2 || counts[9] != 1 {
+			t.Fatalf("received %v", counts)
+		}
 	}
 }

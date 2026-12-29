@@ -7,8 +7,10 @@ import (
 
 // TestTokenBucketTakeAt verifies the refill, denial and retry-after behavior of the token bucket.
 func TestTokenBucketTakeAt(t *testing.T) {
-	b := newTokenBucket(1, 1)
-	now := time.Now()
+	var (
+		now = time.Now()
+		b   = newTokenBucket(1, 1, now)
+	)
 
 	if _, _, allowed := b.takeAt(now, 1); !allowed {
 		t.Fatal("expect the first request to be allowed")

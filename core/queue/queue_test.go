@@ -1,6 +1,7 @@
 package queue_test
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,33 @@ func waitSignal(t *testing.T, sig <-chan struct{}, msg string) {
 	case <-sig:
 	case <-time.After(time.Second):
 		t.Fatal(msg)
+	}
+}
+
+func TestTryWrite(t *testing.T) {
+	var (
+		rw sync.RWMutex
+		q  = queue.NewQueue[int](1, time.Hour, &rw)
+	)
+	rw.Lock()
+	ok, err := q.TryWrite(1)
+	rw.Unlock()
+	if ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := q.TryWrite(2); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := q.TryWrite(3); ok || err != nil || <-q.Read() != 2 {
+		t.Fatal("full queue accepted a second element", ok, err)
+	}
+	q.Done(true)
+	if ok, err := q.TryWrite(4); ok || err != errors.ErrQueueHanged {
+		t.Fatal(ok, err)
+	}
+	q.Close()
+	if ok, err := q.TryWrite(5); ok || err != errors.ErrQueueClosed {
+		t.Fatal(ok, err)
 	}
 }
 
@@ -275,4 +303,118 @@ func TestTasker_Clean(t *testing.T) {
 	}()
 
 	waitSignal(t, sig, "the wait group is not released after the task is cleaned")
+}
+
+// A caller can start waiting after the task descriptor has already been reused.
+func TestTaskerIndependentWaiters(t *testing.T) {
+	var (
+		workers sync.WaitGroup
+		done    = make(chan struct{})
+	)
+	for range 8 {
+		workers.Go(func() {
+			var (
+				calls  int
+				active = queue.NewTasker(2, 0)
+				closed = queue.NewTasker(1, 0)
+			)
+			defer active.Close()
+			previous, err := closed.Commit(func() { t.Error("cleaned task executed") }, true)
+			if err != nil || previous == nil {
+				t.Errorf("commit before close: %v", err)
+				return
+			}
+			closed.Close()
+			closed.Clean()
+			for i := range 64 {
+				current, err := active.Commit(func() { calls++ }, true)
+				if err != nil || current == nil || current == previous {
+					t.Errorf("invalid waiter: %v", err)
+					return
+				}
+				previous.Wait()
+				if wait, err := active.Commit(func() { calls++ }); err != nil || wait != nil {
+					t.Errorf("async commit: %v", err)
+					return
+				}
+				active.Handle(<-active.Read(), true)
+				active.Handle(<-active.Read(), true)
+				if calls != 2*(i+1) {
+					t.Errorf("unexpected task count %d", calls)
+					return
+				}
+				previous = current
+			}
+			previous.Wait()
+		})
+	}
+	go func() { workers.Wait(); close(done) }()
+	waitSignal(t, done, "taskers shared a pending waiter")
+}
+
+func TestWriteContext(t *testing.T) {
+	var (
+		rw   sync.RWMutex
+		q    = queue.NewQueue[int](1, 0, &rw)
+		stop = make(chan struct{})
+		done = make(chan error, 1)
+	)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := q.WriteContext(ctx, 1, stop); err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- q.WriteContext(ctx, 2, stop) }()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	go func() { done <- q.WriteContext(t.Context(), 3, stop) }()
+	close(stop)
+	q.Close()
+	if err := <-done; !errors.Is(err, errors.ErrQueueClosed) {
+		t.Fatal(err)
+	}
+	if got := <-q.Read(); got != 1 {
+		t.Fatal(got)
+	}
+	if _, ok := <-q.Read(); ok {
+		t.Fatal("canceled write reached queue")
+	}
+	if err := q.WriteContext(t.Context(), 4, nil); !errors.Is(err, errors.ErrQueueClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestWriteContextTimeoutAndState(t *testing.T) {
+	q := queue.NewQueue[int](1, 10*time.Millisecond)
+	defer q.Close()
+	if err := q.WriteContext(t.Context(), 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.WriteContext(t.Context(), 2, nil); !errors.Is(err, errors.ErrWriteTimeout) {
+		t.Fatal(err)
+	}
+	<-q.Read()
+	q.Done(true)
+	if err := q.WriteContext(t.Context(), 3, nil); !errors.Is(err, errors.ErrQueueHanged) {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkWriteContext(b *testing.B) {
+	var (
+		ctx  = b.Context()
+		stop = make(chan struct{})
+		q    = queue.NewQueue[int](1, time.Second)
+	)
+	defer q.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := q.WriteContext(ctx, 1, stop); err != nil {
+			b.Fatal(err)
+		}
+		<-q.Read()
+		q.Done(false)
+	}
 }

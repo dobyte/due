@@ -9,15 +9,17 @@ import (
 	"github.com/dobyte/due/v2/internal/transporter/internal/route"
 )
 
-const (
-	bindReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B64 + def.B64
-	bindResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes
-)
+const bindReqBytes = def.MinFrameSize + def.B64 + def.B64
 
 // EncodeBindReq encodes a bind request.
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {cid + uid}
 func EncodeBindReq(seq uint64, cid, uid int64) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeBindReqFrame(seq, cid, uid))
+}
+
+// EncodeBindReqFrame encodes a complete single-segment frame for direct writes.
+func EncodeBindReqFrame(seq uint64, cid, uid int64) *buffer.Writer {
 	writer := buffer.MallocWriter(bindReqBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(bindReqBytes-def.SizeBytes))
 	writer.WriteUint8s(def.DataBit)
@@ -25,7 +27,7 @@ func EncodeBindReq(seq uint64, cid, uid int64) *buffer.NocopyBuffer {
 	writer.WriteUint64s(binary.BigEndian, seq)
 	writer.WriteInt64s(binary.BigEndian, cid, uid)
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeBindReq decodes a bind request.
@@ -48,14 +50,12 @@ func DecodeBindReq(buf buffer.Buffer) (cid, uid int64, err error) {
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code}
 func EncodeBindRes(seq uint64, code uint16) *buffer.NocopyBuffer {
-	writer := buffer.MallocWriter(bindResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(bindResBytes-def.SizeBytes))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.Bind)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
+	return buffer.NewNocopyBuffer(EncodeBindResFrame(seq, code))
+}
 
-	return buffer.NewNocopyBuffer(writer)
+// EncodeBindResFrame encodes a complete single-segment frame for direct writes.
+func EncodeBindResFrame(seq uint64, code uint16) *buffer.Writer {
+	return encodeResponseFrame(route.Bind, seq, code)
 }
 
 // DecodeBindRes decodes a bind response.

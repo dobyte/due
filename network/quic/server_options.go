@@ -231,8 +231,7 @@ func WithServerHandshakeTimeout(handshakeTimeout time.Duration) ServerOption {
 
 // WithServerCloseTimeout sets the graceful close timeout.
 //
-// The timeout is used both as the drain wait limit for a graceful close and as the retransmission
-// dwell time after closing. A value less than or equal to 0 is ignored.
+// One deadline covers queue drain, stream writes and FIN retransmission. A value less than or equal to 0 is ignored.
 func WithServerCloseTimeout(timeout time.Duration) ServerOption {
 	return func(o *serverOptions) {
 		if timeout > 0 {

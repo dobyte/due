@@ -44,8 +44,8 @@ func newClientConn(cli *client, conn net.Conn) network.Conn {
 	c.cli = cli
 	c.state.Store(int32(network.ConnOpened))
 	c.queue = queue.NewQueue[buffer.Buffer](int32(max(minWriteQueueSize, cli.opts.writeQueueSize)), cli.opts.writeTimeout)
-	c.dueBuffers = make([]buffer.Buffer, 0, maxBatchWriteNum)
-	c.netBuffers = make(net.Buffers, 0, 2*maxBatchWriteNum)
+	c.dueBuffers = make([]buffer.Buffer, 0, initialBatchSize)
+	c.netBuffers = make(net.Buffers, 0, 2*initialBatchSize)
 	c.lastHeartbeatTime.Store(time.Now().UnixNano())
 	c.wg2.Go(func() { c.write(conn) })
 	c.wg1.Go(func() {
@@ -235,20 +235,22 @@ func (c *clientConn) graceClose() error {
 		c.rw.RUnlock()
 		return errors.ErrConnectionClosed
 	}
-	conn := c.conn
-	q := c.queue
-	err := q.Write(buffer.NewBytes(nil))
+	var (
+		err  error
+		conn = c.conn
+		q    = c.queue
+	)
+	// The queue may already be full. Keep the timer armed through both
+	// marker admission and the final socket write, even after q.Wait returns.
+	if timeout := c.cli.opts.closeTimeout; timeout > 0 {
+		timer := time.AfterFunc(timeout, func() { _ = conn.Close() })
+		defer timer.Stop()
+	}
+	err = q.Write(buffer.NewBytes(nil))
 	c.rw.RUnlock()
 
 	if err == nil {
-		if closeTimeout := c.cli.opts.closeTimeout; closeTimeout > 0 {
-			// Close the underlying connection once the drain times out to interrupt a possibly blocking write in the write goroutine.
-			timer := time.AfterFunc(closeTimeout, func() { _ = conn.Close() })
-			q.Wait()
-			timer.Stop()
-		} else {
-			q.Wait()
-		}
+		q.Wait()
 	}
 
 	if c.state.Swap(int32(network.ConnClosed)) == int32(network.ConnClosed) {
@@ -277,24 +279,34 @@ func (c *clientConn) forceClose() error {
 // connection first so that a possibly blocking write in the write goroutine is interrupted,
 // preserving the force-close semantics.
 func (c *clientConn) doClose(force ...bool) error {
+	var (
+		err    error
+		conn   net.Conn
+		forced = len(force) > 0 && force[0]
+	)
+	// Only the caller that claimed ConnClosed reaches here. A blocked
+	// producer holds a read lock, so wake the writer before requesting
+	// exclusive access to the queue.
+	if forced {
+		c.rw.RLock()
+		if c.conn != nil {
+			err = c.conn.Close()
+		}
+		c.rw.RUnlock()
+	}
+
 	c.rw.Lock()
 	if c.conn == nil {
 		c.rw.Unlock()
 		return errors.ErrConnectionClosed
 	}
-
 	c.queue.Close()
-	conn := c.conn
+	conn = c.conn
 	c.conn = nil
 	c.rw.Unlock()
 
-	var err error
-
-	if len(force) > 0 && force[0] {
-		err = conn.Close()
-		c.wg2.Wait()
-	} else {
-		c.wg2.Wait()
+	c.wg2.Wait()
+	if !forced {
 		err = conn.Close()
 	}
 
@@ -405,16 +417,18 @@ func (c *clientConn) write(conn net.Conn) {
 			}
 
 			if !c.doHandleHeartbeat(conn, t) {
+				// A sender can still hold rw.RLock while waiting for space.
+				// Drain without writing until the asynchronous close owns rw.
+				for buf := range c.queue.Read() {
+					buf.Release()
+				}
 				return
 			}
 		}
 	}
 }
 
-// doBatchWrite writes messages in a batch.
-//
-// It takes tasks from the write queue in batches, collects their bytes and writes them through
-// net.Buffers at once to reduce the number of system calls.
+// doBatchWrite drains a batch in queue order and writes its segments together.
 func (c *clientConn) doBatchWrite(conn net.Conn, first buffer.Buffer) {
 	closeSig := first.Len() == 0
 
@@ -422,6 +436,18 @@ func (c *clientConn) doBatchWrite(conn net.Conn, first buffer.Buffer) {
 
 	if closeSig {
 		first.Release()
+		return
+	}
+
+	timeout := c.cli.opts.writeTimeout
+	// Only the writer consumes the queue. A later arrival stays queued
+	// for the next write, just as after a non-blocking drain.
+	if b, ok := first.(*buffer.Bytes); ok && len(c.queue.Read()) == 0 {
+		setWriteDeadline(conn, timeout)
+		if _, err := conn.Write(b.Bytes()); err != nil {
+			c.handleWriteError(err)
+		}
+		b.Release()
 		return
 	}
 
@@ -451,34 +477,27 @@ func (c *clientConn) doBatchWrite(conn net.Conn, first buffer.Buffer) {
 	}
 
 OVER:
-	c.netBuffers = c.netBuffers[:0]
-
-	for _, buf := range c.dueBuffers {
-		buf.VisitBytes(func(bytes []byte) bool {
-			c.netBuffers = append(c.netBuffers, bytes)
-			return true
-		})
-	}
-
+	collectBatch(&c.netBuffers, c.dueBuffers)
 	if len(c.netBuffers) > 0 {
-		if c.cli.opts.writeTimeout > 0 {
-			_ = conn.SetWriteDeadline(time.Now().Add(c.cli.opts.writeTimeout))
-		}
-
-		if _, err := c.netBuffers.WriteTo(conn); err != nil {
-			if !errors.Is(err, net.ErrClosed) {
-				log.Warnf("write message error: %v", err)
-				taskpool.Add(func() { c.forceClose() })
-			}
+		setWriteDeadline(conn, timeout)
+		if err := writeBatch(&c.netBuffers, conn); err != nil {
+			c.handleWriteError(err)
 		}
 	}
 
-	for _, buf := range c.dueBuffers {
+	for i, buf := range c.dueBuffers {
 		buf.Release()
+		c.dueBuffers[i] = nil
 	}
-
 	c.dueBuffers = c.dueBuffers[:0]
-	c.netBuffers = c.netBuffers[:0]
+}
+
+func (c *clientConn) handleWriteError(err error) {
+	if errors.Is(err, net.ErrClosed) {
+		return
+	}
+	log.Warnf("write message error: %v", err)
+	taskpool.Add(func() { c.forceClose() })
 }
 
 // doHandleHeartbeat handles heartbeats.

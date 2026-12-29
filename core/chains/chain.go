@@ -2,14 +2,18 @@ package chains
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/dobyte/due/v2/utils/xcall"
 )
 
 type Chain struct {
-	head     *node
-	tail     *node
-	canceled bool
+	head *node
+	tail *node
+	// Only the epoch may be read by a detached loop after a callback hands
+	// ownership of the chain to another execution stage. The low bit marks
+	// temporary cancellation. Release advances to a new even epoch.
+	epoch atomic.Uint32
 }
 
 type node struct {
@@ -29,7 +33,7 @@ func NewChain() *Chain {
 
 // AddToHead adds fn to the head of the chain.
 func (c *Chain) AddToHead(fn func()) {
-	if c.head == nil || c.canceled {
+	if c.head == nil || c.epoch.Load()&1 != 0 {
 		c.releaseNodes()
 
 		head := nodePool.Get().(*node)
@@ -50,7 +54,7 @@ func (c *Chain) AddToHead(fn func()) {
 
 // AddToTail adds fn to the tail of the chain.
 func (c *Chain) AddToTail(fn func()) {
-	if c.tail == nil || c.canceled {
+	if c.tail == nil || c.epoch.Load()&1 != 0 {
 		c.releaseNodes()
 
 		tail := nodePool.Get().(*node)
@@ -71,76 +75,82 @@ func (c *Chain) AddToTail(fn func()) {
 
 // FireHead executes the chain from the head.
 func (c *Chain) FireHead() {
-	if c.canceled {
+	var (
+		head  = c.head
+		epoch = c.epoch.Load()
+	)
+	if epoch&1 != 0 {
 		return
 	}
 
 	// Detach the chain first so that a callback releasing or cancelling the chain cannot recycle
 	// a node that is still pending in this loop.
-	head := c.head
 	c.head = nil
 	c.tail = nil
-
 	for head != nil {
-		next := head.next
-		fn := head.fn
+		var (
+			next = head.next
+			fn   = head.fn
+		)
 		head.prev = nil
 		head.next = nil
 		head.fn = nil
 		nodePool.Put(head)
-		xcall.Call(fn)
+		if c.epoch.Load() == epoch {
+			xcall.Call(fn)
+		}
 		head = next
 	}
-
-	c.head = nil
-	c.tail = nil
-	c.canceled = false
+	// Do not reset c here. A callback may have already reused it.
 }
 
 // FireTail executes the chain from the tail.
 func (c *Chain) FireTail() {
-	if c.canceled {
+	var (
+		tail  = c.tail
+		epoch = c.epoch.Load()
+	)
+	if epoch&1 != 0 {
 		return
 	}
 
 	// Detach the chain first so that a callback releasing or cancelling the chain cannot recycle
 	// a node that is still pending in this loop.
-	tail := c.tail
 	c.head = nil
 	c.tail = nil
-
 	for tail != nil {
-		prev := tail.prev
-		fn := tail.fn
+		var (
+			prev = tail.prev
+			fn   = tail.fn
+		)
 		tail.prev = nil
 		tail.next = nil
 		tail.fn = nil
 		nodePool.Put(tail)
-		xcall.Call(fn)
+		if c.epoch.Load() == epoch {
+			xcall.Call(fn)
+		}
 		tail = prev
 	}
-
-	c.head = nil
-	c.tail = nil
-	c.canceled = false
+	// Do not reset c here. A callback may have already reused it.
 }
 
 // Cancel cancels execution of the chain.
 func (c *Chain) Cancel() {
-	c.canceled = true
+	c.epoch.Or(1)
 }
 
 // Recover restores the chain after it has been canceled.
 func (c *Chain) Recover() {
-	c.canceled = false
+	c.epoch.And(^uint32(1))
 }
 
 // Release releases the chain.
 func (c *Chain) Release() {
+	c.epoch.Store((c.epoch.Load() &^ 1) + 2)
 	c.releaseNodes()
 	c.head = nil
 	c.tail = nil
-	c.canceled = false
 }
 
 // releaseNodes returns every link node to the pool without touching the chain state.

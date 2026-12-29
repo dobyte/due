@@ -18,12 +18,12 @@ type tokenBucket struct {
 }
 
 // newTokenBucket creates a full bucket with the given capacity and refill rate in tokens per second.
-func newTokenBucket(cap, rate float64) *tokenBucket {
-	return &tokenBucket{
+func newTokenBucket(cap, rate float64, now time.Time) tokenBucket {
+	return tokenBucket{
 		cap:          cap,
 		num:          cap,
 		rate:         rate,
-		lastFillTime: time.Now(),
+		lastFillTime: now,
 	}
 }
 

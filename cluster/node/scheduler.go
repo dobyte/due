@@ -1,8 +1,10 @@
 package node
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/queue"
@@ -15,13 +17,17 @@ import (
 // can be located with a bit operation).
 const relationShardNum = 256
 
+// One synchronous caller and at most 15 additional workers per scheduler.
+const maxEventWorkers = 15
+
 // relationShard is a shard of user binding relations.
 //
 // Relations are sharded by the low bits of the UID to dilute read-write lock contention; the struct
 // is padded to a 64-byte cache line to eliminate false sharing between adjacent shards.
+// Group users by kind within the shard to avoid allocating a map for each user.
 type relationShard struct {
 	rw        sync.RWMutex
-	relations map[int64]map[string]*Actor
+	relations map[string]map[int64]*Actor
 	_         [32]byte
 }
 
@@ -30,13 +36,21 @@ type relationShard struct {
 // It is responsible for creating and destroying actors as well as maintaining the relations between
 // users and actors and dispatching messages.
 type Scheduler struct {
-	node   *Node
-	rw     sync.RWMutex // Protects the lifetime consistency of actors/kinds/routes
-	actors sync.Map
-	routes sync.Map
-	kinds  sync.Map
-	events sync.Map                        // Event subscriptions of schedulable actors (cluster.Event → *eventEntity)
-	shards [relationShardNum]relationShard // Shards of the binding relations between users and actors
+	delivery         context.Context
+	stopDelivery     context.CancelFunc
+	eventWorkers     chan struct{}
+	broadcastTimeout time.Duration
+	broadcasts       atomic.Uint64
+	pendingTargets   atomic.Uint64
+	broadcastNanos   atomic.Int64
+	expiredTargets   atomic.Uint64
+	node             *Node
+	rw               sync.RWMutex // Protects the lifetime consistency of actors/kinds/routes
+	actors           sync.Map
+	routes           sync.Map
+	kinds            sync.Map
+	events           sync.Map                        // Event subscriptions of schedulable actors (cluster.Event → *eventEntity)
+	shards           [relationShardNum]relationShard // Shards of the binding relations between users and actors
 }
 
 // kindEntity is a kind entity.
@@ -51,15 +65,12 @@ type kindEntity struct {
 
 // eventEntity holds the schedulable actors that registered a handler for one event.
 //
-// It indexes event subscriptions so that dispatch visits only the subscribed actors instead of
-// scanning every actor of the node. Registration and removal are O(1); dispatch copies the members
-// while holding the read lock and delivers after releasing it, so a slow actor cannot block
-// registration. An empty entity is kept after its last actor is removed: the number of distinct
-// events is bounded by the registered handlers, and keeping it avoids a load-or-store race with a
-// concurrent registration.
+// Readers share an immutable snapshot until membership changes. Keep empty entities so a
+// concurrent registration never adds a subscriber to an entity removed from the index.
 type eventEntity struct {
-	mu     sync.RWMutex
+	mu     sync.Mutex
 	actors map[*Actor]struct{}
+	cached atomic.Pointer[[]*Actor]
 }
 
 // newEventEntity creates an event entity subscribed by act.
@@ -70,34 +81,50 @@ func newEventEntity(act *Actor) *eventEntity {
 // add subscribes act to the event.
 func (e *eventEntity) add(act *Actor) {
 	e.mu.Lock()
-	e.actors[act] = struct{}{}
+	if _, ok := e.actors[act]; !ok {
+		e.actors[act] = struct{}{}
+		e.cached.Store(nil)
+	}
 	e.mu.Unlock()
 }
 
 // remove unsubscribes act from the event.
 func (e *eventEntity) remove(act *Actor) {
 	e.mu.Lock()
-	delete(e.actors, act)
+	if _, ok := e.actors[act]; ok {
+		delete(e.actors, act)
+		e.cached.Store(nil)
+	}
 	e.mu.Unlock()
 }
 
-// snapshot returns the current subscribers.
+// snapshot returns a read-only slice. Dispatch never holds the membership lock.
 func (e *eventEntity) snapshot() []*Actor {
-	e.mu.RLock()
+	if cached := e.cached.Load(); cached != nil {
+		return *cached
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if cached := e.cached.Load(); cached != nil {
+		return *cached
+	}
 	actors := make([]*Actor, 0, len(e.actors))
 	for act := range e.actors {
 		actors = append(actors, act)
 	}
-	e.mu.RUnlock()
-
+	e.cached.Store(&actors)
 	return actors
 }
 
 // newScheduler creates a new scheduler for the given node server.
 func newScheduler(node *Node) *Scheduler {
-	s := &Scheduler{node: node}
+	s := &Scheduler{node: node, eventWorkers: make(chan struct{}, maxEventWorkers)}
+	if node != nil && node.opts != nil {
+		s.broadcastTimeout = node.opts.eventBroadcastTimeout
+	}
+	s.delivery, s.stopDelivery = context.WithCancel(context.Background())
 	for i := range s.shards {
-		s.shards[i].relations = make(map[int64]map[string]*Actor)
+		s.shards[i].relations = make(map[string]map[int64]*Actor)
 	}
 	return s
 }
@@ -178,7 +205,7 @@ func (s *Scheduler) spawn(creator Creator, opts ...ActorOption) (*Actor, error) 
 	s.rw.Unlock()
 
 	xcall.Go(act.dispatch)
-	xcall.Call(act.processor.Start)
+	act.startProcessor()
 
 	return act, nil
 }
@@ -192,20 +219,23 @@ func (s *Scheduler) kill(kind, id string) bool {
 	}
 }
 
-// remove removes an actor from the scheduler's actor table. The user binding relations are cleaned
-// up by destroy. It returns the removed actor instance and whether the actor exists.
+// remove removes the current actor by PID, as requested by Proxy.Kill.
 func (s *Scheduler) remove(kind, id string) (*Actor, bool) {
 	s.rw.Lock()
-	defer s.rw.Unlock()
-
-	act, ok := s.load(kind, id)
+	value, ok := s.actors.LoadAndDelete(kind + "/" + id)
+	s.rw.Unlock()
 	if !ok {
 		return nil, false
 	}
+	return value.(*Actor), true
+}
 
-	s.actors.Delete(act.PID())
-
-	return act, true
+// removeInstance removes only this incarnation. A stale handle cannot kill its successor.
+func (s *Scheduler) removeInstance(act *Actor) bool {
+	s.rw.Lock()
+	removed := s.actors.CompareAndDelete(act.PID(), act)
+	s.rw.Unlock()
+	return removed
 }
 
 // load loads an actor. It returns the actor instance and whether the actor exists.
@@ -238,105 +268,78 @@ func (s *Scheduler) bindActor(uid int64, kind, id string) error {
 		return errors.ErrNotFoundActor
 	}
 
-	// Verify that the actor is still started, so that a concurrent kill/destroy does not leave a
-	// dangling relation to a destroyed actor.
+	var (
+		relations map[int64]*Actor
+		previous  *Actor
+		sh        = s.shard(uid)
+	)
+	sh.rw.Lock()
+	defer sh.rw.Unlock()
+
 	if !act.started() {
 		return errors.ErrActorNotStarted
 	}
-
-	// Register into the actor's binding table before writing the scheduler relation, so that a
-	// concurrent destroy scanning binds can clean up this binding.
-	act.bindUser(uid)
-
-	sh := s.shard(uid)
-
-	sh.rw.Lock()
-	relations, ok := sh.relations[uid]
-	if !ok {
-		relations = make(map[string]*Actor)
-		sh.relations[uid] = relations
+	relations = sh.relations[kind]
+	previous = relations[uid]
+	if previous == act {
+		return nil
 	}
-	relations[act.Kind()] = act
-	sh.rw.Unlock()
 
-	// Re-verify the actor state: when racing with kill/destroy, reclaim the binding that has been
-	// written to avoid a dangling relation.
+	// Publish the reverse entry before the last state check. A destroy that missed
+	// this entry has already changed the state. Keep the previous binding on failure.
+	act.bindUser(uid)
 	if !act.started() {
 		act.unbindUser(uid)
-		s.doUnbindActor(uid, act.Kind(), act)
 		return errors.ErrActorNotStarted
 	}
-
+	if previous != nil {
+		previous.unbindUser(uid)
+	}
+	if relations == nil {
+		relations = make(map[int64]*Actor)
+		sh.relations[kind] = relations
+	}
+	relations[uid] = act
 	return nil
 }
 
-// unbindActor removes the binding relation between a user and an actor. It returns an error when the
-// user or actor relation does not exist.
+// unbindActor removes the current binding regardless of which actor owns it.
 func (s *Scheduler) unbindActor(uid int64, kind string) error {
-	sh := s.shard(uid)
-
-	sh.rw.RLock()
-	relations, ok := sh.relations[uid]
-	if !ok {
-		sh.rw.RUnlock()
+	if !s.doUnbindActor(uid, kind, nil) {
 		return errors.ErrNotFoundActor
 	}
-	act, ok := relations[kind]
-	sh.rw.RUnlock()
-
-	if !ok {
-		return errors.ErrNotFoundActor
-	}
-
-	if act.unbindUser(uid) {
-		s.doUnbindActor(uid, kind, act)
-	}
-
 	return nil
 }
 
-// unbindAllActor removes all user binding relations of an actor.
-//
-// Each shard is located and locked per user, so that scanning the binding table does not hold the
-// global lock and block the message dispatch of the whole node.
+// unbindAllActor removes the remaining bindings one user shard at a time.
 func (s *Scheduler) unbindAllActor(act *Actor) {
 	act.binds.Range(func(k, _ any) bool {
 		s.doUnbindActor(k.(int64), act.Kind(), act)
-
-		act.binds.Delete(k)
-
 		return true
 	})
 }
 
-// doUnbindActor removes the binding relation between a user and an actor.
-//
-// It deletes the relation only when the current binding still points to act, preventing the removal
-// of a relation the user has re-bound to a new actor of the same kind. It reports whether the
-// unbinding succeeded.
-func (s *Scheduler) doUnbindActor(uid int64, kind string, act *Actor) bool {
-	sh := s.shard(uid)
-
+// doUnbindActor updates both indexes under the same shard lock. During destruction
+// only remove bindings that still belong to the actor being destroyed.
+func (s *Scheduler) doUnbindActor(uid int64, kind string, expected *Actor) bool {
+	var (
+		relations map[int64]*Actor
+		current   *Actor
+		sh        = s.shard(uid)
+	)
 	sh.rw.Lock()
-	relations, ok := sh.relations[uid]
-	if !ok {
-		sh.rw.Unlock()
+	defer sh.rw.Unlock()
+
+	relations = sh.relations[kind]
+	current = relations[uid]
+	if current == nil || (expected != nil && current != expected) {
 		return false
 	}
-
-	current, ok := relations[kind]
-	if !ok || current != act {
-		sh.rw.Unlock()
-		return false
-	}
-
-	delete(relations, kind)
-
+	current.unbindUser(uid)
+	delete(relations, uid)
 	if len(relations) == 0 {
-		delete(sh.relations, uid)
+		delete(sh.relations, kind)
 	}
-	sh.rw.Unlock()
-
 	return true
 }
 
@@ -377,8 +380,9 @@ func (s *Scheduler) subscribeEvent(event cluster.Event, act *Actor) {
 		return
 	}
 
-	value, _ := s.events.LoadOrStore(event, newEventEntity(act))
-	value.(*eventEntity).add(act)
+	if value, loaded := s.events.LoadOrStore(event, newEventEntity(act)); loaded {
+		value.(*eventEntity).add(act)
+	}
 }
 
 // unsubscribeEvents unsubscribes act from every event it registered.
@@ -406,16 +410,9 @@ func (s *Scheduler) loadActor(uid int64, kind string) (*Actor, bool) {
 	sh := s.shard(uid)
 
 	sh.rw.RLock()
-	relations, ok := sh.relations[uid]
-	if ok {
-		if act, ok := relations[kind]; ok {
-			sh.rw.RUnlock()
-			return act, true
-		}
-	}
+	act, ok := sh.relations[kind][uid]
 	sh.rw.RUnlock()
-
-	return nil, false
+	return act, ok
 }
 
 // dispatch dispatches a message. It dispatches to the request or event handling flow according to
@@ -460,15 +457,103 @@ func (s *Scheduler) dispatchEvent(ctx Context) error {
 		return nil
 	}
 
-	actors := value.(*eventEntity).snapshot()
-
+	var (
+		pending []eventDelivery
+		start   = time.Now()
+		actors  = value.(*eventEntity).snapshot()
+	)
+	if len(actors) == 0 {
+		return nil
+	}
 	for _, act := range actors {
 		c := ctx.Clone()
-
-		if err := act.Next(c); err != nil {
+		if sent, err := act.enqueue(c, true, nil); err != nil {
 			c.release()
+		} else if !sent {
+			pending = append(pending, eventDelivery{act, c})
 		}
 	}
-
+	if len(pending) > 0 {
+		s.pendingTargets.Add(uint64(len(pending)))
+		if s.broadcastTimeout > 0 {
+			delivery, cancel := context.WithDeadline(s.delivery, start.Add(s.broadcastTimeout))
+			s.flushEvents(pending, delivery)
+			cancel()
+		} else {
+			s.flushEvents(pending, nil)
+		}
+	}
+	s.broadcastNanos.Add(int64(time.Since(start)))
+	s.broadcasts.Add(1)
 	return nil
+}
+
+// EventBroadcastStats reports cumulative actor fanout for the lifetime of a node.
+type EventBroadcastStats struct {
+	Broadcasts     uint64        // Completed broadcasts with at least one subscriber.
+	PendingTargets uint64        // Targets that could not be delivered immediately.
+	ExpiredTargets uint64        // Targets dropped because the shared deadline expired.
+	Duration       time.Duration // Sum of completed broadcast durations.
+}
+
+// EventBroadcastStats returns an approximate snapshot, including concurrent broadcasts.
+func (p *Proxy) EventBroadcastStats() EventBroadcastStats {
+	s := p.node.scheduler
+	return EventBroadcastStats{
+		Broadcasts:     s.broadcasts.Load(),
+		PendingTargets: s.pendingTargets.Load(),
+		ExpiredTargets: s.expiredTargets.Load(),
+		Duration:       time.Duration(s.broadcastNanos.Load()),
+	}
+}
+
+type eventDelivery struct {
+	actor *Actor
+	ctx   Context
+}
+
+func (s *Scheduler) retryEvent(d eventDelivery, delivery context.Context) {
+	if _, err := d.actor.enqueue(d.ctx, false, delivery); err != nil {
+		if err == context.DeadlineExceeded {
+			s.expiredTargets.Add(1)
+		}
+		d.ctx.release()
+	}
+}
+
+// flushEvents joins all retries before the next synchronous dispatch. Each
+// actor occurs once per snapshot. Concurrent broadcasts share the helper
+// budget and always make progress on the calling goroutine.
+func (s *Scheduler) flushEvents(pending []eventDelivery, delivery context.Context) {
+	if len(pending) == 1 {
+		s.retryEvent(pending[0], delivery)
+		return
+	}
+	var (
+		wg   sync.WaitGroup
+		next atomic.Uint64
+		work = func() {
+			for {
+				i := next.Add(1) - 1
+				if i >= uint64(len(pending)) {
+					return
+				}
+				s.retryEvent(pending[i], delivery)
+			}
+		}
+	)
+launch:
+	for range min(len(pending)-1, cap(s.eventWorkers)) {
+		select {
+		case s.eventWorkers <- struct{}{}:
+			wg.Go(func() {
+				work()
+				<-s.eventWorkers
+			})
+		default:
+			break launch
+		}
+	}
+	work()
+	wg.Wait()
 }

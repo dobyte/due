@@ -29,7 +29,8 @@ type Discovery interface {
 type Watcher interface {
 	// Next returns the list of service instances.
 	Next() ([]*ServiceInstance, error)
-	// Stop stops watching.
+	// Stop stops watching. It must return promptly and unblock concurrent and future
+	// Next calls, even if releasing the underlying subscription fails.
 	Stop() error
 }
 

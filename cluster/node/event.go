@@ -96,7 +96,7 @@ func (e *event) Cancel() {
 
 // compareVersionExecDefer executes the defer call stack when the version matches.
 func (e *event) compareVersionExecDefer(version int32) {
-	if e.chain != nil && e.version.Load() == version {
+	if e.version.Load() == version && e.chain != nil {
 		e.chain.FireHead()
 	}
 }
@@ -128,7 +128,7 @@ func (e *event) Task(fn func(ctx Context)) {
 
 	version := e.incrVersion()
 
-	e.recoverDefer()
+	e.releaseDefer()
 
 	taskpool.Add(func() {
 		defer func() {
@@ -147,7 +147,12 @@ func (e *event) Task(fn func(ctx Context)) {
 //
 // It automatically cancels every function in the defer call stack.
 func (e *event) Next() error {
-	return e.node.scheduler.dispatch(e)
+	if err := e.node.scheduler.dispatch(e); err != nil {
+		return err
+	}
+	// Actors receive independent clones, so no Actor.Next cancels the source.
+	e.releaseDefer()
+	return nil
 }
 
 // Proxy returns the node proxy.
@@ -443,25 +448,26 @@ func (e *event) releaseDefer() {
 
 // compareVersionRecycle recycles the object when the version matches.
 func (e *event) compareVersionRecycle(version int32) {
-	if e.version.CompareAndSwap(version, 0) {
+	// Keep old stages from matching a new delivery after an early task return.
+	if e.version.CompareAndSwap(version, version+1) {
 		e.release()
 	}
 }
 
 // release releases the event object.
 func (e *event) release() {
+	e.reset()
+	e.node.evtPool.Put(e)
+}
+
+// reset retains the empty chain for the next delivery.
+func (e *event) reset() {
 	e.ctx = context.Background()
 	e.gid = ""
 	e.cid = 0
 	e.uid = 0
 	e.event = 0
-	e.version.Store(0)
 	e.actor.Store(nil)
 
-	if e.chain != nil {
-		e.chain.Release()
-		e.chain = nil
-	}
-
-	e.node.evtPool.Put(e)
+	e.releaseDefer()
 }

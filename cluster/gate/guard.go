@@ -62,21 +62,6 @@ type ipEntry struct {
 	lastSeen    int64                  // last admission, removal or strike, relative to the epoch
 }
 
-// connRef pairs an admitted connection with the ID it had when it was captured.
-//
-// Server connection objects are recycled and reused, so a delayed close must compare the captured
-// ID with [network.Conn.CloseIf] instead of reading the current connection ID.
-type connRef struct {
-	id   int64
-	conn network.Conn
-}
-
-// newConnRef pairs conn with the ID captured for this connection generation. The ID must be read
-// while conn still represents the tracked connection, or taken from the admission-time entry key.
-func newConnRef(id int64, conn network.Conn) connRef {
-	return connRef{id: id, conn: conn}
-}
-
 // strikeResult describes the connections to close and the ban expiration after a violation.
 type strikeResult struct {
 	conns []connRef

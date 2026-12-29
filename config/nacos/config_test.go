@@ -18,6 +18,7 @@ import (
 
 func init() {
 	source := nacos.NewSource(
+		nacos.WithFiles("*"),
 		nacos.WithUsername("nacos"),
 		nacos.WithPassword("nacos"),
 		nacos.WithMode(config.ReadWrite),

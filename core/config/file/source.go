@@ -21,17 +21,17 @@ const Name = "file"
 type Source struct {
 	path     string
 	mode     config.Mode
-	files    []string    // Selected files; empty means every file under the source path
+	files    []string    // Selected files relative to the source path
 	watchers sync.Map    // Watcher set
 	closed   atomic.Bool // Whether the source has been closed
 }
 
 var _ config.Source = &Source{}
 
-// NewSource returns a file-based config source rooted at path with the given mode. The optional
-// files select the files to load, store and watch, relative to path; an entry is an exact path
-// unless it contains "*", which matches any sequence of characters. When files is empty, every
-// file under the source path is available.
+// NewSource returns a file-based config source rooted at path with the given mode.
+// The file list selects relative paths to load, store and watch. Only "*" acts as
+// a wildcard, matching any sequence of characters. An empty list selects no files.
+// Use "*" to select all files.
 func NewSource(path string, mode config.Mode, files ...string) *Source {
 	return &Source{path: strings.TrimSuffix(path, "/"), mode: mode, files: config.NormalizeFiles(files)}
 }
@@ -41,8 +41,8 @@ func (s *Source) Name() string {
 	return Name
 }
 
-// Load loads the configuration of the first non-empty file, or every file under the source path
-// when file is empty or not given. Any further entries are ignored. It reports
+// Load loads the first requested file, or all selected files when the first argument
+// is empty or omitted. Any further entries are ignored. It reports
 // [errors.ErrClosedConfigSource] once the source has been closed.
 func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configuration, error) {
 	if s.closed.Load() {
@@ -54,6 +54,14 @@ func (s *Source) Load(ctx context.Context, file ...string) ([]*config.Configurat
 	}
 
 	explicit := len(file) > 0 && file[0] != ""
+	if len(s.files) == 0 {
+		if explicit {
+			return nil, errors.ErrFileNotConfigured
+		}
+
+		return nil, nil
+	}
+
 	path := s.path
 
 	if explicit {
@@ -117,6 +125,10 @@ func (s *Source) Store(ctx context.Context, file string, content []byte) error {
 		return err
 	}
 
+	if len(s.files) == 0 {
+		return errors.ErrFileNotConfigured
+	}
+
 	info, err := os.Stat(s.path)
 	if err != nil {
 		return err
@@ -176,11 +188,10 @@ func checkFilePath(root, file string) error {
 	return nil
 }
 
-// matchFile reports whether path is selected by the configured files. When no file is configured,
-// every path is selected.
+// matchFile reports whether path is selected by the configured files.
 func (s *Source) matchFile(path string) bool {
 	if len(s.files) == 0 {
-		return true
+		return false
 	}
 
 	absPath, err := filepath.Abs(path)

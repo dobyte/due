@@ -455,3 +455,78 @@ func TestNocopyBuffer_BytesSingleNested(t *testing.T) {
 		t.Error("Bytes() mismatch")
 	}
 }
+
+func TestNocopyWriterBytesLifetime(t *testing.T) {
+	var (
+		nodes  []*buffer.NocopyNode
+		outer  *buffer.NocopyBuffer
+		header = buffer.NewWriterWithCapacity(2)
+		body   = buffer.NewBytes([]byte("body"))
+		pair   = buffer.NewNocopyBuffer(header, body)
+	)
+	header.WriteString("ab")
+	if pair.Nodes() != 2 || pair.Len() != 6 || string(pair.Slice(1, 4)) != "bbo" {
+		t.Fatal("unexpected pair layout")
+	}
+	pair.VisitNodes(func(n *buffer.NocopyNode) bool {
+		nodes = append(nodes, n)
+		return true
+	})
+	if len(nodes) != 2 || nodes[0] == nodes[1] || !pair.Slide(3) || nodes[0].Len() != 0 || string(nodes[1].Bytes()) != "ody" {
+		t.Fatal("sliding across the header must drop only the first node")
+	}
+	pair.Mount([]byte("!"))
+	outer = buffer.NewNocopyBuffer([]byte(">"), pair)
+	outer.Delay(2)
+	outer.Release()
+	if string(outer.Bytes()) != ">ody!" {
+		t.Fatal("nested pair released too early")
+	}
+	outer.Release()
+	if nodes[1].Len() != 0 || body.Len() != 0 || pair.Nodes() != 0 {
+		t.Fatal("last release retained nested body")
+	}
+	if b := buffer.NewNocopyBuffer((*buffer.Writer)(nil), (*buffer.Bytes)(nil)); b.Nodes() != 0 || b.Len() != 0 {
+		t.Fatal("typed nil blocks must be ignored")
+	}
+}
+
+func TestNocopyWriterRawLifetime(t *testing.T) {
+	var (
+		nested *buffer.NocopyBuffer
+		header = buffer.NewWriterWithCapacity(2)
+		raw    = []byte("body")
+		pair   = buffer.NewNocopyBuffer(header, raw)
+	)
+	header.WriteString("ab")
+	raw[0] = 'B'
+	if pair.Nodes() != 2 || pair.Len() != 6 || string(pair.Slice(1, 4)) != "bBo" {
+		t.Fatal("raw payload must remain a separate borrowed segment")
+	}
+	if !pair.Slide(3) || header.Len() != 0 || &pair.Bytes()[0] != &raw[1] {
+		t.Fatal("sliding across the header must retain a view of the payload")
+	}
+	nested = buffer.NewNocopyBuffer([]byte(">"), pair)
+	nested.Delay(2)
+	nested.Release()
+	if string(nested.Bytes()) != ">ody" {
+		t.Fatal("premature release")
+	}
+	nested.Release()
+	if pair.Nodes() != 0 || string(raw) != "Body" {
+		t.Fatal("release changed the caller's slice")
+	}
+
+	for _, empty := range [][]byte{nil, {}} {
+		var (
+			b *buffer.NocopyBuffer
+			h = buffer.NewWriterWithCapacity(1)
+		)
+		h.WriteString("x")
+		b = buffer.NewNocopyBuffer(h, empty)
+		if b.Nodes() != 1 || string(b.Bytes()) != "x" {
+			t.Fatal("empty byte slices must be ignored")
+		}
+		b.Release()
+	}
+}

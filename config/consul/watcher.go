@@ -42,6 +42,9 @@ func newWatcher(ctx context.Context, s *Source) (*watcher, error) {
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	w.source = s
 	w.chWatch = make(chan []*config.Configuration, 2)
+	if len(s.opts.files) == 0 {
+		return w, nil
+	}
 	w.configs = make(map[string]*config.Configuration)
 
 	// Parse the plan once so that an invalid plan is reported to the caller instead of being retried

@@ -10,6 +10,7 @@ type subscription struct {
 	eb      *Eventbus
 	topic   string
 	handler eventbus.EventHandler
+	index   int // Membership slot, guarded by consumer.rw.
 }
 
 // Unsubscribe cancels the subscription.

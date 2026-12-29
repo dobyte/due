@@ -180,8 +180,7 @@ func WithClientHeartbeatInterval(heartbeatInterval time.Duration) ClientOption {
 
 // WithClientCloseTimeout sets the graceful close timeout.
 //
-// The timeout is used both as the drain wait limit for a graceful close and as the retransmission
-// dwell time after closing. A value less than or equal to 0 is ignored.
+// One deadline covers queue drain, stream writes and FIN retransmission. A value less than or equal to 0 is ignored.
 func WithClientCloseTimeout(timeout time.Duration) ClientOption {
 	return func(o *clientOptions) {
 		if timeout > 0 {

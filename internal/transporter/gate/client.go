@@ -35,10 +35,12 @@ func PushReqHeadroom() int {
 
 // Bind binds the connection cid and user uid together.
 func (c *Client) Bind(ctx context.Context, cid, uid int64) error {
-	seq := c.doGenSequence()
-	req := protocol.EncodeBindReq(seq, cid, uid)
+	var (
+		seq = c.doGenSequence()
+		req = protocol.EncodeBindReqFrame(seq, cid, uid)
+	)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return err
 	}
@@ -56,10 +58,12 @@ func (c *Client) Bind(ctx context.Context, cid, uid int64) error {
 
 // Unbind unbinds the user from its connection.
 func (c *Client) Unbind(ctx context.Context, uid int64) error {
-	seq := c.doGenSequence()
-	req := protocol.EncodeUnbindReq(seq, uid)
+	var (
+		seq = c.doGenSequence()
+		req = protocol.EncodeUnbindReqFrame(seq, uid)
+	)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return err
 	}
@@ -77,10 +81,12 @@ func (c *Client) Unbind(ctx context.Context, uid int64) error {
 
 // GetIP returns the client IP of the target session.
 func (c *Client) GetIP(ctx context.Context, kind cluster.Session, target int64) (string, error) {
-	seq := c.doGenSequence()
-	req := protocol.EncodeGetIPReq(seq, kind, target)
+	var (
+		seq = c.doGenSequence()
+		req = protocol.EncodeGetIPReqFrame(seq, kind, target)
+	)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return "", err
 	}
@@ -99,9 +105,9 @@ func (c *Client) GetIP(ctx context.Context, kind cluster.Session, target int64) 
 // Stat returns the total number of sessions of the given kind.
 func (c *Client) Stat(ctx context.Context, kind cluster.Session) (int64, error) {
 	seq := c.doGenSequence()
-	req := protocol.EncodeStatReq(seq, kind)
+	req := protocol.EncodeStatReqFrame(seq, kind)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return 0, err
 	}
@@ -120,9 +126,9 @@ func (c *Client) Stat(ctx context.Context, kind cluster.Session) (int64, error) 
 // IsOnline reports whether the target session is online.
 func (c *Client) IsOnline(ctx context.Context, kind cluster.Session, target int64) (bool, error) {
 	seq := c.doGenSequence()
-	req := protocol.EncodeIsOnlineReq(seq, kind, target)
+	req := protocol.EncodeIsOnlineReqFrame(seq, kind, target)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return false, err
 	}
@@ -140,10 +146,12 @@ func (c *Client) IsOnline(ctx context.Context, kind cluster.Session, target int6
 
 // Disconnect disconnects the target session.
 func (c *Client) Disconnect(ctx context.Context, kind cluster.Session, target int64, force bool) error {
-	seq := c.doGenSequence()
-	req := protocol.EncodeDisconnectReq(seq, kind, target, force)
+	var (
+		seq = c.doGenSequence()
+		req = protocol.EncodeDisconnectReqFrame(seq, kind, target, force)
+	)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return err
 	}
@@ -161,31 +169,33 @@ func (c *Client) Disconnect(ctx context.Context, kind cluster.Session, target in
 
 // Push pushes a message to the target. When ack is true it waits for the response.
 func (c *Client) Push(ctx context.Context, kind cluster.Session, target int64, disconnect bool, buf buffer.Buffer, ack bool) error {
+	var (
+		seq uint64
+		req buffer.Buffer
+	)
 	if ack {
-		seq := c.doGenSequence()
-		req := protocol.EncodePushReq(seq, kind, target, disconnect, buf)
-
-		res, err := c.cli.Call(ctx, seq, req)
-		if err != nil {
-			return err
-		}
-
-		code, err := protocol.DecodePushRes(res)
-
-		res.Release()
-
-		if err != nil {
-			return err
-		} else {
-			return codes.CodeToError(code)
-		}
-	} else {
-		if payload, ok := buf.(*buffer.Bytes); ok {
-			return c.cli.Push(ctx, protocol.EncodePushReqBuffer(0, kind, target, disconnect, payload), target)
-		}
-
-		return c.cli.Push(ctx, protocol.EncodePushReq(0, kind, target, disconnect, buf), target)
+		seq = c.doGenSequence()
 	}
+	if payload, ok := buf.(*buffer.Bytes); ok {
+		req = protocol.EncodePushFrame(seq, kind, target, disconnect, payload)
+	} else {
+		req = protocol.EncodePushReq(seq, kind, target, disconnect, buf)
+	}
+	if !ack {
+		return c.cli.Push(ctx, req, target)
+	}
+
+	// ACKs use round-robin selection, independent of the target.
+	res, err := c.cli.CallFrame(ctx, seq, req)
+	if err != nil {
+		return err
+	}
+	code, err := protocol.DecodePushRes(res)
+	res.Release()
+	if err != nil {
+		return err
+	}
+	return codes.CodeToError(code)
 }
 
 // Multicast pushes a message to multiple targets. When ack is true it waits for the response and
@@ -287,9 +297,9 @@ func (c *Client) Subscribe(ctx context.Context, kind cluster.Session, targets []
 	}
 
 	seq := c.doGenSequence()
-	req := protocol.EncodeSubscribeReq(seq, kind, targets, channel)
+	req := protocol.EncodeSubscribeReqFrame(seq, kind, targets, channel)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return err
 	}
@@ -316,9 +326,9 @@ func (c *Client) Unsubscribe(ctx context.Context, kind cluster.Session, targets 
 	}
 
 	seq := c.doGenSequence()
-	req := protocol.EncodeUnsubscribeReq(seq, kind, targets, channel)
+	req := protocol.EncodeUnsubscribeReqFrame(seq, kind, targets, channel)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return err
 	}
@@ -336,10 +346,12 @@ func (c *Client) Unsubscribe(ctx context.Context, kind cluster.Session, targets 
 
 // GetState returns the state of the gate.
 func (c *Client) GetState(ctx context.Context) (cluster.State, error) {
-	seq := c.doGenSequence()
-	req := protocol.EncodeGetStateReq(seq)
+	var (
+		seq = c.doGenSequence()
+		req = protocol.EncodeGetStateReqFrame(seq)
+	)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return 0, err
 	}
@@ -357,10 +369,12 @@ func (c *Client) GetState(ctx context.Context) (cluster.State, error) {
 
 // SetState sets the state of the gate.
 func (c *Client) SetState(ctx context.Context, state cluster.State) error {
-	seq := c.doGenSequence()
-	req := protocol.EncodeSetStateReq(seq, state)
+	var (
+		seq = c.doGenSequence()
+		req = protocol.EncodeSetStateReqFrame(seq, state)
+	)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return err
 	}

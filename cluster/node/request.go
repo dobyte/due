@@ -8,6 +8,7 @@ package node
 import (
 	"context"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +23,9 @@ import (
 	"github.com/jinzhu/copier"
 )
 
+// Bound the pool grades used for local messages and private hook snapshots.
+const maxPooledPayload = 64 << 10
+
 // request is a request context.
 type request struct {
 	node      *Node
@@ -35,8 +39,11 @@ type request struct {
 	route     int32                 // Message route number
 	message   any                   // Message data
 	plaintext []byte                // Message plaintext
+	plainBuf  *buffer.Bytes         // Owned only by an asynchronous hook snapshot
 	cache     []byte                // Serialized message cache, reused across clones to avoid re-serializing
 	version   atomic.Int32          // Version number
+	routeHook bool                  // Hook or its detached task, never owns the main route
+	hookCopy  bool                  // Only detached hook tasks own their snapshot bytes
 	chain     *chains.Chain         // Call chain
 	actor     atomic.Pointer[Actor] // Current actor
 }
@@ -158,13 +165,18 @@ func (r *request) Cancel() {
 // compareVersionExecDefer fires the head of the defer call chain when the given version is still
 // current.
 func (r *request) compareVersionExecDefer(version int32) {
-	if r.chain != nil && r.loadVersion() == version {
+	// A task can already be installing its own chain on the same request.
+	if r.loadVersion() == version && r.chain != nil {
 		r.chain.FireHead()
 	}
 }
 
 // Clone clones the Context.
 func (r *request) Clone() Context {
+	return r.clone(false)
+}
+
+func (r *request) clone(hook bool) *request {
 	c := r.node.reqPool.Get().(*request)
 	c.ctx = r.ctx
 	c.gid = r.gid
@@ -174,9 +186,15 @@ func (r *request) Clone() Context {
 	c.pid = r.pid
 	c.seq = r.seq
 	c.route = r.route
+	c.routeHook = hook
+	c.hookCopy = hook
 	c.actor.Store(r.actor.Load())
 
 	switch m := r.message.(type) {
+	case *buffer.Bytes:
+		c.message = clonePayload(m.Bytes(), hook)
+	case *buffer.NocopyBuffer:
+		c.message = cloneSegments(m, hook)
 	case buffer.Buffer:
 		message := make([]byte, m.Len())
 		offset := 0
@@ -186,9 +204,7 @@ func (r *request) Clone() Context {
 		})
 		c.message = message
 	case []byte:
-		message := make([]byte, len(m))
-		copy(message, m)
-		c.message = message
+		c.message = clonePayload(m, hook)
 	default:
 		// Cache the serialization result on the request so that repeated clones (for example when
 		// forwarding a message to multiple actors) serialize only once.
@@ -209,9 +225,53 @@ func (r *request) Clone() Context {
 
 	// The plaintext may share its backing array with the message of this request, and the message is
 	// released once the request is recycled; copy it to keep the clone independent.
-	c.plaintext = slices.Clone(r.plaintext)
+	if hook && len(r.plaintext) > 0 && len(r.plaintext) <= maxPooledPayload {
+		c.plainBuf = buffer.MallocBytes(len(r.plaintext))
+		c.plaintext = c.plainBuf.Bytes()[:len(r.plaintext):len(r.plaintext)]
+		copy(c.plaintext, r.plaintext)
+	} else {
+		c.plaintext = slices.Clone(r.plaintext)
+	}
 
 	return c
+}
+
+// Keep the concrete receiver so the visitor and its cursor can stay on the stack.
+func cloneSegments(src *buffer.NocopyBuffer, hook bool) any {
+	var (
+		buf  *buffer.Bytes
+		data []byte
+		dst  []byte
+		size = src.Len()
+	)
+	if hook && size > 0 && size <= maxPooledPayload {
+		buf = buffer.MallocBytes(size)
+		data = buf.Bytes()
+	} else {
+		data = make([]byte, size)
+	}
+	dst = data
+	src.VisitBytes(func(part []byte) bool {
+		dst = dst[copy(dst, part):]
+		return true
+	})
+	if buf != nil {
+		// Match the zero-filled slice fallback even for a short visit.
+		clear(dst)
+		return buf
+	}
+	return data
+}
+
+// A hook task always releases its private request. Public clones retain
+// their independent byte slices.
+func clonePayload(data []byte, hook bool) any {
+	if hook && len(data) > 0 && len(data) <= maxPooledPayload {
+		buf := buffer.MallocBytes(len(data))
+		copy(buf.Bytes(), data)
+		return buf
+	}
+	return slices.Clone(data)
 }
 
 // Task submits a task.
@@ -219,35 +279,75 @@ func (r *request) Clone() Context {
 // It is recommended over taskpool.Add and go func. Calling it cancels every function of the defer
 // call chain automatically.
 //
-// Task must be called at most once per context and must not be combined with Next. The task
-// shares the context object, which is recycled and has its fields cleared once the latest stage
-// finishes; overlapping stages would otherwise observe a cleared context.
+// Task must be called at most once per context and must not be combined with Next.
+// A route hook borrows the request, so only its task receives a private copy.
 func (r *request) Task(fn func(ctx Context)) {
 	if !r.node.doAddWait() {
 		return
 	}
 
-	version := r.incrVersion()
+	// Drop the previous stage's callbacks only after the node accepts the task.
+	r.releaseDefer()
+	if r.routeHook {
+		// The router still needs the original request. A hook task must not
+		// invoke the post-route hook again when its copy is recycled.
+		r = r.clone(true)
+	}
 
-	r.recoverDefer()
+	r.submitTask(fn)
+}
 
-	taskpool.Add(func() {
-		defer func() {
-			r.compareVersionExecDefer(version)
+// requestTask binds a worker entry point once instead of allocating a closure
+// per submission. The task pool owns the descriptor until the worker starts.
+type requestTask struct {
+	run     func()
+	req     *request
+	fn      func(Context)
+	version int32
+}
 
-			r.compareVersionRecycle(version)
+var requestTasks sync.Pool
 
-			r.node.doDoneWait()
-		}()
+func (r *request) submitTask(fn func(Context)) {
+	task, _ := requestTasks.Get().(*requestTask)
+	if task == nil {
+		task = new(requestTask)
+		task.run = task.execute
+	}
+	task.req = r
+	task.fn = fn
+	task.version = r.incrVersion()
+	taskpool.Add(task.run)
+}
 
-		fn(r)
-	})
+func (task *requestTask) execute() {
+	var (
+		r       = task.req
+		fn      = task.fn
+		version = task.version
+		node    = r.node
+	)
+	// Only use locals after Put. Another worker may reuse the descriptor
+	// while this callback is blocked or unwinding a panic.
+	task.req = nil
+	task.fn = nil
+	requestTasks.Put(task)
+
+	defer func() {
+		r.compareVersionExecDefer(version)
+		r.compareVersionRecycle(version)
+		node.doDoneWait()
+	}()
+	fn(r)
 }
 
 // Next dispatches the message to the next stage.
 //
 // Calling it cancels every function of the defer call chain automatically.
 func (r *request) Next() error {
+	if r.routeHook {
+		return errors.ErrIllegalOperation
+	}
 	return r.node.scheduler.dispatch(r)
 }
 
@@ -452,18 +552,9 @@ func (r *request) Deliver(args *cluster.DeliverArgs) error {
 func (r *request) Reply(message *cluster.Message) error {
 	switch {
 	case r.gid != "": // From a gateway
-		return r.node.proxy.Push(r.ctx, &cluster.PushArgs{
-			GID:     r.gid,
-			Kind:    cluster.Conn,
-			Target:  r.cid,
-			Message: message,
-		})
+		return r.replyGate(message)
 	case r.pid != "": // From an actor
-		if actor, ok := r.node.scheduler.doLoad(r.pid); ok {
-			return actor.Deliver(r.uid, message)
-		}
-
-		return nil
+		return r.replyActor(message)
 	case r.nid != "": // From another node
 		if r.nid == r.node.opts.id {
 			return nil
@@ -479,8 +570,31 @@ func (r *request) Reply(message *cluster.Message) error {
 	}
 }
 
+func (r *request) replyGate(message *cluster.Message) error {
+	return r.node.proxy.Push(r.ctx, &cluster.PushArgs{
+		GID:     r.gid,
+		Kind:    cluster.Conn,
+		Target:  r.cid,
+		Message: message,
+	})
+}
+
+func (r *request) replyActor(message *cluster.Message) error {
+	if actor, ok := r.node.scheduler.doLoad(r.pid); ok {
+		return actor.Deliver(r.uid, message)
+	}
+	return nil
+}
+
 // Response responds with a message.
 func (r *request) Response(message any) error {
+	// Keep gateway and actor envelopes on the stack, separate from remote delivery.
+	if r.gid != "" {
+		return r.replyGate(&cluster.Message{Route: r.route, Seq: r.seq, Data: message})
+	}
+	if r.pid != "" {
+		return r.replyActor(&cluster.Message{Route: r.route, Seq: r.seq, Data: message})
+	}
 	return r.Reply(&cluster.Message{
 		Route: r.route,
 		Seq:   r.seq,
@@ -561,8 +675,11 @@ func (r *request) releaseDefer() {
 
 // compareVersionRecycle recycles the request object after comparing the version number.
 func (r *request) compareVersionRecycle(version int32) {
-	if r.version.CompareAndSwap(version, 0) {
-		if r.node.router.postRouteHandler != nil {
+	// A task may finish and return r to the pool before its caller unwinds.
+	// Advance the version so an old stage cannot match the next request.
+	if r.version.CompareAndSwap(version, version+1) {
+		if !r.routeHook && r.node.router.postRouteHandler != nil {
+			r.routeHook = true
 			safeCallContextHandler(r.node.router.postRouteHandler, r)
 		}
 
@@ -572,12 +689,18 @@ func (r *request) compareVersionRecycle(version int32) {
 
 // release releases the request object.
 //
-// The version is already zero here: compareVersionRecycle resets it through the successful
-// compare-and-swap, and the enqueue paths that release an unhandled request either never
-// increment it or decrement it again on failure. The chain object is retained for reuse by the
-// next pooled request.
+// Keep the version across pool cycles. The chain object is retained for reuse.
 func (r *request) release() {
+	if r.plainBuf != nil {
+		clear(r.plainBuf.Bytes())
+		r.plainBuf.Release()
+		r.plainBuf = nil
+	}
 	if b, ok := r.message.(buffer.Buffer); ok {
+		// In-place decryption may also have left plaintext in the snapshot body.
+		if r.hookCopy && r.plaintext != nil {
+			clear(b.Bytes())
+		}
 		b.Release()
 	}
 
@@ -589,6 +712,8 @@ func (r *request) release() {
 	r.nid = ""
 	r.seq = 0
 	r.route = 0
+	r.routeHook = false
+	r.hookCopy = false
 	r.message = nil
 	r.plaintext = nil
 	r.cache = nil

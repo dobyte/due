@@ -16,7 +16,7 @@ type Mode string
 type Source interface {
 	// Name returns the name of the source.
 	Name() string
-	// Load loads the configuration of the first non-empty file, or every file of the source when
+	// Load loads the configuration of the first non-empty file, or all files selected by the source when
 	// file is empty or not given. Any further entries are ignored.
 	Load(ctx context.Context, file ...string) ([]*Configuration, error)
 	// Store saves content as file.

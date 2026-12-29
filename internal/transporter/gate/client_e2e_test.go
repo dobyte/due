@@ -149,28 +149,70 @@ func TestClientGetIPIPv6(t *testing.T) {
 // TestClientPushInPlace verifies that a pooled push buffer with reserved transport headroom is
 // encoded in place and reaches the server with the original payload.
 func TestClientPushInPlace(t *testing.T) {
-	pushes := make(chan []byte, 1)
-	server := startGateServer(t, &captureProvider{provider: &provider{}, pushes: pushes})
-	client := buildGateClient(t, server.ListenAddr(), nil)
-
-	payload := []byte("in-place-payload")
-	message := buffer.MallocBytesWithHeadroom(gate.PushReqHeadroom(), len(payload))
-	if message == nil {
-		t.Fatal("MallocBytesWithHeadroom returned nil")
-	}
-	copy(message.Bytes(), payload)
-
-	if err := client.Push(context.Background(), cluster.User, 1, false, message, false); err != nil {
-		t.Fatalf("Push failed: %v", err)
-	}
-
-	select {
-	case got := <-pushes:
-		if !bytes.Equal(got, payload) {
-			t.Errorf("payload = %q, want %q", got, payload)
+	var (
+		pushes  = make(chan []byte, 1)
+		server  = startGateServer(t, &captureProvider{provider: &provider{}, pushes: pushes})
+		client  = buildGateClient(t, server.ListenAddr(), nil)
+		payload = []byte("in-place-payload")
+	)
+	defer client.Close()
+	for _, ack := range []bool{false, true} {
+		message := buffer.MallocBytesWithHeadroom(gate.PushReqHeadroom(), len(payload))
+		copy(message.Bytes(), payload)
+		if err := client.Push(t.Context(), cluster.User, 1, false, message, ack); err != nil {
+			t.Fatalf("Push(ack=%t): %v", ack, err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("push not received")
+		select {
+		case got := <-pushes:
+			if !bytes.Equal(got, payload) {
+				t.Errorf("ack=%t payload=%q, want %q", ack, got, payload)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("push not received, ack=%t", ack)
+		}
+	}
+}
+
+type admissionProvider struct {
+	*provider
+	events chan string
+}
+
+func (p *admissionProvider) PushNoAck(_ cluster.Session, _ int64, buf buffer.Buffer) error {
+	buf.Release()
+	p.events <- "deferred"
+	return nil
+}
+
+func (p *admissionProvider) Push(_ context.Context, _ cluster.Session, _ int64, disconnect bool, buf buffer.Buffer) error {
+	buf.Release()
+	if disconnect {
+		p.events <- "disconnect"
+	} else {
+		p.events <- "ack"
+	}
+	return nil
+}
+
+func TestPushAdmission(t *testing.T) {
+	var (
+		p      = &admissionProvider{provider: &provider{}, events: make(chan string, 1)}
+		s      = startGateServer(t, p)
+		client = buildGateClient(t, s.ListenAddr(), nil)
+	)
+	defer client.Close()
+	for _, want := range []string{"deferred", "ack", "disconnect"} {
+		if err := client.Push(t.Context(), cluster.Conn, 1, want == "disconnect", msg(), want == "ack"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-p.events:
+			if got != want {
+				t.Fatal(got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing push", want)
+		}
 	}
 }
 

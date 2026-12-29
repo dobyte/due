@@ -7,14 +7,13 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
-	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-	derrors "github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/registry"
 )
 
@@ -62,9 +61,9 @@ func (d *failDiscovery) Services(_ context.Context, _ string) ([]*registry.Servi
 
 // TestBuilderClose verifies that the Close path releases all connection pool resources.
 func TestBuilderClose(t *testing.T) {
-	b := NewBuilder(&Options{})
-	if b.err != nil {
-		t.Fatalf("NewBuilder error: %v", b.err)
+	b, err := NewBuilder(t.Context(), &Options{})
+	if err != nil {
+		t.Fatalf("NewBuilder error: %v", err)
 	}
 
 	cli, err := b.Build("direct://127.0.0.1:8011")
@@ -98,7 +97,7 @@ func TestBuilderClose(t *testing.T) {
 	}
 
 	// Build returns ErrClientClosed after Close.
-	if _, err := b.Build("direct://127.0.0.1:8011"); !derrors.Is(err, derrors.ErrClientClosed) {
+	if _, err := b.Build("direct://127.0.0.1:8011"); !errors.Is(err, errors.ErrClientClosed) {
 		t.Errorf("Build after Close should return ErrClientClosed, got %v", err)
 	}
 }
@@ -108,27 +107,27 @@ func TestBuilderClose(t *testing.T) {
 // only one of them is set.
 func TestBuilderTLSValidation(t *testing.T) {
 	// Neither is configured -> plaintext connection.
-	b := NewBuilder(&Options{})
-	if b.err != nil {
-		t.Fatalf("want nil error for plaintext, got %v", b.err)
+	b, err := NewBuilder(t.Context(), &Options{})
+	if err != nil {
+		t.Fatalf("want nil error for plaintext, got %v", err)
 	}
 	if b.dialOpts.TLSConfig != nil {
 		t.Fatal("TLSConfig should be nil for plaintext")
 	}
 
 	// Only ServerName is configured -> warning fallback to plaintext, no error.
-	b = NewBuilder(&Options{ServerName: "example.com"})
-	if b.err != nil {
-		t.Fatalf("want nil error for warning fallback, got %v", b.err)
+	b, err = NewBuilder(t.Context(), &Options{ServerName: "example.com"})
+	if err != nil {
+		t.Fatalf("want nil error for warning fallback, got %v", err)
 	}
 	if b.dialOpts.TLSConfig != nil {
 		t.Fatal("TLSConfig should be nil when only ServerName is set")
 	}
 
 	// Only CAFile is configured (the file does not exist) -> warning fallback to plaintext, no error.
-	b = NewBuilder(&Options{CAFile: "not-exist.pem"})
-	if b.err != nil {
-		t.Fatalf("want nil error for warning fallback, got %v", b.err)
+	b, err = NewBuilder(t.Context(), &Options{CAFile: "not-exist.pem"})
+	if err != nil {
+		t.Fatalf("want nil error for warning fallback, got %v", err)
 	}
 	if b.dialOpts.TLSConfig != nil {
 		t.Fatal("TLSConfig should be nil when only CAFile is set")
@@ -136,21 +135,23 @@ func TestBuilderTLSValidation(t *testing.T) {
 
 	// Both CAFile and ServerName are configured -> TLS is enabled.
 	caFile := newCAFile(t)
-	b = NewBuilder(&Options{CAFile: caFile, ServerName: "localhost"})
-	if b.err != nil {
-		t.Fatalf("CAFile+ServerName should enable TLS, got err: %v", b.err)
+	b, err = NewBuilder(t.Context(), &Options{CAFile: caFile, ServerName: "localhost"})
+	if err != nil {
+		t.Fatalf("CAFile+ServerName should enable TLS, got err: %v", err)
 	}
 	if b.dialOpts.TLSConfig == nil {
 		t.Fatal("TLSConfig should be set when both are configured")
 	}
 }
 
-// TestBuilderInitError verifies that a registry initialization failure is returned through Build
-// rather than being fatal.
+// TestBuilderInitError verifies that discovery failures are returned to the transporter.
 func TestBuilderInitError(t *testing.T) {
-	b := NewBuilder(&Options{Discovery: &failDiscovery{}})
-
-	if _, err := b.Build("direct://127.0.0.1:8011"); err == nil {
-		t.Fatal("Build should return the init error")
+	b, err := NewBuilder(t.Context(), &Options{Discovery: &failDiscovery{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.InitDiscovery(); err == nil {
+		t.Fatal("expected a discovery error")
 	}
 }

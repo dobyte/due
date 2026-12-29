@@ -21,6 +21,7 @@ import (
 
 func init() {
 	source := polaris.NewSource(
+		polaris.WithFiles("*"),
 		polaris.WithMode(config.ReadWrite),
 	)
 	config.SetConfigurator(config.NewConfigurator(config.WithSources(source)))

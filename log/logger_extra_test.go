@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	internallog "github.com/dobyte/due/v2/internal/logger"
 	"github.com/dobyte/due/v2/log"
 )
 
@@ -76,6 +77,83 @@ func newCaptureLogger(opts ...log.Option) (log.Logger, *captureSyncer) {
 	}
 
 	return log.NewLogger(append(base, opts...)...), syncer
+}
+
+func BenchmarkFilteredDebugf(b *testing.B) {
+	logger, _ := newCaptureLogger(log.WithLevel(log.LevelInfo))
+	b.ReportAllocs()
+	for b.Loop() {
+		logger.Debugf("deliver message success, cid: %d uid: %d route: %d seq: %d", 1, 2, 3, 4)
+	}
+}
+
+type countedString struct{ calls int }
+
+func (s *countedString) String() string {
+	s.calls++
+	return "formatted"
+}
+
+func TestLoggerDeferredFormatting(t *testing.T) {
+	var (
+		value  = &countedString{}
+		a      = &captureSyncer{name: "a"}
+		b      = &captureSyncer{name: "b"}
+		logger = log.NewLogger(
+			log.WithLevel(log.LevelInfo),
+			log.WithSyncers(a, b),
+			log.WithTerminals(map[log.Terminal][]log.Level{
+				"a": {log.LevelDebug, log.LevelWarn},
+				"b": {log.LevelWarn},
+			}),
+		)
+	)
+
+	logger.Debugf("%s", value)
+	logger.Printf(log.LevelInfo, "%s", value)
+	if value.calls != 0 {
+		t.Fatal("formatted a discarded record")
+	}
+
+	logger.Warnf("%s\n", value)
+	if value.calls != 1 {
+		t.Fatalf("formatted %d times for two terminals", value.calls)
+	}
+	for _, syncer := range []*captureSyncer{a, b} {
+		if got := syncer.snapshot(); len(got) != 1 || got[0].message != "formatted" {
+			t.Fatalf("unexpected records: %v", got)
+		}
+	}
+}
+
+type wrappedLogger struct{ log.Logger }
+
+func TestFrameworkDebugFilter(t *testing.T) {
+	defer log.SetLogger(log.GetLogger())
+
+	filtered, _ := newCaptureLogger(log.WithLevel(log.LevelInfo))
+	log.SetLogger(filtered)
+	if internallog.DebugEnabled() {
+		t.Fatal("debug enabled below the global level")
+	}
+
+	logger, _ := newCaptureLogger(log.WithLevel(log.LevelDebug),
+		log.WithTerminals(map[log.Terminal][]log.Level{"capture": {log.LevelInfo}}))
+	log.SetLogger(logger)
+	if internallog.DebugEnabled() {
+		t.Fatal("debug enabled without a receiving terminal")
+	}
+
+	log.SetLogger(wrappedLogger{logger})
+	if !internallog.DebugEnabled() {
+		t.Fatal("custom logger must decide whether to log")
+	}
+
+	enabled, _ := newCaptureLogger(log.WithLevel(log.LevelDebug))
+	log.SetLogger(enabled)
+	if !internallog.DebugEnabled() {
+		t.Fatal("debug suppressed after logger replacement")
+	}
 }
 
 // TestLogger_AllLevels verifies that every convenience method emits a record.

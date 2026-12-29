@@ -7,6 +7,7 @@ package memory
 
 import (
 	"context"
+	"hash/maphash"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,8 +19,16 @@ import (
 const (
 	shardCount = 32
 
-	// evictScanBatchSize is the maximum number of buckets scanned per shard in one cleanup pass.
+	// evictScanBatchSize is the maximum number of buckets scanned per shard lock acquisition.
 	evictScanBatchSize = 512
+	maxEvictPasses     = 32
+	// Aim to cover a stable shard in four sweeps even with few expirations.
+	scanRotation     = 4
+	releaseThreshold = 8 * evictScanBatchSize
+	// Bound copying to at most 4096 live keys per sweep across all shards.
+	maxCompactions  = 8
+	evictWorkWindow = 2 * time.Millisecond
+	evictPause      = 5 * time.Millisecond
 )
 
 // Maker is a memory limiter maker.
@@ -159,42 +168,71 @@ func (m *Maker) cleanup() {
 		case <-m.ctx.Done():
 			return
 		case <-ticker.C:
-			m.evict()
+			m.sweep(maxEvictPasses)
 		}
 	}
 }
 
-// evict scans every shard in bounded batches.
-//
-// Each shard keeps a cursor over its key slice, so one pass scans at most evictScanBatchSize
-// buckets per shard instead of scanning the whole map.
-func (m *Maker) evict() {
-	now := time.Now().UnixNano()
-
-	for _, s := range m.shards {
-		m.evictShard(s, now)
+// sweep visits shards round-robin. Dense expiration extends the minimum
+// scan budget, bounded by the initial population and the pass limit.
+func (m *Maker) sweep(passes int) {
+	var (
+		remaining   [shardCount]scanBudget
+		compactions = maxCompactions
+		start       = time.Now()
+		now         = start.UnixNano()
+		deadline    = start.Add(evictWorkWindow)
+	)
+	for pass := range passes {
+		more := false
+		for i, s := range m.shards {
+			if pass > 0 && remaining[i].left == 0 {
+				continue
+			}
+			if m.ctx.Err() != nil {
+				return
+			}
+			if passes > 1 && time.Now().After(deadline) {
+				timer := time.NewTimer(evictPause)
+				select {
+				case <-m.ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+					deadline = time.Now().Add(evictWorkWindow)
+				}
+			}
+			remaining[i] = m.evictShard(s, now, remaining[i], &compactions)
+			more = more || remaining[i].left > 0
+		}
+		if !more {
+			return
+		}
 	}
 }
 
-// evictShard scans a bounded window of one shard and removes expired buckets.
-//
-// A deleted bucket is replaced by the last key in the slice, so the cursor can continue without an
-// extra index and the slice stays compact.
-func (m *Maker) evictShard(s *shard, now int64) {
+type scanBudget struct {
+	left    int
+	minimum int
+}
+
+// evictShard scans at most one batch under the lock.
+func (m *Maker) evictShard(s *shard, now int64, budget scanBudget, compactions *int) scanBudget {
+	var (
+		scanned int
+		removed int
+	)
 	s.mu.Lock()
-
-	if len(s.keys) == 0 {
-		s.cursor = 0
-		s.keys = nil
-		s.mu.Unlock()
-		return
+	if budget.left == 0 {
+		budget.left = len(s.keys)
+		budget.minimum = (budget.left + scanRotation - 1) / scanRotation
+		s.trim(compactions)
 	}
-
-	if s.cursor >= len(s.keys) {
-		s.cursor = 0
-	}
-
-	for processed := 0; processed < evictScanBatchSize && s.cursor < len(s.keys); processed++ {
+	scanned = min(budget.left, evictScanBatchSize, len(s.keys))
+	for range scanned {
+		if s.cursor >= len(s.keys) {
+			s.cursor = 0
+		}
 		key := s.keys[s.cursor]
 		b := s.buckets[key]
 
@@ -213,40 +251,73 @@ func (m *Maker) evictShard(s *shard, now int64) {
 		s.keys[last] = bucketKey{}
 		s.keys = s.keys[:last]
 		delete(s.buckets, key)
+		removed++
 	}
 
 	if s.cursor >= len(s.keys) {
 		s.cursor = 0
 	}
 
+	if len(s.keys) == 0 {
+		s.keys = nil
+	}
 	s.mu.Unlock()
+	budget.left -= scanned
+	budget.minimum -= scanned
+	if scanned == 0 || (budget.minimum <= 0 && removed*8 < scanned) {
+		return scanBudget{}
+	}
+	return budget
 }
 
 // bucket returns the bucket for key, creating it when it does not exist.
-func (m *Maker) bucket(key bucketKey, l *Limiter) *bucket {
-	s := m.shards[shardIndex(key)]
-
-	s.mu.RLock()
-	b := s.buckets[key]
-	s.mu.RUnlock()
-	if b != nil {
-		return b
+// Refresh lastSeen while the shard still protects the lookup from eviction.
+func (m *Maker) bucket(key bucketKey, l *Limiter) (*bucket, time.Time) {
+	var (
+		now time.Time
+		b   *bucket
+		s   *shard
+	)
+	// Keep the small FNV loop inline on the common short-key path.
+	if len(key.dimension) < 32 {
+		s = m.shards[shortShardIndex(key)]
+	} else {
+		hash := uint32(maphash.String(dimensionSeed, key.dimension)) ^ key.scene
+		s = m.shards[hash%shardCount]
 	}
+	s.mu.RLock()
+	b = s.buckets[key]
+	if b != nil {
+		now = time.Now()
+		b.touch(now.UnixNano())
+		s.mu.RUnlock()
+		return b, now
+	}
+	s.mu.RUnlock()
 
 	s.mu.Lock()
 	b = s.buckets[key]
+	now = time.Now()
 	if b == nil {
 		b = &bucket{
-			tokens: newTokenBucket(float64(l.burst), l.rate),
+			tokens: newTokenBucket(float64(l.burst), l.rate, now),
 			ttl:    l.ttl,
 		}
-		b.lastSeen.Store(time.Now().UnixNano())
 		s.keys = append(s.keys, key)
 		s.buckets[key] = b
 	}
+	b.lastSeen.Store(now.UnixNano())
 	s.mu.Unlock()
+	return b, now
+}
 
-	return b
+// Concurrent readers may finish out of order. Keep the most recent timestamp.
+func (b *bucket) touch(now int64) {
+	for seen := b.lastSeen.Load(); seen < now; seen = b.lastSeen.Load() {
+		if b.lastSeen.CompareAndSwap(seen, now) {
+			return
+		}
+	}
 }
 
 // shard is a shard of the bucket map.
@@ -255,11 +326,46 @@ type shard struct {
 	buckets map[bucketKey]*bucket
 	keys    []bucketKey // Live keys used by cursor-based eviction.
 	cursor  int         // Next key index to scan.
+	large   bool        // Reached the release threshold since the last map replacement.
+	sparse  bool        // A large shard had at most one live batch at the previous sweep.
+}
+
+// trim runs under the shard lock once per sweep. Wait for two low-occupancy
+// observations before copying live keys. Walking keys avoids scanning the
+// high-water capacity of the map. Preserve order, cursor and bucket identity.
+func (s *shard) trim(compactions *int) {
+	n := len(s.keys)
+	if n >= releaseThreshold {
+		s.large = true
+	}
+	if !s.large {
+		return
+	}
+	switch {
+	case n == 0:
+		s.buckets = make(map[bucketKey]*bucket)
+	case n > evictScanBatchSize:
+		s.sparse = false
+		return
+	case !s.sparse || *compactions == 0:
+		s.sparse = true
+		return
+	default:
+		buckets := make(map[bucketKey]*bucket, n)
+		for _, key := range s.keys {
+			buckets[key] = s.buckets[key]
+		}
+		s.buckets = buckets
+		s.keys = append([]bucketKey(nil), s.keys...)
+		*compactions--
+	}
+	s.large = false
+	s.sparse = false
 }
 
 // bucket holds the state of one rate limiting key.
 type bucket struct {
-	tokens   *tokenBucket
+	tokens   tokenBucket
 	ttl      time.Duration
 	lastSeen atomic.Int64 // Unix nanoseconds of the last access
 }
@@ -272,8 +378,11 @@ type bucketKey struct {
 	dimension string
 }
 
-// shardIndex returns the shard index of key using the FNV-1a hash.
-func shardIndex(key bucketKey) uint32 {
+// Keep long dimensions in the same shard for the lifetime of the process.
+var dimensionSeed = maphash.MakeSeed()
+
+// shortShardIndex keeps the original FNV-1a mapping for short dimensions.
+func shortShardIndex(key bucketKey) uint32 {
 	const (
 		offset32 = 2166136261
 		prime32  = 16777619

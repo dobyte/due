@@ -73,7 +73,7 @@ func TestLoadFile(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, configFile, `{"timezone":"Local"}`)
 
-	source := file.NewSource(file.WithPath(dir), file.WithMode(config.ReadWrite))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(dir), file.WithMode(config.ReadWrite))
 
 	configs, err := source.Load(context.Background(), configFile)
 	if err != nil {
@@ -104,7 +104,7 @@ func TestLoadSingleFileExplicit(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, configFile, `{"timezone":"Local"}`)
 
-	source := file.NewSource(file.WithPath(filepath.Join(dir, configFile)))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(filepath.Join(dir, configFile)))
 	defer source.Close()
 
 	configs, err := source.Load(context.Background(), configFile)
@@ -126,7 +126,7 @@ func TestLoadDirectory(t *testing.T) {
 	writeFile(t, dir, "gate.yaml", "name: gate\n")
 	writeFile(t, dir, ".hidden.json", `{"hidden":true}`)
 
-	source := file.NewSource(file.WithPath(dir))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(dir))
 
 	configs, err := source.Load(context.Background())
 	if err != nil {
@@ -148,7 +148,7 @@ func TestLoadIgnoresHiddenDirectory(t *testing.T) {
 	}
 	writeFile(t, hidden, "secret.json", `{"secret":true}`)
 
-	source := file.NewSource(file.WithPath(dir))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(dir))
 
 	configs, err := source.Load(context.Background())
 	if err != nil {
@@ -170,7 +170,7 @@ func TestLoadDotNamedRoot(t *testing.T) {
 	}
 	writeFile(t, root, configFile, `{"timezone":"Local"}`)
 
-	source := file.NewSource(file.WithPath(root))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(root))
 
 	configs, err := source.Load(context.Background())
 	if err != nil {
@@ -182,7 +182,7 @@ func TestLoadDotNamedRoot(t *testing.T) {
 }
 
 func TestLoadMissingFile(t *testing.T) {
-	source := file.NewSource(file.WithPath(t.TempDir()))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(t.TempDir()))
 
 	if _, err := source.Load(context.Background(), configFile); err == nil {
 		t.Fatal("expect an error for the missing config file")
@@ -193,7 +193,7 @@ func TestLoadRejectsPathTraversal(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, configFile, `{"timezone":"Local"}`)
 
-	source := file.NewSource(file.WithPath(dir))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(dir))
 
 	if _, err := source.Load(context.Background(), "../"+configFile); err == nil {
 		t.Fatal("expect an error for the path traversal")
@@ -207,7 +207,7 @@ func TestLoadRejectsPathTraversal(t *testing.T) {
 func TestStore(t *testing.T) {
 	dir := t.TempDir()
 
-	source := file.NewSource(file.WithPath(dir), file.WithMode(config.ReadWrite))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(dir), file.WithMode(config.ReadWrite))
 
 	if err := source.Store(context.Background(), "gate.json", []byte(`{"name":"gate"}`)); err != nil {
 		t.Fatalf("store config failed, err: %v", err)
@@ -232,7 +232,7 @@ func TestExplicitFileRejectsWildcard(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "gate.yaml", "name: gate\n")
 
-	source := file.NewSource(file.WithPath(dir), file.WithMode(config.ReadWrite))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(dir), file.WithMode(config.ReadWrite))
 	defer source.Close()
 
 	if _, err := source.Load(context.Background(), "*.yaml"); err == nil {
@@ -245,7 +245,7 @@ func TestExplicitFileRejectsWildcard(t *testing.T) {
 }
 
 func TestStoreWithoutPermission(t *testing.T) {
-	source := file.NewSource(file.WithPath(t.TempDir()), file.WithMode(config.ReadOnly))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(t.TempDir()), file.WithMode(config.ReadOnly))
 
 	if err := source.Store(context.Background(), "gate.json", []byte(`{}`)); !errors.Is(err, errors.ErrNoOperationPermission) {
 		t.Fatalf("expect ErrNoOperationPermission, actual: %v", err)
@@ -256,7 +256,7 @@ func TestConfiguratorGet(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, configFile, `{"timezone":"Local","pid":"./run/gate.pid"}`)
 
-	c := config.NewConfigurator(config.WithSources(file.NewSource(file.WithPath(dir))))
+	c := config.NewConfigurator(config.WithSources(file.NewSource(file.WithFiles("*"), file.WithPath(dir))))
 	defer c.Close()
 
 	if !c.Has("config.timezone") {
@@ -280,7 +280,7 @@ func TestWatch(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, configFile, `{"timezone":"Local"}`)
 
-	c := config.NewConfigurator(config.WithSources(file.NewSource(file.WithPath(dir), file.WithMode(config.ReadWrite))))
+	c := config.NewConfigurator(config.WithSources(file.NewSource(file.WithFiles("*"), file.WithPath(dir), file.WithMode(config.ReadWrite))))
 	defer c.Close()
 
 	notified := make(chan string, 1)
@@ -394,6 +394,8 @@ func TestLoadSingleFileWithFiles(t *testing.T) {
 func TestLoadWithFiles(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, configFile, `{"timezone":"Local"}`)
+	writeFile(t, dir, "config.yaml", "timezone: Local\n")
+	writeFile(t, dir, "config.toml", "timezone = 'Local'\n")
 	writeFile(t, dir, "gate.yaml", "name: gate\n")
 	writeFile(t, dir, "node.yaml", "name: node\n")
 
@@ -403,8 +405,12 @@ func TestLoadWithFiles(t *testing.T) {
 		// expect is the set of expected config file names.
 		expect []string
 	}{
+		{name: "empty", files: nil},
+		{name: "ignored", files: []string{"", "  ", "."}},
+		{name: "all", files: []string{"*"}, expect: []string{configFile, "config.yaml", "config.toml", "gate.yaml", "node.yaml"}},
 		{name: "exact", files: []string{configFile}, expect: []string{configFile}},
-		{name: "pattern", files: []string{"*.yaml"}, expect: []string{"gate.yaml", "node.yaml"}},
+		{name: "any extension", files: []string{"config.*"}, expect: []string{configFile, "config.yaml", "config.toml"}},
+		{name: "pattern", files: []string{"*.yaml"}, expect: []string{"config.yaml", "gate.yaml", "node.yaml"}},
 		{name: "prefix", files: []string{"gate*"}, expect: []string{"gate.yaml"}},
 		{name: "cleaned", files: []string{"./gate.yaml"}, expect: []string{"gate.yaml"}},
 		{name: "none", files: []string{"missing.json"}, expect: nil},
@@ -551,7 +557,7 @@ func TestWatchRootRemoval(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, configFile, `{"timezone":"Local"}`)
 
-	source := file.NewSource(file.WithPath(dir))
+	source := file.NewSource(file.WithFiles("*"), file.WithPath(dir))
 	defer source.Close()
 
 	watcher, err := source.Watch(context.Background())
@@ -581,16 +587,39 @@ func TestWatchRootRemoval(t *testing.T) {
 	}
 }
 
-// TestWatchNewDirectory verifies that the files that already exist in a directory moved into the
-// watched tree are loaded, because a non-recursive watcher cannot observe their creation.
-func TestWatchNewDirectory(t *testing.T) {
-	dir := t.TempDir()
-	staging := t.TempDir()
+// readySource signals when the underlying file watch has been registered.
+type readySource struct {
+	config.Source
+	ready chan struct{}
+}
 
-	c := config.NewConfigurator(config.WithSources(file.NewSource(file.WithPath(dir), file.WithMode(config.ReadWrite))))
+func (s *readySource) Watch(ctx context.Context) (config.Watcher, error) {
+	w, err := s.Source.Watch(ctx)
+	if err == nil {
+		select {
+		case s.ready <- struct{}{}:
+		default:
+		}
+	}
+
+	return w, err
+}
+
+// TestWatchNewDirectory verifies that files already present in a directory moved
+// into the watched tree are loaded without a separate file creation event.
+func TestWatchNewDirectory(t *testing.T) {
+	var (
+		dir    = t.TempDir()
+		sub    = t.TempDir()
+		source = &readySource{
+			Source: file.NewSource(file.WithPath(dir), file.WithFiles("*"), file.WithMode(config.ReadWrite)),
+			ready:  make(chan struct{}, 1),
+		}
+		c        = config.NewConfigurator(config.WithSources(source))
+		notified = make(chan string, 1)
+	)
 	defer c.Close()
 
-	notified := make(chan string, 1)
 	c.Watch(func(names ...string) {
 		for _, name := range names {
 			select {
@@ -600,35 +629,64 @@ func TestWatchNewDirectory(t *testing.T) {
 		}
 	}, "gate")
 
-	deadline := time.Now().Add(15 * time.Second)
+	writeFile(t, sub, "gate.yaml", "name: gate\n")
+	select {
+	case <-source.ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("file watch was not registered")
+	}
 
-	for {
-		sub := filepath.Join(staging, "config")
+	if err := os.Rename(sub, filepath.Join(dir, "config")); err != nil {
+		t.Fatalf("move directory failed, err: %v", err)
+	}
 
-		if err := os.MkdirAll(sub, 0o755); err != nil {
-			t.Fatalf("create directory failed, err: %v", err)
+	select {
+	case name := <-notified:
+		if name != "gate" {
+			t.Fatalf("invalid notified name, expect: gate, actual: %s", name)
 		}
-		writeFile(t, sub, "gate.yaml", "name: gate\n")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the watch callback is not triggered for the new directory")
+	}
+}
 
-		target := filepath.Join(dir, "config")
-		_ = os.RemoveAll(target)
-
-		if err := os.Rename(sub, target); err != nil {
-			t.Fatalf("move directory failed, err: %v", err)
-		}
-
-		select {
-		case name := <-notified:
-			if name != "gate" {
-				t.Fatalf("invalid notified name, expect: gate, actual: %s", name)
+func TestEmptyFileSelection(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, configFile, "{}")
+	for _, tt := range []struct {
+		name string
+		opts []file.Option
+	}{
+		{"default", []file.Option{file.WithPath(dir)}},
+		{"override", []file.Option{file.WithPath(dir), file.WithFiles("*"), file.WithFiles()}},
+		{"single", []file.Option{file.WithPath(filepath.Join(dir, configFile)), file.WithFiles([]string{}...)}},
+		{"missing", []file.Option{file.WithPath(filepath.Join(dir, "missing")), file.WithFiles(" ", ".")}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := file.NewSource(append(tt.opts, file.WithMode(config.ReadWrite))...)
+			defer s.Close()
+			if got, err := s.Load(t.Context()); err != nil || len(got) != 0 {
+				t.Fatalf("Load() = %v, %v", got, err)
+			}
+			if _, err := s.Load(t.Context(), "config.json"); !errors.Is(err, errors.ErrFileNotConfigured) {
+				t.Fatalf("explicit Load error = %v", err)
+			}
+			if err := s.Store(t.Context(), "config.json", []byte("changed")); !errors.Is(err, errors.ErrFileNotConfigured) {
+				t.Fatalf("Store error = %v", err)
 			}
 
-			return
-		case <-time.After(500 * time.Millisecond):
-		}
-
-		if time.Now().After(deadline) {
-			t.Fatal("the watch callback is not triggered for the new directory")
-		}
+			watchCtx, stop := context.WithTimeout(t.Context(), time.Second)
+			defer stop()
+			w, err := s.Watch(watchCtx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Next(); !errors.Is(err, context.Canceled) && !errors.Is(err, errors.ErrWatcherStopped) {
+				t.Fatalf("Next error = %v", err)
+			}
+		})
 	}
 }

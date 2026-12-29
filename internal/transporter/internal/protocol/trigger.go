@@ -10,21 +10,25 @@ import (
 	"github.com/dobyte/due/v2/internal/transporter/internal/route"
 )
 
-const (
-	triggerReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B64 + def.B64
-	triggerResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes
-)
+const triggerReqBytes = def.MinFrameSize + def.B8 + def.B64 + def.B64
 
 // EncodeTriggerReq encodes a trigger request.
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {event + cid + [uid]}
 func EncodeTriggerReq(seq uint64, event cluster.Event, cid int64, uid ...int64) *buffer.NocopyBuffer {
-	size := triggerReqBytes - def.SizeBytes
+	return buffer.NewNocopyBuffer(EncodeTriggerReqFrame(seq, event, cid, uid...))
+}
+
+// EncodeTriggerReqFrame encodes a complete single-segment frame for direct writes.
+func EncodeTriggerReqFrame(seq uint64, event cluster.Event, cid int64, uid ...int64) *buffer.Writer {
+	var (
+		size   = triggerReqBytes - def.SizeBytes
+		writer = buffer.MallocWriter(triggerReqBytes)
+	)
 	if len(uid) == 0 || uid[0] == 0 {
 		size -= def.B64
 	}
 
-	writer := buffer.MallocWriter(triggerReqBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(size))
 	writer.WriteUint8s(def.DataBit)
 	writer.WriteUint8s(route.Trigger)
@@ -36,7 +40,7 @@ func EncodeTriggerReq(seq uint64, event cluster.Event, cid int64, uid ...int64) 
 		writer.WriteInt64s(binary.BigEndian, uid[0])
 	}
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeTriggerReq decodes a trigger request.
@@ -63,14 +67,12 @@ func DecodeTriggerReq(buf *buffer.Bytes) (event cluster.Event, cid int64, uid in
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code}
 func EncodeTriggerRes(seq uint64, code uint16) *buffer.NocopyBuffer {
-	writer := buffer.MallocWriter(triggerResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(triggerResBytes-def.SizeBytes))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.Trigger)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
+	return buffer.NewNocopyBuffer(EncodeTriggerResFrame(seq, code))
+}
 
-	return buffer.NewNocopyBuffer(writer)
+// EncodeTriggerResFrame encodes a complete single-segment frame for direct writes.
+func EncodeTriggerResFrame(seq uint64, code uint16) *buffer.Writer {
+	return encodeResponseFrame(route.Trigger, seq, code)
 }
 
 // DecodeTriggerRes decodes a trigger response.

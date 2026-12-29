@@ -3,16 +3,17 @@ package link
 import (
 	"context"
 	"sync"
-	"time"
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/core/endpoint"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/internal/dispatcher"
+	"github.com/dobyte/due/v2/internal/packetbuf"
 	"github.com/dobyte/due/v2/internal/transporter/node"
 	"github.com/dobyte/due/v2/locate"
 	"github.com/dobyte/due/v2/log"
+	"github.com/dobyte/due/v2/packet"
 	"github.com/dobyte/due/v2/registry"
 	"golang.org/x/sync/errgroup"
 )
@@ -28,21 +29,46 @@ const sourceShardNum = 256
 // do not suffer from false sharing.
 type sourceShard struct {
 	rw      sync.RWMutex
-	sources map[int64]map[string]string
-	_       [32]byte
+	sources map[string]map[int64]string // Group -> UID -> instance ID
+	reads   map[nodeKey]*nodeRead
+	changes map[nodeKey]*nodeChange
+	held    map[nodeKey]struct{} // Evicted local routes still counted until ownership is confirmed.
+	_       [8]byte
+}
+
+type nodeKey struct {
+	uid  int64
+	name string
+}
+
+// Concurrent misses share a generation until a write or notification invalidates it.
+type nodeRead struct {
+	done    chan struct{} // Allocated only when a second caller joins.
+	err     error         // Published to current waiters by closing done.
+	removed map[string]struct{}
+}
+
+type nodeChange struct {
+	nid       string
+	active    int
+	contested bool
 }
 
 type NodeLinker struct {
-	ctx        context.Context             // Context
+	encoder    packetbuf.Encoder
+	watches    *watchGroup                 // Watch lifetime
 	opts       *Options                    // Options
 	builder    *node.Builder               // Builder
 	dispatcher *dispatcher.Dispatcher      // Dispatcher
 	shards     [sourceShardNum]sourceShard // User source node cache shards
+	checksMu   sync.Mutex
+	checking   bool
+	checkAgain bool
 }
 
 func NewNodeLinker(ctx context.Context, opts *Options) *NodeLinker {
 	l := &NodeLinker{
-		ctx:        ctx,
+		watches:    newWatchGroup(ctx),
 		opts:       opts,
 		dispatcher: dispatcher.NewDispatcher(opts.Dispatch),
 		builder: node.NewBuilder(&node.ClientOptions{
@@ -59,7 +85,11 @@ func NewNodeLinker(ctx context.Context, opts *Options) *NodeLinker {
 	}
 
 	for i := range l.shards {
-		l.shards[i].sources = make(map[int64]map[string]string)
+		sh := &l.shards[i]
+		sh.sources = make(map[string]map[int64]string)
+		sh.reads = make(map[nodeKey]*nodeRead)
+		sh.changes = make(map[nodeKey]*nodeChange)
+		sh.held = make(map[nodeKey]struct{})
 	}
 
 	return l
@@ -67,7 +97,12 @@ func NewNodeLinker(ctx context.Context, opts *Options) *NodeLinker {
 
 // Close closes the clients to the business nodes and rejects new RPCs to them.
 func (l *NodeLinker) Close() error {
-	return l.builder.Close()
+	l.watches.cancel()
+	err := l.builder.Close()
+	if watchErr := l.watches.wait(); err == nil {
+		err = watchErr
+	}
+	return err
 }
 
 // shard returns the source cache shard that owns uid.
@@ -84,26 +119,8 @@ func (l *NodeLinker) HasNode(nid string) bool {
 // AskNode reports whether the user is located on the node with the given name and instance ID
 // nid.
 func (l *NodeLinker) AskNode(ctx context.Context, uid int64, name, nid string) (string, bool, error) {
-	if l.opts.Locator == nil {
-		return "", false, errors.ErrNotFoundLocator
-	}
-
-	if insID, ok := l.doLoadSource(uid, name); ok {
-		return insID, insID == nid, nil
-	}
-
-	insID, err := l.opts.Locator.LocateNode(ctx, uid, name)
-	if err != nil {
-		return "", false, err
-	}
-
-	if insID == "" {
-		return "", false, errors.ErrNotFoundUserLocation
-	}
-
-	l.doStoreSource(uid, name, insID)
-
-	return insID, insID == nid, nil
+	current, err := l.LocateNode(ctx, uid, name)
+	return current, err == nil && current == nid, err
 }
 
 // LocateNode returns the node where the user is located.
@@ -111,24 +128,132 @@ func (l *NodeLinker) LocateNode(ctx context.Context, uid int64, name string) (st
 	if l.opts.Locator == nil {
 		return "", errors.ErrNotFoundLocator
 	}
-
-	nid, ok := l.doLoadSource(uid, name)
-	if ok {
+	if nid, ok := l.doLoadSource(uid, name); ok {
 		return nid, nil
 	}
+	key := nodeKey{uid: uid, name: name}
+	for range 2 {
+		nid, retry, err := l.lookupNode(ctx, key)
+		if err != nil {
+			return "", err
+		}
+		if !retry {
+			if nid == "" {
+				return "", errors.ErrNotFoundUserLocation
+			}
+			return nid, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	return "", errors.ErrNotFoundUserLocation
+}
 
-	nid, err := l.opts.Locator.LocateNode(ctx, uid, name)
-	if err != nil {
-		return "", err
+// wait observes the caller's own cancellation even if it races with completion.
+func (read *nodeRead) wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-read.done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return read.err
+	}
+}
+
+// finishReadLocked detaches the current lookup. On success or invalidation,
+// waiters recheck the cache instead of trusting a possibly displaced result.
+func (sh *sourceShard) finishReadLocked(key nodeKey, err error) {
+	if read := sh.reads[key]; read != nil {
+		delete(sh.reads, key)
+		if read.done != nil {
+			read.err = err
+			close(read.done)
+		}
+	}
+}
+
+func (l *NodeLinker) lookupNode(ctx context.Context, key nodeKey) (string, bool, error) {
+	sh := l.shard(key.uid)
+	sh.rw.Lock()
+	if nid, ok := sh.sources[key.name][key.uid]; ok {
+		sh.rw.Unlock()
+		return nid, false, nil
+	}
+	if read := sh.reads[key]; read != nil {
+		if read.done == nil {
+			read.done = make(chan struct{})
+		}
+		sh.rw.Unlock()
+		if err := read.wait(ctx); err != nil {
+			return "", false, err
+		}
+		nid, ok := l.doLoadSource(key.uid, key.name)
+		return nid, !ok, nil
+	}
+	read := &nodeRead{}
+	sh.reads[key] = read
+	sh.rw.Unlock()
+
+	var (
+		nid, err = l.queryNode(ctx, sh, key, read)
+		canceled = err != nil && ctx.Err() != nil
+	)
+	sh.rw.Lock()
+	defer sh.rw.Unlock()
+	if sh.reads[key] != read {
+		// A newer binding or reset supersedes an obsolete hit or miss.
+		nid = sh.sources[key.name][key.uid]
+		if errors.Is(err, errors.ErrNotFoundUserLocation) {
+			err = nil
+		}
+		return nid, nid == "", err
 	}
 
-	if nid == "" {
-		return "", errors.ErrNotFoundUserLocation
+	// Only the instance named by a conditional unbind is stale.
+	if _, removed := read.removed[nid]; removed && err == nil {
+		sh.finishReadLocked(key, nil)
+		return "", true, nil
 	}
+	if err == nil && nid != "" {
+		l.setSourceLocked(sh, key, nid)
+		return nid, false, nil
+	}
+	if err == nil {
+		err = errors.ErrNotFoundUserLocation
+	}
+	if canceled {
+		// Another caller may retry. Cancellation cannot confirm a lost local wait.
+		sh.finishReadLocked(key, nil)
+		return "", false, err
+	}
+	sh.finishReadLocked(key, err)
+	if errors.Is(err, errors.ErrNotFoundUserLocation) {
+		if _, held := sh.held[key]; held {
+			l.deleteSourceLocked(sh, key, l.opts.ID)
+		}
+	}
+	return "", false, err
+}
 
-	l.doStoreSource(uid, name, nid)
-
-	return nid, nil
+// A locator is supplied by the application. If it panics or exits the
+// goroutine, release its waiters without disturbing a newer lookup.
+func (l *NodeLinker) queryNode(ctx context.Context, sh *sourceShard, key nodeKey, read *nodeRead) (string, error) {
+	returned := false
+	defer func() {
+		if !returned {
+			sh.rw.Lock()
+			if sh.reads[key] == read {
+				sh.finishReadLocked(key, nil)
+			}
+			sh.rw.Unlock()
+		}
+	}()
+	nid, err := l.opts.Locator.LocateNode(ctx, key.uid, key.name)
+	returned = true
+	return nid, err
 }
 
 // LocateNodes returns the list of nodes where the user is located.
@@ -146,36 +271,83 @@ func (l *NodeLinker) LocateNodes(ctx context.Context, uid int64) (map[string]str
 // with the same name again overwrites the previous binding. The binding is propagated to the gate
 // servers and other related node servers through publish-subscribe.
 func (l *NodeLinker) BindNode(ctx context.Context, uid int64, name, nid string) error {
-	if l.opts.Locator == nil {
-		return errors.ErrNotFoundLocator
-	}
-
-	if err := l.opts.Locator.BindNode(ctx, uid, name, nid); err != nil {
-		return err
-	}
-
-	l.doStoreSource(uid, name, nid)
-
-	return nil
+	return l.changeNode(ctx, nodeKey{uid: uid, name: name}, nid, locate.BindNode)
 }
 
-// UnbindNode unbinds the user from the node with the given name.
-//
-// The node instance ID is verified while unbinding, and the unbind fails when nid does not match.
-// The unbind is propagated to the gate servers and other related node servers through
-// publish-subscribe.
+// UnbindNode removes the binding only if the instance ID still matches.
 func (l *NodeLinker) UnbindNode(ctx context.Context, uid int64, name, nid string) error {
+	return l.changeNode(ctx, nodeKey{uid: uid, name: name}, nid, locate.UnbindNode)
+}
+
+func (l *NodeLinker) changeNode(ctx context.Context, key nodeKey, nid string, op locate.EventType) error {
 	if l.opts.Locator == nil {
 		return errors.ErrNotFoundLocator
 	}
+	var (
+		err    error
+		change *nodeChange
+		sh     = l.shard(key.uid)
+	)
+	sh.rw.Lock()
+	change = sh.changes[key]
+	if change == nil {
+		change = &nodeChange{nid: nid}
+		sh.changes[key] = change
+	} else {
+		change.contested = true
+	}
+	change.active++
+	sh.rw.Unlock()
 
-	if err := l.opts.Locator.UnbindNode(ctx, uid, name, nid); err != nil {
-		return err
+	if op == locate.BindNode {
+		err = l.opts.Locator.BindNode(ctx, key.uid, key.name, nid)
+	} else {
+		err = l.opts.Locator.UnbindNode(ctx, key.uid, key.name, nid)
 	}
 
-	l.doDeleteSource(uid, name, nid)
-
-	return nil
+	sh.rw.Lock()
+	change.active--
+	if sh.changes[key] != change {
+		sh.rw.Unlock()
+		return err
+	}
+	// A successful local bind must keep the node alive even when another
+	// write is pending or the final ownership check is temporarily unavailable.
+	if change.contested && op == locate.BindNode && err == nil && nid == l.opts.ID && l.opts.WaitHandler != nil {
+		l.evictLocked(sh, key)
+		if _, held := sh.held[key]; !held && l.opts.WaitHandler() {
+			sh.held[key] = struct{}{}
+		}
+	}
+	if change.active > 0 {
+		sh.rw.Unlock()
+		return err
+	}
+	delete(sh.changes, key)
+	if change.contested {
+		// Completion order does not establish write order. Even a failed
+		// last writer can mask a successful earlier bind.
+		l.evictLocked(sh, key)
+		sh.rw.Unlock()
+		if _, readErr := l.LocateNode(ctx, key.uid, key.name); readErr != nil {
+			sh.rw.RLock()
+			_, held := sh.held[key]
+			sh.rw.RUnlock()
+			if held {
+				l.scheduleChecks()
+			}
+		}
+		return err
+	}
+	if err == nil {
+		if op == locate.BindNode {
+			l.setSourceLocked(sh, key, nid)
+		} else {
+			l.deleteSourceLocked(sh, key, nid)
+		}
+	}
+	sh.rw.Unlock()
+	return err
 }
 
 // FetchNodeList returns the node services, optionally filtered by states.
@@ -252,40 +424,38 @@ func (l *NodeLinker) Deliver(ctx context.Context, args *DeliverArgs) error {
 	}
 }
 
-// Trigger triggers an event on every node subscribed to it.
-//
-// Events are triggered on nodes in parallel, so that dialing or a blocked write queue on one node
-// does not slow down delivery to the others. The call waits in the background for all nodes to
-// finish and releases the context derived by the errgroup to avoid a context leak. Failures on
-// individual nodes are logged at the error level rather than requiring the remaining nodes to
-// complete first.
+// Trigger waits for all subscribed nodes. A single subscriber needs no
+// goroutine. Multiple nodes are contacted concurrently to isolate slow writes.
+// Individual failures are logged and do not change the result.
 func (l *NodeLinker) Trigger(ctx context.Context, args *TriggerArgs) error {
 	event, err := l.dispatcher.FindEvent(int(args.Event))
 	if err != nil {
 		return err
 	}
-
-	eg, ctx := errgroup.WithContext(ctx)
-
-	event.VisitEndpoints(func(insID string, ep *endpoint.Endpoint) bool {
+	if id, ep, ok := event.SingleEndpoint(); ok {
+		l.triggerNode(ctx, args, id, ep)
+		return nil
+	}
+	eg, groupCtx := errgroup.WithContext(ctx)
+	event.VisitEndpoints(func(id string, ep *endpoint.Endpoint) bool {
 		eg.Go(func() error {
-			client, err := l.builder.Build(ep.Address())
-			if err != nil {
-				log.Warnf("build node client failed, nid: %s, addr: %s, event: %v, cid: %d, uid: %d, err: %v", insID, ep.Address(), args.Event, args.CID, args.UID, err)
-				return nil
-			}
-
-			if err = client.Trigger(ctx, args.Event, args.CID, args.UID); err != nil {
-				log.Warnf("trigger event failed, nid: %s, event: %v, cid: %d, uid: %d, err: %v", insID, args.Event, args.CID, args.UID, err)
-			}
-
+			l.triggerNode(groupCtx, args, id, ep)
 			return nil
 		})
-
 		return true
 	})
-
 	return eg.Wait()
+}
+
+func (l *NodeLinker) triggerNode(ctx context.Context, args *TriggerArgs, insID string, ep *endpoint.Endpoint) {
+	client, err := l.builder.Build(ep.Address())
+	if err != nil {
+		log.Warnf("build node client failed, nid: %s, addr: %s, event: %v, cid: %d, uid: %d, err: %v", insID, ep.Address(), args.Event, args.CID, args.UID, err)
+		return
+	}
+	if err = client.Trigger(ctx, args.Event, args.CID, args.UID); err != nil {
+		log.Warnf("trigger event failed, nid: %s, event: %v, cid: %d, uid: %d, err: %v", insID, args.Event, args.CID, args.UID, err)
+	}
 }
 
 // GetState returns the state of the node identified by nid.
@@ -333,22 +503,44 @@ func (l *NodeLinker) doRPC(ctx context.Context, routeID int32, uid int64, fn fun
 		return nil, errors.ErrIllegalRequest
 	}
 
-	for range 2 {
+	for attempt := range 2 {
 		if route.Stateful() {
-			if nid, err = l.LocateNode(ctx, uid, route.Group()); err != nil {
-				return nil, err
+			current, locateErr := l.LocateNode(ctx, uid, route.Group())
+			if locateErr != nil {
+				return nil, locateErr
 			}
 
+			nid = current
 			if nid == prev {
 				return reply, err
 			}
-
-			prev = nid
 		}
 
 		if ep, err = route.FindEndpoint(nid); err != nil {
-			return nil, err
+			if !route.Stateful() || !errors.Is(err, errors.ErrNotFoundEndpoint) {
+				return nil, err
+			}
+			// No frame was sent. Invalidate only the missing instance and
+			// allow one relocation, including a fresh dispatcher snapshot.
+			l.evictRoute(uid, route.Group(), nid)
+			if attempt != 0 {
+				return nil, err
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			next, routeErr := l.dispatcher.FindRoute(routeID)
+			if routeErr != nil {
+				return nil, routeErr
+			}
+			if !next.Stateful() || next.Group() != route.Group() ||
+				(l.opts.Kind == cluster.Gate && next.Internal()) {
+				return nil, err
+			}
+			route = next
+			continue
 		}
+		prev = nid
 
 		if client, err = l.builder.Build(ep.Address()); err != nil {
 			return nil, err
@@ -383,7 +575,12 @@ func (l *NodeLinker) doBuildClient(nid string) (*node.Client, error) {
 
 // PackMessage packs a message into a buffer, optionally encrypting its payload.
 func (l *NodeLinker) PackMessage(message *Message, encrypt bool) (buffer.Buffer, error) {
-	return packMessage(l.opts.Codec, l.opts.Encryptor, message, encrypt, 0)
+	headroom := packet.MessageBufferHeadroom()
+	if headroom > 0 {
+		// Packers without in-place support keep the original Marshal path.
+		headroom += node.DeliverReqHeadroom()
+	}
+	return packMessage(&l.encoder, l.opts.Codec, l.opts.Encryptor, message, encrypt, headroom)
 }
 
 // doPackBuffer encodes message, encrypting the encoded bytes when encrypt is true.
@@ -391,84 +588,77 @@ func (l *NodeLinker) doPackBuffer(message any, encrypt bool) ([]byte, error) {
 	return packBuffer(l.opts.Codec, l.opts.Encryptor, message, encrypt)
 }
 
-// doStoreSource stores the node source of the user.
+// A bind notification supersedes pending writes even when the ID is unchanged.
 func (l *NodeLinker) doStoreSource(uid int64, name, nid string) {
-	sh := l.shard(uid)
+	var (
+		sh  = l.shard(uid)
+		key = nodeKey{uid: uid, name: name}
+	)
+	sh.rw.Lock()
+	delete(sh.changes, key)
+	l.setSourceLocked(sh, key, nid)
+	sh.rw.Unlock()
+}
 
-	wait, done := func() (bool, bool) {
-		sh.rw.Lock()
-		defer sh.rw.Unlock()
-
-		if sources, ok := sh.sources[uid]; ok {
-			if oldNID, ok := sources[name]; ok {
-				if oldNID == nid {
-					return false, false
-				} else {
-					sources[name] = nid
-
-					switch l.opts.ID {
-					case oldNID:
-						return false, true
-					case nid:
-						return true, false
-					default:
-						return false, false
-					}
-				}
-			} else {
-				sources[name] = nid
-
-				return l.opts.ID == nid, false
-			}
-		} else {
-			sh.sources[uid] = map[string]string{name: nid}
-
-			return l.opts.ID == nid, false
-		}
-	}()
-
-	if wait && l.opts.WaitHandler != nil {
+// The Node counter hooks are synchronous and must not reenter the linker.
+// Run them under the shard lock so a removal cannot overtake its registration.
+func (l *NodeLinker) setSourceLocked(sh *sourceShard, key nodeKey, nid string) {
+	sh.finishReadLocked(key, nil)
+	sources := sh.sources[key.name]
+	old, exists := sources[key.uid]
+	if _, held := sh.held[key]; held {
+		delete(sh.held, key)
+		old, exists = l.opts.ID, true
+	}
+	if sources == nil {
+		sources = make(map[int64]string)
+		sh.sources[key.name] = sources
+	}
+	sources[key.uid] = nid
+	if exists && old == nid {
+		return
+	}
+	if nid == l.opts.ID && l.opts.WaitHandler != nil {
 		l.opts.WaitHandler()
 	}
-
-	if done && l.opts.DoneHandler != nil {
+	if exists && old == l.opts.ID && l.opts.DoneHandler != nil {
 		l.opts.DoneHandler()
 	}
 }
 
-// doDeleteSource removes the node source of the user.
 func (l *NodeLinker) doDeleteSource(uid int64, name, nid string) {
-	sh := l.shard(uid)
+	var (
+		sh  = l.shard(uid)
+		key = nodeKey{uid: uid, name: name}
+	)
+	sh.rw.Lock()
+	if change := sh.changes[key]; change != nil && !change.contested && change.nid == nid {
+		delete(sh.changes, key)
+	}
+	l.deleteSourceLocked(sh, key, nid)
+	sh.rw.Unlock()
+}
 
-	done := func() bool {
-		sh.rw.Lock()
-		defer sh.rw.Unlock()
-
-		sources, ok := sh.sources[uid]
-		if !ok {
-			return false
+func (l *NodeLinker) deleteSourceLocked(sh *sourceShard, key nodeKey, nid string) {
+	if read := sh.reads[key]; read != nil {
+		if read.removed == nil {
+			read.removed = make(map[string]struct{})
 		}
-
-		oldNID, ok := sources[name]
-		if !ok {
-			return false
+		read.removed[nid] = struct{}{}
+	}
+	sources := sh.sources[key.name]
+	if _, held := sh.held[key]; held && nid == l.opts.ID {
+		delete(sh.held, key)
+	} else {
+		if current, ok := sources[key.uid]; !ok || current != nid {
+			return
 		}
-
-		// ignore mismatched NID
-		if oldNID != nid {
-			return false
+		delete(sources, key.uid)
+		if len(sources) == 0 {
+			delete(sh.sources, key.name)
 		}
-
-		if len(sources) == 1 {
-			delete(sh.sources, uid)
-		} else {
-			delete(sources, name)
-		}
-
-		return oldNID == l.opts.ID
-	}()
-
-	if done && l.opts.DoneHandler != nil {
+	}
+	if nid == l.opts.ID && l.opts.DoneHandler != nil {
 		l.opts.DoneHandler()
 	}
 }
@@ -482,16 +672,9 @@ func (l *NodeLinker) doLoadSource(uid int64, name string) (string, bool) {
 	sh := l.shard(uid)
 
 	sh.rw.RLock()
-	sources, ok := sh.sources[uid]
-	if ok {
-		if nid, ok := sources[name]; ok {
-			sh.rw.RUnlock()
-			return nid, true
-		}
-	}
+	nid, ok := sh.sources[name][uid]
 	sh.rw.RUnlock()
-
-	return "", false
+	return nid, ok
 }
 
 // WatchUserLocate watches user locate events and keeps the local source cache in sync.
@@ -500,71 +683,31 @@ func (l *NodeLinker) WatchUserLocate() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(l.ctx, 3*time.Second)
-	watcher, err := l.opts.Locator.Watch(ctx, cluster.Node.String())
-	cancel()
-	if err != nil {
-		log.Fatalf("user locate event watch failed: %v", err)
-	}
-
-	go func() {
-		defer watcher.Stop()
-		for {
-			select {
-			case <-l.ctx.Done():
-				return
+	startWatch(l.watches, func(ctx context.Context) (locate.Watcher, error) {
+		w, err := l.opts.Locator.Watch(ctx, cluster.Node.String())
+		if err != nil {
+			return nil, err
+		}
+		return locationWatch{Watcher: w, reset: l.resetLocations}, nil
+	}, func(events []*locate.Event) {
+		for _, event := range events {
+			switch event.Type {
+			case locate.BindNode:
+				l.doStoreSource(event.UID, event.InsName, event.InsID)
+			case locate.UnbindNode:
+				l.doDeleteSource(event.UID, event.InsName, event.InsID)
 			default:
-				events, err := watcher.Next()
-				if err != nil {
-					if errors.Is(err, errors.ErrWatcherStopped) {
-						return
-					} else {
-						continue
-					}
-				}
-
-				for _, event := range events {
-					switch event.Type {
-					case locate.BindNode:
-						l.doStoreSource(event.UID, event.InsName, event.InsID)
-					case locate.UnbindNode:
-						l.doDeleteSource(event.UID, event.InsName, event.InsID)
-					default:
-						// ignore
-					}
-				}
+				// ignore
 			}
 		}
-	}()
+	})
 }
 
 // WatchClusterInstance watches cluster instance changes and refreshes the dispatcher.
 func (l *NodeLinker) WatchClusterInstance() {
-	ctx, cancel := context.WithTimeout(l.ctx, 3*time.Second)
-	watcher, err := l.opts.Registry.Watch(ctx, cluster.Node.String())
-	cancel()
-	if err != nil {
-		log.Fatalf("the cluster instance watch failed: %v", err)
-	}
-
-	go func() {
-		defer watcher.Stop()
-		for {
-			select {
-			case <-l.ctx.Done():
-				return
-			default:
-				services, err := watcher.Next()
-				if err != nil {
-					if errors.Is(err, context.Canceled) || errors.Is(err, errors.ErrWatcherStopped) {
-						return
-					} else {
-						continue
-					}
-				}
-
-				l.dispatcher.ReplaceServices(services...)
-			}
-		}
-	}()
+	startWatch(l.watches, func(ctx context.Context) (registry.Watcher, error) {
+		return l.opts.Registry.Watch(ctx, cluster.Node.String())
+	}, func(services []*registry.ServiceInstance) {
+		l.dispatcher.ReplaceServices(services...)
+	})
 }

@@ -11,10 +11,7 @@ import (
 	"github.com/dobyte/due/v2/internal/transporter/internal/route"
 )
 
-const (
-	broadcastReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B8
-	broadcastResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes + def.B64
-)
+const broadcastReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B8
 
 // EncodeBroadcastReq encodes a broadcast request.
 // Note that buf contains the full protocol.
@@ -52,23 +49,12 @@ func DecodeBroadcastReq(req *buffer.Bytes) (cluster.Session, bool, *buffer.Bytes
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code + [total]}
 func EncodeBroadcastRes(seq uint64, code uint16, total ...uint64) *buffer.NocopyBuffer {
-	size := broadcastResBytes - def.SizeBytes
-	if code != codes.OK || len(total) == 0 || total[0] == 0 {
-		size -= def.B64
-	}
+	return buffer.NewNocopyBuffer(EncodeBroadcastResFrame(seq, code, total...))
+}
 
-	writer := buffer.MallocWriter(broadcastResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(size))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.Broadcast)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
-
-	if code == codes.OK && len(total) > 0 && total[0] != 0 {
-		writer.WriteUint64s(binary.BigEndian, total[0])
-	}
-
-	return buffer.NewNocopyBuffer(writer)
+// EncodeBroadcastResFrame encodes a complete single-segment response for direct writes.
+func EncodeBroadcastResFrame(seq uint64, code uint16, total ...uint64) *buffer.Writer {
+	return encodeResponseFrame(route.Broadcast, seq, code, total...)
 }
 
 // DecodeBroadcastRes decodes a broadcast response.

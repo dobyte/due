@@ -3,6 +3,7 @@ package gate
 import (
 	"context"
 
+	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/internal/transporter/internal/codes"
 	"github.com/dobyte/due/v2/internal/transporter/internal/drpc"
@@ -12,7 +13,8 @@ import (
 
 type Server struct {
 	*drpc.Server
-	provider Provider
+	provider      Provider
+	borrowTargets bool
 }
 
 type ServerOptions = drpc.ServerOptions
@@ -26,6 +28,18 @@ func NewServer(provider Provider, opts *ServerOptions) (*Server, error) {
 	s := &Server{Server: serv, provider: provider}
 	s.init()
 
+	return s, nil
+}
+
+// NewServerWithBorrowedTargets requires the provider to finish reading target
+// IDs before Multicast, Subscribe and Unsubscribe return. Message ownership
+// is unchanged and may outlive the call.
+func NewServerWithBorrowedTargets(provider Provider, opts *ServerOptions) (*Server, error) {
+	s, err := NewServer(provider, opts)
+	if err != nil {
+		return nil, err
+	}
+	s.borrowTargets = true
 	return s, nil
 }
 
@@ -62,7 +76,7 @@ func (s *Server) bind(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) erro
 		return err
 	}
 
-	return conn.Push(protocol.EncodeBindRes(seq, codes.ErrorToCode(err)))
+	return conn.PushFrame(protocol.EncodeBindResFrame(seq, codes.ErrorToCode(err)))
 }
 
 // unbind unbinds the user from its connection.
@@ -81,7 +95,7 @@ func (s *Server) unbind(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) er
 		return err
 	}
 
-	return conn.Push(protocol.EncodeUnbindRes(seq, codes.ErrorToCode(err)))
+	return conn.PushFrame(protocol.EncodeUnbindResFrame(seq, codes.ErrorToCode(err)))
 }
 
 // getIP returns the client IP address.
@@ -100,7 +114,7 @@ func (s *Server) getIP(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) err
 		return err
 	}
 
-	return conn.Push(protocol.EncodeGetIPRes(seq, codes.ErrorToCode(err), ip))
+	return conn.PushFrame(protocol.EncodeGetIPResFrame(seq, codes.ErrorToCode(err), ip))
 }
 
 // stat returns the total number of online sessions.
@@ -118,7 +132,7 @@ func (s *Server) stat(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) erro
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeStatRes(seq, codes.ErrorToCode(err), uint64(total)))
+		return conn.PushFrame(protocol.EncodeStatResFrame(seq, codes.ErrorToCode(err), uint64(total)))
 	}
 }
 
@@ -137,7 +151,7 @@ func (s *Server) isOnline(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeIsOnlineRes(seq, codes.ErrorToCode(err), isOnline))
+		return conn.PushFrame(protocol.EncodeIsOnlineResFrame(seq, codes.ErrorToCode(err), isOnline))
 	}
 }
 
@@ -156,7 +170,7 @@ func (s *Server) disconnect(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeDisconnectRes(seq, codes.ErrorToCode(err)))
+		return conn.PushFrame(protocol.EncodeDisconnectResFrame(seq, codes.ErrorToCode(err)))
 	}
 }
 
@@ -170,30 +184,60 @@ func (s *Server) push(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) erro
 		return err
 	}
 
+	if seq == 0 && !disconnect {
+		if p, ok := s.provider.(interface {
+			PushNoAck(cluster.Session, int64, buffer.Buffer) error
+		}); ok {
+			return p.PushNoAck(kind, target, buf)
+		}
+	}
 	err = s.provider.Push(context.Background(), kind, target, disconnect, buf)
 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodePushRes(seq, codes.ErrorToCode(err)))
+		return conn.PushFrame(protocol.EncodePushResFrame(seq, codes.ErrorToCode(err)))
 	}
 }
 
 // multicast pushes a message to multiple targets.
 func (s *Server) multicast(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) error {
-	kind, targets, disconnect, buf, err := protocol.DecodeMulticastReq(req)
+	decoder := protocol.TargetDecoder{Borrow: s.borrowTargets}
+	kind, targets, disconnect, buf, err := decoder.DecodeMulticastReq(req)
 	if err != nil {
 		req.Release()
 		return err
 	}
 
+	buf = compactMulticastBody(buf)
 	total, err := s.provider.Multicast(context.Background(), kind, targets, disconnect, buf)
+	decoder.Release()
 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeMulticastRes(seq, codes.ErrorToCode(err), uint64(total)))
+		return conn.PushFrame(protocol.EncodeMulticastResFrame(seq, codes.ErrorToCode(err), uint64(total)))
 	}
+}
+
+// compactMulticastBody keeps slow recipients from pinning a large ID list.
+// Copy once per batch, before the message is shared across connections.
+func compactMulticastBody(buf *buffer.Bytes) *buffer.Bytes {
+	const (
+		minFrameCapacity = 32 << 10
+		maxBodySize      = 4 << 10
+	)
+	var (
+		small *buffer.Bytes
+		size  = buf.Len()
+	)
+	if size == 0 || size > maxBodySize || buf.Cap() < minFrameCapacity {
+		return buf
+	}
+	small = buffer.MallocBytes(size)
+	copy(small.Bytes(), buf.Bytes())
+	buf.Release()
+	return small
 }
 
 // broadcast pushes a message to all sessions.
@@ -209,7 +253,7 @@ func (s *Server) broadcast(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes)
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeBroadcastRes(seq, codes.ErrorToCode(err), uint64(total)))
+		return conn.PushFrame(protocol.EncodeBroadcastResFrame(seq, codes.ErrorToCode(err), uint64(total)))
 	}
 }
 
@@ -226,13 +270,14 @@ func (s *Server) publish(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) e
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodePublishRes(seq, codes.ErrorToCode(err), uint64(total)))
+		return conn.PushFrame(protocol.EncodePublishResFrame(seq, codes.ErrorToCode(err), uint64(total)))
 	}
 }
 
 // subscribe subscribes the targets to a channel.
 func (s *Server) subscribe(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) error {
-	kind, targets, channel, err := protocol.DecodeSubscribeReq(req)
+	decoder := protocol.TargetDecoder{Borrow: s.borrowTargets}
+	kind, targets, channel, err := decoder.DecodeSubscriptionReq(req)
 
 	req.Release()
 
@@ -241,17 +286,19 @@ func (s *Server) subscribe(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes)
 	}
 
 	err = s.provider.Subscribe(context.Background(), kind, targets, channel)
+	decoder.Release()
 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeSubscribeRes(seq, codes.ErrorToCode(err)))
+		return conn.PushFrame(protocol.EncodeSubscribeResFrame(seq, codes.ErrorToCode(err)))
 	}
 }
 
 // unsubscribe unsubscribes the targets from a channel.
 func (s *Server) unsubscribe(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) error {
-	kind, targets, channel, err := protocol.DecodeUnsubscribeReq(req)
+	decoder := protocol.TargetDecoder{Borrow: s.borrowTargets}
+	kind, targets, channel, err := decoder.DecodeSubscriptionReq(req)
 
 	req.Release()
 
@@ -260,11 +307,12 @@ func (s *Server) unsubscribe(conn *drpc.ServerConn, seq uint64, req *buffer.Byte
 	}
 
 	err = s.provider.Unsubscribe(context.Background(), kind, targets, channel)
+	decoder.Release()
 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeUnsubscribeRes(seq, codes.ErrorToCode(err)))
+		return conn.PushFrame(protocol.EncodeUnsubscribeResFrame(seq, codes.ErrorToCode(err)))
 	}
 }
 
@@ -283,7 +331,7 @@ func (s *Server) getState(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeGetStateRes(seq, codes.ErrorToCode(err), state))
+		return conn.PushFrame(protocol.EncodeGetStateResFrame(seq, codes.ErrorToCode(err), state))
 	}
 }
 
@@ -302,6 +350,6 @@ func (s *Server) setState(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeSetStateRes(seq, codes.ErrorToCode(err)))
+		return conn.PushFrame(protocol.EncodeSetStateResFrame(seq, codes.ErrorToCode(err)))
 	}
 }

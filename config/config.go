@@ -53,7 +53,7 @@ func Watch(cb WatchCallbackFunc, names ...string) {
 }
 
 // Load loads the configurations of the named source. Only the first non-empty file is loaded;
-// omitting file or passing an empty string loads every file of the source, and any further entries
+// omitting file or passing an empty string loads all files selected by the source, and any further entries
 // are ignored. It reports errors.ErrNotFoundConfigurator when no global configurator is installed.
 func Load(ctx context.Context, source string, file ...string) ([]*Configuration, error) {
 	return config.Load(ctx, source, file...)

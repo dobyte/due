@@ -19,6 +19,11 @@ const (
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {session kind + target}
 func EncodeIsOnlineReq(seq uint64, kind cluster.Session, target int64) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeIsOnlineReqFrame(seq, kind, target))
+}
+
+// EncodeIsOnlineReqFrame encodes a complete single-segment frame for direct writes.
+func EncodeIsOnlineReqFrame(seq uint64, kind cluster.Session, target int64) *buffer.Writer {
 	writer := buffer.MallocWriter(isOnlineReqBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(isOnlineReqBytes-def.SizeBytes))
 	writer.WriteUint8s(def.DataBit)
@@ -27,7 +32,7 @@ func EncodeIsOnlineReq(seq uint64, kind cluster.Session, target int64) *buffer.N
 	writer.WriteUint8s(uint8(kind))
 	writer.WriteInt64s(binary.BigEndian, target)
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeIsOnlineReq decodes an is-online request.
@@ -50,6 +55,11 @@ func DecodeIsOnlineReq(buf buffer.Buffer) (kind cluster.Session, target int64, e
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code + online state}
 func EncodeIsOnlineRes(seq uint64, code uint16, isOnline bool) *buffer.NocopyBuffer {
+	return buffer.NewNocopyBuffer(EncodeIsOnlineResFrame(seq, code, isOnline))
+}
+
+// EncodeIsOnlineResFrame encodes a complete single-segment frame for direct writes.
+func EncodeIsOnlineResFrame(seq uint64, code uint16, isOnline bool) *buffer.Writer {
 	writer := buffer.MallocWriter(isOnlineResBytes)
 	writer.WriteUint32s(binary.BigEndian, uint32(isOnlineResBytes-def.SizeBytes))
 	writer.WriteUint8s(def.DataBit)
@@ -58,7 +68,7 @@ func EncodeIsOnlineRes(seq uint64, code uint16, isOnline bool) *buffer.NocopyBuf
 	writer.WriteUint16s(binary.BigEndian, code)
 	writer.WriteBools(isOnline)
 
-	return buffer.NewNocopyBuffer(writer)
+	return writer
 }
 
 // DecodeIsOnlineRes decodes an is-online response.

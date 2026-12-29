@@ -74,7 +74,7 @@ func TestClientConnWait(t *testing.T) {
 	c.state.Store(connHanged)
 
 	done := make(chan error, 1)
-	go func() { done <- c.wait() }()
+	go func() { done <- c.wait(context.Background()) }()
 
 	select {
 	case err := <-done:
@@ -93,7 +93,7 @@ func TestClientConnWait(t *testing.T) {
 
 	c2 := newClientConn(cli)
 	c2.state.Store(connHanged)
-	go func() { done <- c2.wait() }()
+	go func() { done <- c2.wait(context.Background()) }()
 	time.Sleep(10 * time.Millisecond)
 
 	c2.mu.Lock()
@@ -163,12 +163,12 @@ func TestClientConnCallHanged(t *testing.T) {
 	}
 }
 
-// TestClientConnDoPushClosed verifies that a closed client rejects pushes.
-func TestClientConnDoPushClosed(t *testing.T) {
+// TestClientConnPushClosed verifies that a closed client rejects pushes.
+func TestClientConnPushClosed(t *testing.T) {
 	_, c := newIdleClientConn()
 	c.closed.Store(true)
 
-	if err := c.doPush(protocol.EncodeGetStateReq(1)); !errors.Is(err, errors.ErrClientClosed) {
+	if err := c.push(context.Background(), protocol.EncodeGetStateReq(1)); !errors.Is(err, errors.ErrClientClosed) {
 		t.Errorf("expect %v, got %v", errors.ErrClientClosed, err)
 	}
 }
@@ -190,7 +190,7 @@ func TestClientConnDoDialFailure(t *testing.T) {
 	c := newClientConn(cli)
 	c.state.Store(connOpened)
 
-	if err = c.doDial(); err == nil {
+	if err = c.doDial(context.Background()); err == nil {
 		t.Fatal("expect dial to fail against an unused address")
 	}
 	if c.state.Load() != connClosed {
@@ -261,7 +261,7 @@ func TestServerConnPush(t *testing.T) {
 	})
 
 	t.Run("alived", func(t *testing.T) {
-		conn := &ServerConn{queue: queue.NewQueue[buffer.Buffer](4, time.Second)}
+		conn := &ServerConn{ctx: t.Context(), queue: queue.NewQueue[buffer.Buffer](4, time.Second)}
 		conn.state.Store(connAlived)
 
 		if err := conn.Push(protocol.EncodeGetStateRes(1, codes.OK, cluster.Work)); err != nil {
@@ -273,7 +273,7 @@ func TestServerConnPush(t *testing.T) {
 		q := queue.NewQueue[buffer.Buffer](4, time.Second)
 		q.Close()
 
-		conn := &ServerConn{queue: q}
+		conn := &ServerConn{ctx: t.Context(), queue: q}
 		conn.state.Store(connAlived)
 
 		if err := conn.Push(protocol.EncodeGetStateRes(1, codes.OK, cluster.Work)); err == nil {
@@ -316,5 +316,102 @@ func TestServerConnCheckHeartbeat(t *testing.T) {
 
 	if fresh.state.Load() != connClosed {
 		t.Error("a fresh connection must not be force-closed")
+	}
+}
+
+func TestPushFrameReleasesRejectedWriter(t *testing.T) {
+	var (
+		q     = queue.NewQueue[buffer.Buffer](1, 0)
+		conn  = &ServerConn{ctx: t.Context(), queue: q}
+		frame = buffer.NewWriterWithCapacity(1)
+	)
+	q.Close()
+	conn.state.Store(connAlived)
+	frame.WriteUint8s(1)
+	if err := conn.PushFrame(frame); !errors.Is(err, errors.ErrQueueClosed) || frame.Len() != 0 {
+		t.Fatalf("closed queue: err=%v, remaining bytes=%d", err, frame.Len())
+	}
+	conn.state.Store(connClosed)
+	frame = buffer.NewWriterWithCapacity(1)
+	frame.WriteUint8s(1)
+	if err := conn.PushFrame(frame); !errors.Is(err, errors.ErrConnectionClosed) || frame.Len() != 0 {
+		t.Fatalf("closed connection: err=%v, remaining bytes=%d", err, frame.Len())
+	}
+}
+
+// Exercise channel reuse across success, late replies and forced disconnects.
+func TestCallFrameResponseIsolation(t *testing.T) {
+	cli, c := newIdleClientConn()
+	defer c.destroy()
+	cli.conns = []*ClientConn{c}
+	c.state.Store(connOpened)
+	for seq := range uint64(48) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var (
+			err     error
+			wantErr error
+			done    = make(chan error, 1)
+			reply   = buffer.NewBytes([]byte{byte(seq)})
+		)
+		go func() {
+			res, err := cli.CallFrame(ctx, seq+1, protocol.EncodeSubscribeReqFrame(seq+1, cluster.User, []int64{42}, "r"))
+			if err == nil {
+				if res != reply {
+					t.Errorf("response belongs to a different call, seq=%d", seq+1)
+				}
+				res.Release()
+			}
+			done <- err
+		}()
+		select {
+		case req := <-c.queue.Read():
+			req.Release()
+			c.queue.Done(false)
+		case <-time.After(3 * time.Second):
+			cancel()
+			t.Fatal("call did not enter queue")
+		}
+		switch seq % 4 {
+		case 0:
+			cancel()
+			wantErr = context.Canceled
+		case 1:
+			c.pending.closeAll()
+			wantErr = errors.ErrConnectionHanged
+		default:
+			if !c.pending.reply(seq+1, reply) {
+				cancel()
+				t.Fatal("missing pending call")
+			}
+		}
+		err = <-done
+		cancel()
+		if err != wantErr {
+			t.Fatalf("seq=%d: got %v, want %v", seq+1, err, wantErr)
+		}
+		if c.pending.reply(seq+1, nil) {
+			t.Fatal("late reply delivered")
+		}
+		if wantErr != nil {
+			reply.Release()
+		}
+	}
+}
+
+func TestCallFrameRejectsAndReleases(t *testing.T) {
+	cli, c := newIdleClientConn()
+	defer c.destroy()
+	cli.conns = []*ClientConn{c}
+	c.state.Store(connOpened)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	frame := buffer.NewBytes([]byte("body"))
+	if _, err := cli.CallFrame(ctx, 1, frame); err != context.Canceled || frame.Len() != 0 {
+		t.Fatalf("canceled call: error %v, remaining %d", err, frame.Len())
+	}
+	c.queue.Close()
+	frame = buffer.NewBytes([]byte("body"))
+	if _, err := cli.CallFrame(t.Context(), 2, frame); err != errors.ErrQueueClosed || frame.Len() != 0 || c.pending.delete(2) {
+		t.Fatalf("closed queue: error %v, remaining %d", err, frame.Len())
 	}
 }

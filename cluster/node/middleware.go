@@ -31,6 +31,11 @@ func (m *Middleware) Skip(ctx Context, skip int) {
 	ctx.recoverDefer()
 
 	defer func() {
+		// A deeper middleware or a task may already own or have recycled ctx.
+		// Skip the failed recycle CAS on these outer frames.
+		if ctx.loadVersion() != version {
+			return
+		}
 		ctx.compareVersionExecDefer(version)
 
 		ctx.compareVersionRecycle(version)

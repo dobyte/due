@@ -35,12 +35,12 @@ func stateAddrs(state *resolver.State) []string {
 	return addrs
 }
 
-// addrWeight reads the weight from the address attributes.
+// addrWeight reads the weight from the balancer attributes.
 func addrWeight(addr resolver.Address) uint32 {
-	if addr.Attributes == nil {
+	if addr.BalancerAttributes == nil {
 		return 0
 	}
-	v, _ := addr.Attributes.Value(wrr.WeightAttrKey).(uint32)
+	v, _ := addr.BalancerAttributes.Value(wrr.WeightAttrKey).(uint32)
 	return v
 }
 
@@ -48,8 +48,8 @@ func addrWeight(addr resolver.Address) uint32 {
 func snapshotStates(b *Builder) map[string][]string {
 	b.rw.RLock()
 	result := make(map[string][]string, len(b.states))
-	for service, state := range b.states {
-		result[service] = stateAddrs(state)
+	for service := range b.states {
+		result[service] = stateAddrs(b.states.State(service))
 	}
 	b.rw.RUnlock()
 	return result
@@ -61,6 +61,18 @@ func TestUpdateStates_PerServicePriority(t *testing.T) {
 		instances []*registry.ServiceInstance
 		want      map[string][]string
 	}{
+		{
+			name: "invalid work entries do not suppress a usable lower tier",
+			instances: []*registry.ServiceInstance{
+				makeInstance("a", "work", "", 1, "foo"),
+				makeInstance("b", "work", "grpc://:8000", 1, "foo"),
+				makeInstance("c", "work", "grpc://node", 1, "foo"),
+				makeInstance("d", "work", "grpc://node:0", 1, "foo"),
+				makeInstance("e", "work", "grpc://node:65536", 1, "foo"),
+				makeInstance("f", "busy", "custom://[::1]:8001", 1, "foo"),
+			},
+			want: map[string][]string{"foo": {"[::1]:8001"}},
+		},
 		{
 			name: "service A has Work, service B only has Hang: B not stripped",
 			instances: []*registry.ServiceInstance{
@@ -196,7 +208,7 @@ func TestUpdateStates_WeightPreserved(t *testing.T) {
 			})
 
 			b.rw.RLock()
-			state := b.states["foo"]
+			state := b.states.State("foo")
 			b.rw.RUnlock()
 
 			if state == nil {
@@ -205,9 +217,37 @@ func TestUpdateStates_WeightPreserved(t *testing.T) {
 			if len(state.Addresses) != 1 {
 				t.Fatalf("expected 1 address, got %d", len(state.Addresses))
 			}
+			if state.Addresses[0].Attributes != nil {
+				t.Fatal("weight leaked into transport attributes")
+			}
 			if w := addrWeight(state.Addresses[0]); w != tt.wantWeight {
 				t.Errorf("weight mismatch: got %d, want %d", w, tt.wantWeight)
 			}
 		})
+	}
+}
+
+func TestLowerPriorityChangesPreservePublishedState(t *testing.T) {
+	var (
+		b      = NewBuilder()
+		a      = makeInstance("a", "busy", "grpc://a:1", 1, "svc")
+		better = makeInstance("b", "work", "grpc://b:1", 2, "svc")
+		list   = []*registry.ServiceInstance{a, better}
+	)
+	b.UpdateStates(list)
+	old := b.states.State("svc")
+	a.Weight = 7
+	a.Endpoint = "grpc://a:2"
+	b.UpdateStates(list)
+	if old == nil || b.states.State("svc") != old {
+		t.Fatal("lower tier replaced the published state")
+	}
+	b.UpdateStates(list[:1])
+	current := b.states.State("svc")
+	if current == nil || len(current.Addresses) != 1 || current.Addresses[0].Addr != "a:2" || addrWeight(current.Addresses[0]) != 7 {
+		t.Fatalf("stale fallback state %v", current)
+	}
+	if len(old.Addresses) != 1 || old.Addresses[0].Addr != "b:1" || addrWeight(old.Addresses[0]) != 2 {
+		t.Fatal("mutated published state")
 	}
 }

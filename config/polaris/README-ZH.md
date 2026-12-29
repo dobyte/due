@@ -39,8 +39,8 @@ go get -u github.com/dobyte/due/config/polaris/v2@latest
         cacheDir = "./run/polaris/config/cache"
         # 日志目录，默认为 ./run/polaris/config/log
         logDir = "./run/polaris/config/log"
-        # 需要加载、修改和监听的配置文件清单，相对 group 的文件名。为空表示 group 下的所有文件
-        files = ["config.json", "gateway/*.yaml"]
+        # 需要加载、修改和监听的配置文件清单，相对 group 的文件名。默认不启用任何文件，使用 ["*"] 启用全部文件
+        files = ["config.toml", "gateway/*.yaml"]
 ```
 
 3.开始使用
@@ -97,11 +97,14 @@ func main() {
 
 ### 3.文件清单
 
-`files` 用于限定需要加载、修改和监听的配置文件，条目为 `group` 下的文件名（可包含路径前缀）。为空时保持原有行为，`group` 下的所有文件均可用。
+`files` 用于限定需要加载、修改和监听的配置文件，条目为 `group` 下的文件名（可包含路径前缀）。
 
+未配置 `files`、清单为空或忽略空项后没有有效条目时，不加载、写入或监听任何文件。需要全量时显式设置 `files = ["*"]` 或调用 `polaris.WithFiles("*")`。
+
+* `files = ["config.*"]` 可匹配 `config.json`、`config.yaml`、`config.toml` 等文件。若三者同时存在，`Load` 会返回全部匹配项。配置器按去掉扩展名后的名称保存配置，后应用的同名配置会覆盖先前的值。
 * 不含 `*` 的项为精确文件名，必须与配置文件名完全一致。
 * 含 `*` 的项为模式，`*` 可匹配任意字符（包括 `/`），其他字符按字面值匹配；仅支持 `*` 一种通配符。
-* 清单非空时，`Load` 只会返回命中清单的配置；显式加载或存储清单外的文件会返回 `errors.ErrFileNotConfigured`。
+* `Load` 只会返回命中清单的配置；显式加载或存储清单外的文件会返回 `errors.ErrFileNotConfigured`。
 * 监听同样只会上报命中清单的配置变更。
 * 精确清单不查询分组元数据，显式加载或 watcher 重连触发的 reload 会重新读取清单内全部文件的内容；配置项较多且内容较大时需评估该开销。
 

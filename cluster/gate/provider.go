@@ -199,12 +199,21 @@ func (p *provider) Disconnect(ctx context.Context, kind cluster.Session, target 
 // When the pushed user does not exist (the session is not found), it asynchronously unbinds the
 // user's stale gate binding from the locator unless the user has been bound again meanwhile.
 func (p *provider) Push(ctx context.Context, kind cluster.Session, target int64, disconnect bool, buf buffer.Buffer) error {
+	return p.push(kind, target, disconnect, buf, false)
+}
+
+// PushNoAck permits bounded asynchronous admission on supported transports.
+func (p *provider) PushNoAck(kind cluster.Session, target int64, buf buffer.Buffer) error {
+	return p.push(kind, target, false, buf, true)
+}
+
+func (p *provider) push(kind cluster.Session, target int64, disconnect bool, buf buffer.Buffer, noAck bool) error {
 	if p.gate.isShut() {
 		buf.Release()
 		return errors.ErrGateShutdown
 	}
 
-	if err := p.gate.session.push(kind, target, disconnect, buf); err != nil {
+	if err := p.gate.session.pushOne(kind, target, disconnect, buf, noAck); err != nil {
 		if kind == cluster.User && errors.Is(err, errors.ErrNotFoundSession) {
 			// The cleanup outlives the request, so it uses the component context instead of the
 			// caller context, bounded like the disconnect cleanup. The caller context may be

@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"context"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ type clientConn struct {
 	cli               *client                     // Client
 	wg1               *sync.WaitGroup             // Read wait group
 	wg2               *sync.WaitGroup             // Write wait group
+	stop              <-chan struct{}             // Transport cancellation for blocked queue writes
 	queue             *queue.Queue[buffer.Buffer] // Message queue
 	output            *bufferWriter               // Write helper
 	dueBuffers        []buffer.Buffer             // Buffers pending write
@@ -42,6 +44,7 @@ func newClientConn(cli *client, qc *quic.Conn, stream *quic.Stream) network.Conn
 	c.id = cli.cid.Add(1)
 	c.attr = &attr{}
 	c.qc = qc
+	c.stop = qc.Context().Done()
 	c.stream = stream
 	c.cli = cli
 	c.state.Store(int32(network.ConnOpened))
@@ -128,7 +131,7 @@ func (c *clientConn) Push(buf buffer.Buffer) error {
 		return err
 	}
 
-	err := c.queue.Write(buf)
+	err := c.queue.WriteContext(context.Background(), buf, c.stop)
 
 	c.rw.RUnlock()
 
@@ -222,96 +225,64 @@ func (c *clientConn) checkState() error {
 	}
 }
 
-// graceClose closes the connection gracefully.
-//
-// It writes the close signal, waits for the write queue to drain and then closes the connection,
-// so that as many buffered messages as possible are delivered. When a graceful close timeout is
-// configured, a queue that has not drained in time disconnects the underlying connection directly
-// to end the wait forcibly.
+// graceClose serializes the end marker with queue shutdown.
 func (c *clientConn) graceClose() error {
+	c.rw.RLock()
 	if !c.state.CompareAndSwap(int32(network.ConnOpened), int32(network.ConnHanged)) {
+		c.rw.RUnlock()
 		return errors.ErrConnectionNotOpened
 	}
 
-	c.rw.RLock()
-	if c.qc == nil {
-		c.rw.RUnlock()
-		return errors.ErrConnectionClosed
-	}
-	qc := c.qc
 	q := c.queue
-	err := q.Write(buffer.NewBytes(nil))
+	timer, queued := beginDrain(q, c.qc, c.stop, c.cli.opts.closeTimeout)
 	c.rw.RUnlock()
-
-	if err == nil {
-		if closeTimeout := c.cli.opts.closeTimeout; closeTimeout > 0 {
-			// A drain timeout disconnects the underlying connection, interrupting any write
-			// operation that may be blocking in the write goroutine.
-			timer := time.AfterFunc(closeTimeout, func() { _ = qc.CloseWithError(0, "close timeout") })
-			q.Wait()
-			timer.Stop()
-		} else {
-			q.Wait()
-		}
+	if timer != nil {
+		defer timer.Stop()
+	}
+	if queued {
+		q.Wait()
 	}
 
-	if c.state.Swap(int32(network.ConnClosed)) == int32(network.ConnClosed) {
+	claimed := c.state.CompareAndSwap(int32(network.ConnHanged), int32(network.ConnClosed))
+	if !claimed {
 		return errors.ErrConnectionClosed
 	}
-
 	return c.doClose(true)
 }
 
-// forceClose closes the connection forcibly.
-//
-// It switches the state to closed and closes the connection immediately without waiting for the
-// write queue to drain.
 func (c *clientConn) forceClose() error {
-	if c.state.Swap(int32(network.ConnClosed)) == int32(network.ConnClosed) {
-		return errors.ErrConnectionClosed
+	c.rw.RLock()
+	var (
+		qc      = c.qc
+		claimed = c.state.Swap(int32(network.ConnClosed)) != int32(network.ConnClosed)
+	)
+	c.rw.RUnlock()
+	if err := interrupt(qc, claimed); err != nil {
+		return err
 	}
-
 	return c.doClose(false)
 }
 
-// doClose performs the close operation.
-//
-// It closes the write queue, waits for the read and write goroutines to exit, closes the stream and
-// the QUIC connection, and triggers the disconnect hook. When graceful is true it waits for the
-// write goroutine to drain and sends FIN first, then dwells for closeTimeout to let the peer
-// acknowledge before tearing the connection down.
+// doClose is called once by the owner of the transition to ConnClosed.
+// Keep qc reachable until the drain ends so a forced close can interrupt it.
 func (c *clientConn) doClose(graceful bool) error {
 	c.rw.Lock()
-	if c.qc == nil {
-		c.rw.Unlock()
-		return errors.ErrConnectionClosed
-	}
-
 	c.queue.Close()
-	qc := c.qc
-	stream := c.stream
-	c.qc = nil
+	var (
+		qc     = c.qc
+		stream = c.stream
+	)
 	c.stream = nil
 	c.rw.Unlock()
 
-	if graceful {
-		// Wait for the write goroutine to drain every accepted message before sending FIN.
-		c.wg2.Wait()
-
-		_ = stream.Close()
-
-		// Keep the transport alive for closeTimeout so that the peer can acknowledge FIN and
-		// retransmit, then tear it down.
-		select {
-		case <-qc.Context().Done():
-		case <-time.After(c.cli.opts.closeTimeout):
-		}
-	}
-
-	err := qc.CloseWithError(0, "closed")
-
-	c.wg2.Wait()
+	finishTransport(qc, stream, c.wg2, graceful)
 	c.wg1.Wait()
+
+	c.rw.Lock()
+	c.qc = nil
+	c.output = nil
+	c.stop = nil
+	c.rw.Unlock()
 
 	for buf := range c.queue.Read() {
 		buf.Release()
@@ -321,7 +292,7 @@ func (c *clientConn) doClose(graceful bool) error {
 		c.cli.disconnectHandler(c)
 	}
 
-	return err
+	return nil
 }
 
 // read reads messages.
@@ -334,7 +305,9 @@ func (c *clientConn) read(stream *quic.Stream) {
 	for {
 		frameType, heartbeatTime, buf, err := packet.Read(stream)
 		if err != nil {
-			taskpool.Add(func() { c.forceClose() })
+			if !c.isClosed() {
+				taskpool.Add(func() { c.forceClose() })
+			}
 			return
 		}
 
@@ -457,7 +430,7 @@ func (c *clientConn) doBatchWrite(stream *quic.Stream, first buffer.Buffer) {
 	}
 
 OVER:
-	for _, buf := range c.dueBuffers {
+	for i, buf := range c.dueBuffers {
 		if c.cli.opts.writeTimeout > 0 {
 			_ = stream.SetWriteDeadline(time.Now().Add(c.cli.opts.writeTimeout))
 		}
@@ -468,6 +441,7 @@ OVER:
 		}
 
 		buf.Release()
+		c.dueBuffers[i] = nil
 	}
 
 	c.dueBuffers = c.dueBuffers[:0]

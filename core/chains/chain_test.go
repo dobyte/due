@@ -2,8 +2,9 @@ package chains_test
 
 import (
 	"fmt"
-	"github.com/dobyte/due/v2/core/chains"
 	"testing"
+
+	"github.com/dobyte/due/v2/core/chains"
 )
 
 func TestNewChain(t *testing.T) {
@@ -61,5 +62,49 @@ func TestChainReuse(t *testing.T) {
 
 	if !reused {
 		t.Fatal("released chain should be reusable")
+	}
+}
+
+func TestChainCallbackHandoff(t *testing.T) {
+	for _, tail := range []bool{true, false} {
+		var (
+			called bool
+			chain  = chains.NewChain()
+			add    = chain.AddToHead
+			fire   = chain.FireHead
+		)
+		if tail {
+			add = chain.AddToTail
+			fire = chain.FireTail
+		}
+		add(func() { t.Fatal("canceled callback fired") })
+		add(func() {
+			chain.Release()
+			add(func() { called = true })
+		})
+		fire()
+		if called {
+			t.Fatal("new callback executed in the old stage")
+		}
+		fire()
+		if !called {
+			t.Fatal("old stage cleared the new callback")
+		}
+	}
+}
+
+func TestChainRecoverDuringCallback(t *testing.T) {
+	var (
+		called bool
+		c      = chains.NewChain()
+	)
+	c.AddToHead(func() { called = true })
+	c.AddToHead(func() {
+		c.Cancel()
+		c.Recover()
+	})
+	c.FireHead()
+	if !called {
+		t.Fatal("failed handoff discarded the remaining callbacks")
 	}
 }

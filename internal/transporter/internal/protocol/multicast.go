@@ -11,10 +11,7 @@ import (
 	"github.com/dobyte/due/v2/internal/transporter/internal/route"
 )
 
-const (
-	multicastReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B16 + def.B8
-	multicastResBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.CodeBytes + def.B64
-)
+const multicastReqBytes = def.SizeBytes + def.HeaderBytes + def.RouteBytes + def.SeqBytes + def.B8 + def.B16 + def.B8
 
 // EncodeMulticastReq encodes a multicast request (at most 65535 targets).
 // Note that buf contains the full protocol.
@@ -39,29 +36,18 @@ func EncodeMulticastReq(seq uint64, kind cluster.Session, targets []int64, disco
 // Note that buf contains only the private section.
 // Protocol: public section: {size + header + route + seq} + private section: {session kind + count + targets + disconnect + <message packet>}
 func DecodeMulticastReq(req *buffer.Bytes) (cluster.Session, []int64, bool, *buffer.Bytes, error) {
-	if req.Len() < def.B8+def.B16+def.B8 {
-		return 0, nil, false, nil, errors.ErrInvalidMessage
+	var d TargetDecoder
+	return d.DecodeMulticastReq(req)
+}
+
+// DecodeMulticastReq checks the entire target list and disconnect flag before borrowing IDs.
+func (d *TargetDecoder) DecodeMulticastReq(req *buffer.Bytes) (cluster.Session, []int64, bool, *buffer.Bytes, error) {
+	kind, targets, offset, err := d.decodeTargets(req.Bytes(), def.B8)
+	if err != nil {
+		return 0, nil, false, nil, err
 	}
-
-	data := req.Bytes()
-	kind := cluster.Session(data[0])
-	count := int(binary.BigEndian.Uint16(data[def.B8 : def.B8+def.B16]))
-
-	offset := def.B8 + def.B16 + count*def.B64
-	if req.Len() < offset+def.B8 {
-		return 0, nil, false, nil, errors.ErrInvalidMessage
-	}
-
-	targets := make([]int64, count)
-	for i := range count {
-		start := def.B8 + def.B16 + i*def.B64
-		targets[i] = int64(binary.BigEndian.Uint64(data[start : start+def.B64]))
-	}
-
-	disconnect := data[offset] == 1
-
+	disconnect := req.Bytes()[offset] == 1
 	req.Slide(offset + def.B8)
-
 	return kind, targets, disconnect, req, nil
 }
 
@@ -69,23 +55,12 @@ func DecodeMulticastReq(req *buffer.Bytes) (cluster.Session, []int64, bool, *buf
 // Note that buf contains the full protocol.
 // Protocol: public section: {size + header + route + seq} + private section: {code + [total]}
 func EncodeMulticastRes(seq uint64, code uint16, total ...uint64) *buffer.NocopyBuffer {
-	size := multicastResBytes - def.SizeBytes
-	if code != codes.OK || len(total) == 0 || total[0] == 0 {
-		size -= def.B64
-	}
+	return buffer.NewNocopyBuffer(EncodeMulticastResFrame(seq, code, total...))
+}
 
-	writer := buffer.MallocWriter(multicastResBytes)
-	writer.WriteUint32s(binary.BigEndian, uint32(size))
-	writer.WriteUint8s(def.DataBit)
-	writer.WriteUint8s(route.Multicast)
-	writer.WriteUint64s(binary.BigEndian, seq)
-	writer.WriteUint16s(binary.BigEndian, code)
-
-	if code == codes.OK && len(total) > 0 && total[0] != 0 {
-		writer.WriteUint64s(binary.BigEndian, total[0])
-	}
-
-	return buffer.NewNocopyBuffer(writer)
+// EncodeMulticastResFrame encodes a complete single-segment response for direct writes.
+func EncodeMulticastResFrame(seq uint64, code uint16, total ...uint64) *buffer.Writer {
+	return encodeResponseFrame(route.Multicast, seq, code, total...)
 }
 
 // DecodeMulticastRes decodes a multicast response.

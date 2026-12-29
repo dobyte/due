@@ -20,6 +20,7 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
 	"github.com/nacos-group/nacos-sdk-go/v2/common/nacos_error"
 	"github.com/nacos-group/nacos-sdk-go/v2/model"
+	"github.com/nacos-group/nacos-sdk-go/v2/util"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 )
 
@@ -32,11 +33,15 @@ type stubConfigClient struct {
 	searchFunc  func(vo.SearchConfigParam) (*model.ConfigPage, error)
 	calls       atomic.Int32
 	getCalls    atomic.Int32
+	getContent  string
 	listenCalls atomic.Int32
 }
 
 func (c *stubConfigClient) GetConfig(vo.ConfigParam) (string, error) {
 	c.getCalls.Add(1)
+	if c.getContent != "" {
+		return c.getContent, nil
+	}
 
 	return "fetched", nil
 }
@@ -71,7 +76,7 @@ func (c *stubConfigClient) SearchConfig(param vo.SearchConfigParam) (*model.Conf
 	}
 
 	if c.page == nil {
-		return &model.ConfigPage{}, nil
+		return &model.ConfigPage{PageNumber: 1, PageItems: []model.ConfigItem{}}, nil
 	}
 
 	return c.page, nil
@@ -220,7 +225,7 @@ func TestListClientFallback(t *testing.T) {
 	if len(page.PageItems) != 1 || page.PageItems[0].DataId != "fallback.json" {
 		t.Fatalf("expect the fallback page, got %+v", page)
 	}
-	if !list.disabled.Load() {
+	if !(list.listRetryAt.Load() > time.Now().UnixNano()) {
 		t.Fatal("the v3 list path should be disabled after an unsupported response")
 	}
 
@@ -262,7 +267,7 @@ func TestListClientPermissionFallback(t *testing.T) {
 	if _, err := list.SearchConfig(vo.SearchConfigParam{Search: "blur"}); err != nil {
 		t.Fatalf("search config failed: %v", err)
 	}
-	if !list.disabled.Load() {
+	if !(list.listRetryAt.Load() > time.Now().UnixNano()) {
 		t.Fatal("the v3 list path should be disabled after a permission failure")
 	}
 	if calls := stub.calls.Load(); calls != 1 {
@@ -305,7 +310,7 @@ func TestListClientUnauthorizedKeepsV3(t *testing.T) {
 	if len(page.PageItems) != 1 || page.PageItems[0].DataId != "fallback.json" {
 		t.Fatalf("expect the fallback page, got %+v", page)
 	}
-	if list.disabled.Load() {
+	if list.listRetryAt.Load() > time.Now().UnixNano() {
 		t.Fatal("a 401 should not permanently disable the v3 list path")
 	}
 	if calls := stub.calls.Load(); calls != 1 {
@@ -430,7 +435,7 @@ func TestListClientBusinessErrorFallback(t *testing.T) {
 			if len(page.PageItems) != 1 || page.PageItems[0].DataId != "fallback.json" {
 				t.Fatalf("expect the fallback page, got %+v", page)
 			}
-			if got := list.disabled.Load(); got != tt.disabled {
+			if got := (list.listRetryAt.Load() > time.Now().UnixNano()); got != tt.disabled {
 				t.Fatalf("expect disabled=%v, got %v", tt.disabled, got)
 			}
 			if calls := stub.calls.Load(); calls != 1 {
@@ -572,7 +577,7 @@ func TestSourceLoadUsesSearchContent(t *testing.T) {
 				TotalCount:     1,
 				PageNumber:     1,
 				PagesAvailable: 1,
-				PageItems:      []model.ConfigItem{{DataId: "config.json", Content: "from-search"}},
+				PageItems:      []model.ConfigItem{{DataId: "config.json", Content: "from-search", Group: "test-group"}},
 			}}
 
 			o := defaultOptions()
@@ -580,7 +585,8 @@ func TestSourceLoadUsesSearchContent(t *testing.T) {
 			o.groupName = "test-group"
 			o.openKMS = tt.openKMS
 
-			source := &Source{opts: o}
+			o.files = []string{"*"}
+			source := &Source{patternMode: true, opts: o}
 
 			configs, err := source.Load(context.Background())
 			if err != nil {
@@ -608,10 +614,14 @@ func TestSourceLoadReusesCachedContent(t *testing.T) {
 	o.client = stub
 	o.groupName = "test-group"
 
-	source := &Source{opts: o}
+	o.files = []string{"*"}
+	source := &Source{patternMode: true, opts: o}
 
 	load := func(items ...model.ConfigItem) {
 		t.Helper()
+		for i := range items {
+			items[i].Group = o.groupName
+		}
 
 		stub.page = &model.ConfigPage{
 			TotalCount:     len(items),
@@ -626,36 +636,38 @@ func TestSourceLoadReusesCachedContent(t *testing.T) {
 	}
 
 	load(
-		model.ConfigItem{DataId: "a.json", Md5: "m1"},
-		model.ConfigItem{DataId: "b.yaml", Md5: "m2"},
+		model.ConfigItem{DataId: "a.json", Md5: util.Md5("fetched")},
+		model.ConfigItem{DataId: "b.yaml", Md5: util.Md5("fetched")},
 	)
 	if got := stub.getCalls.Load(); got != 2 {
 		t.Fatalf("expect 2 get config calls on the first load, got %d", got)
 	}
 
 	load(
-		model.ConfigItem{DataId: "a.json", Md5: "m1"},
-		model.ConfigItem{DataId: "b.yaml", Md5: "m2"},
+		model.ConfigItem{DataId: "a.json", Md5: util.Md5("fetched")},
+		model.ConfigItem{DataId: "b.yaml", Md5: util.Md5("fetched")},
 	)
 	if got := stub.getCalls.Load(); got != 2 {
 		t.Fatalf("expect the cached content to be reused, got %d get config calls", got)
 	}
 
+	stub.getContent = "updated"
 	// A changed md5 has to fetch the content again, while the unchanged item stays cached.
 	load(
-		model.ConfigItem{DataId: "a.json", Md5: "m1"},
-		model.ConfigItem{DataId: "b.yaml", Md5: "m3"},
+		model.ConfigItem{DataId: "a.json", Md5: util.Md5("fetched")},
+		model.ConfigItem{DataId: "b.yaml", Md5: util.Md5("updated")},
 	)
 	if got := stub.getCalls.Load(); got != 3 {
 		t.Fatalf("expect 3 get config calls after the change, got %d", got)
 	}
 
 	// A pushed change invalidates the cached content of that dataId.
+	stub.getContent = ""
 	source.onChange("", "", "a.json", "changed")
 
 	load(
-		model.ConfigItem{DataId: "a.json", Md5: "m1"},
-		model.ConfigItem{DataId: "b.yaml", Md5: "m3"},
+		model.ConfigItem{DataId: "a.json", Md5: util.Md5("fetched")},
+		model.ConfigItem{DataId: "b.yaml", Md5: util.Md5("updated")},
 	)
 	if got := stub.getCalls.Load(); got != 4 {
 		t.Fatalf("expect 4 get config calls after the invalidation, got %d", got)
@@ -796,8 +808,8 @@ func TestSourceLoadPatternUsesBlurPattern(t *testing.T) {
 			PageNumber:     1,
 			PagesAvailable: 1,
 			PageItems: []model.ConfigItem{
-				{DataId: "hangzhoumahjong.json", Content: `{"a":1}`},
-				{DataId: "other.json", Content: `{"b":2}`},
+				{DataId: "hangzhoumahjong.json", Group: param.Group, Content: `{"a":1}`},
+				{DataId: "other.json", Group: param.Group, Content: `{"b":2}`},
 			},
 		}, nil
 	}}
@@ -865,27 +877,26 @@ func TestSearchFailureLogging(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	o.files = []string{"*"}
 	source := &Source{
-		opts:     o,
-		ctx:      ctx,
-		versions: make(map[string]uint64),
-		chListen: make(chan listenRequest),
-		chCancel: make(chan string),
+		patternMode: true,
+		opts:        o,
+		ctx:         ctx,
 	}
 
-	source.search()
+	source.applyCatalog(<-source.startScan(), nil)
 	if !source.searchFailed {
 		t.Fatal("expect the failure state to be recorded")
 	}
 
 	// A second failure keeps the state, so the warning is not repeated.
-	source.search()
+	source.applyCatalog(<-source.startScan(), nil)
 	if !source.searchFailed {
 		t.Fatal("expect the failure state to survive consecutive failures")
 	}
 
 	stub.searchErr = nil
-	source.search()
+	source.applyCatalog(<-source.startScan(), nil)
 	if source.searchFailed {
 		t.Fatal("expect the failure state to be cleared after a successful search")
 	}
@@ -917,7 +928,7 @@ func TestWatcherNextSkipsEmptySignal(t *testing.T) {
 		// Next is still waiting for a real change, as expected.
 	}
 
-	w.notice(&config.Configuration{File: "a.json", FullPath: "a.json"})
+	w.notice(&config.Configuration{File: "a.json", FullPath: "a.json"}, "")
 
 	select {
 	case r := <-done:
@@ -937,8 +948,8 @@ func TestWatcherNextSkipsEmptySignal(t *testing.T) {
 func TestWatcherKeepsConfigsWithSameBaseName(t *testing.T) {
 	w := newWatcher(context.Background(), &Source{})
 
-	w.notice(&config.Configuration{Path: "a/config.json", File: "config.json", FullPath: "a/config.json"})
-	w.notice(&config.Configuration{Path: "b/config.json", File: "config.json", FullPath: "b/config.json"})
+	w.notice(&config.Configuration{Path: "a/config.json", File: "config.json", FullPath: "a/config.json"}, "")
+	w.notice(&config.Configuration{Path: "b/config.json", File: "config.json", FullPath: "b/config.json"}, "")
 
 	configs, err := w.Next()
 	if err != nil {
@@ -1005,7 +1016,7 @@ func TestSourceCloseWaitsForInflightLoad(t *testing.T) {
 // TestSourceCloseStopsWatchers verifies that closing the source stops the registered watchers, so
 // that Next returns instead of blocking forever on a watcher context the caller never cancels.
 func TestSourceCloseStopsWatchers(t *testing.T) {
-	source := NewSource(WithClient(&stubConfigClient{}))
+	source := NewSource(WithClient(&stubConfigClient{}), WithFiles("*"))
 
 	w, err := source.Watch(context.Background())
 	if err != nil {
@@ -1145,7 +1156,7 @@ func TestSourceLoadWithExport(t *testing.T) {
 		case "/nacos" + configListPath:
 			// SearchConfig returns dataId + md5 (no content, as usual for v3 admin list)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"totalCount":2,"pageNumber":1,"pagesAvailable":1,"pageItems":[{"dataId":"a.json","groupName":"test-group","md5":"m1"},{"dataId":"b.yaml","groupName":"test-group","md5":"m2"}]}}`))
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"totalCount":2,"pageNumber":1,"pagesAvailable":1,"pageItems":[{"dataId":"a.json","groupName":"test-group","md5":"d0c05839e59ebe735f6abcd8361d1002"},{"dataId":"b.yaml","groupName":"test-group","md5":"3e232a0b8b41ce8dd084bf79d1a8efa8"}]}}`))
 		case "/nacos" + configExportPath:
 			// Export returns ZIP with content
 			w.Header().Set("Content-Type", "application/octet-stream")
@@ -1163,11 +1174,9 @@ func TestSourceLoadWithExport(t *testing.T) {
 	o.groupName = "test-group"
 	o.timeout = time.Second
 
-	source := &Source{}
+	o.files = []string{"*"}
+	source := &Source{patternMode: true}
 	source.opts = o
-	source.versions = make(map[string]uint64)
-	source.chListen = make(chan listenRequest)
-	source.chCancel = make(chan string)
 	source.cache = make(map[string]cachedItem)
 
 	lc := newListConfigClient(stub, o)
@@ -1253,9 +1262,9 @@ func (c *exportStub) Export(string) (map[string]string, error) {
 // never uses the export shortcut.
 func TestSourceLoadPatterns(t *testing.T) {
 	items := []model.ConfigItem{
-		{DataId: "config.json", Md5: "m1"},
-		{DataId: "gate-a.json", Md5: "m2"},
-		{DataId: "gate-b.yaml", Md5: "m3"},
+		{DataId: "config.json", Md5: util.Md5("fetched")},
+		{DataId: "gate-a.json", Md5: util.Md5("fetched")},
+		{DataId: "gate-b.yaml", Md5: util.Md5("updated")},
 		{DataId: "other.json", Md5: "m4"},
 	}
 	want := []string{"config.json", "gate-a.json"}
@@ -1271,6 +1280,7 @@ func TestSourceLoadPatterns(t *testing.T) {
 				continue
 			}
 
+			item.Group = param.Group
 			pageItems = append(pageItems, item)
 		}
 
@@ -1326,7 +1336,7 @@ func TestSourceLoadPatternsSendsEveryPattern(t *testing.T) {
 				TotalCount:     1,
 				PageNumber:     1,
 				PagesAvailable: 1,
-				PageItems:      []model.ConfigItem{{DataId: "gate-a.json", Md5: "m1"}},
+				PageItems:      []model.ConfigItem{{DataId: "gate-a.json", Group: param.Group, Md5: util.Md5("fetched")}},
 			}, nil
 		},
 	}

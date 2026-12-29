@@ -22,6 +22,12 @@ type watcher struct {
 }
 
 func newWatcher(ctx context.Context, source *Source) (*watcher, error) {
+	if len(source.files) == 0 {
+		w := &watcher{source: source}
+		w.ctx, w.cancel = context.WithCancel(ctx)
+		return w, nil
+	}
+
 	info, err := os.Stat(source.path)
 	if err != nil {
 		return nil, err
@@ -74,6 +80,11 @@ func newWatcher(ctx context.Context, source *Source) (*watcher, error) {
 
 // Next blocks until a config changes and returns the changed configurations.
 func (w *watcher) Next() ([]*config.Configuration, error) {
+	if w.watcher == nil {
+		<-w.ctx.Done()
+		return nil, w.ctx.Err()
+	}
+
 	for {
 		select {
 		case event, ok := <-w.watcher.Events:
@@ -177,6 +188,10 @@ func (w *watcher) Stop() error {
 
 	w.cancel()
 	w.source.watchers.Delete(w)
+
+	if w.watcher == nil {
+		return nil
+	}
 
 	return w.watcher.Close()
 }

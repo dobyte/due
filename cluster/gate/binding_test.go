@@ -388,3 +388,11 @@ func TestBindingLockCacheLineAlignment(t *testing.T) {
 		t.Fatalf("connBindings offset %d is not cache line aligned", off)
 	}
 }
+
+// CloseIf preserves the mock's synchronous close callback.
+func (c *disconnectOnCloseConn) CloseIf(id int64) error {
+	if c.ID() != id {
+		return errors.ErrConnectionClosed
+	}
+	return c.Close(true)
+}

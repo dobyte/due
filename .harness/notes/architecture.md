@@ -6,14 +6,15 @@
 
 | 项目 | 基线 |
 | --- | --- |
-| 阅读日期 | 2026-10-08 |
-| 框架版本 | `due.Version = v2.6.2` |
-| 代码提交 | `853dfa3d0311231c114d7ecfa6de6f2ebab0a03a` |
-| 分支 | `v2-feature-main` |
+| 阅读日期 | 2026-12-22 |
+| 框架版本 | `due.Version = v2.6.8` |
+| 代码提交 | `bf18b637f84774f9eed961f278ad43a9d1076c49`，含本轮工作区广播、路由与限流变更 |
+| 分支 | `v2-feature-route-handler` |
 | 根模块 | `github.com/dobyte/due/v2` |
 | Go 要求 | 当前根模块与子模块声明 `go 1.27.0` |
 | 组织方式 | 多 Go module 单仓库；本次快照包含 30 个 `go.mod` |
 | 分析方法 | 静态阅读入口、集群、协议、并发及插件实现，并对照相关回归测试；未执行部署、测试或性能测量 |
+| 第 8.3 节路由补充 | 2026-12-22，基于 `v2-feature-route-handler` 的 `a68a2e89` 及本轮优化，`due.Version = v2.6.8`，全仓库共 30 个 `go.mod` |
 
 文中的“已实现”表示源码中存在相应路径，不等同于对所有故障条件给出保证。README 中的吞吐数字不作为本项目容量预算，旧指南里的默认值也不覆盖当前代码。
 
@@ -215,7 +216,17 @@ Gate Destroy 先切换 Shut 以拒绝新业务请求；内部断连清理仍可�
 
 Gate 内部的 session 支持 push、multicast、broadcast、subscribe、unsubscribe、publish。频道成员存储在具体 Gate 的内存中，断开连接时移除；跨 Gate 发布由链接器扇出，不是持久消息订阅系统。
 
-批量发送会共享缓冲区并增加释放计数。返回成功或成功数量通常表示相应入队路径成功，不代表所有玩家已经读取或处理。部分失败应结合成功计数和日志判断；需要业务确认的房间指令或资产通知应另建应用层 ACK/补拉协议。
+按 UID 订阅或退订且没有指定 Gate 时，[GateLinker](../../internal/link/gate.go) 对单个目标直接执行定位和 RPC。多个目标共享同一个任务函数，各任务通过原子计数领取一个下标。重复 UID 仍逐次并发执行，首个错误会取消同批次的其他任务。两条路径共用定位和重试规则。
+
+按 UID 间接多播时，每个目标仍独立定位和重试。调用方可取消、需要 ACK 且目标数至少为 128 时，按目标下标轮流使用 8 个子上下文，减少并发等待同一个取消通道的竞争。每个 RPC 独立计算超时，调用方取消时所有组都会收到通知。分组不限制并发数，也不合并重复 UID。
+
+GateLinker.Stat 每次读取一份 Gate 地址快照。没有 Gate 时返回零，单个 Gate 直接查询，多个 Gate 并发查询。多 Gate 查询沿用部分成功规则，成功计数总和大于零时返回该值，否则同时返回查询错误（如有）。
+
+同一频道的 CID 和 UID 订阅操作在频道分片锁内同步更新连接属性和成员表。成员表保留订阅时的 CID。Gate 单播、多播、广播和频道发布都携带捕获的 CID，避免连接对象复用后将旧消息发送给新连接。广播逐个读取会话分片，把连接和 CID 追加到同一个切片。多播和广播按容量分档复用临时切片，全部发送任务结束后清空连接引用再归还。容量超过 4096 或收集期间发生扩容的切片不归池。多播超过 4096 个目标时，先收集前 64 个目标。若全部命中且会话数不少于目标数，则直接预留全量空间，否则先使用容量为 4096 的池化切片。再有命中超出容量时，按剩余目标数上限扩容一次。每个目标只查找一次，保留重复目标和原顺序。频道发布使用独立的只读订阅快照。会话计数只用于预估容量，缓冲区的释放次数以实际快照长度为准。多播、广播和频道发布在锁外发送，单连接直接推送。多个目标且未要求断开时，Gate 先通过可选的 `TryPushIf` 尝试按 CID 立即入队。队满、连接锁忙、加密连接或缺少该能力时，交给每批最多 64 个任务动态领取。只有部分连接需要重试时，按实际未完成的数量分级扩容，少量重试的初始容量最多为 32，替换切片后立即归还可复用的旧切片。全部连接均需重试时直接沿用原快照。要求断开的批次始终使用原有任务池。每个目标消费一次缓冲区引用，推送失败时由 Gate 释放，成功时由网络层释放。只有推送成功才执行请求的断开操作。
+
+内置 TCP、KCP、WebSocket 和 QUIC 服务端连接提供可选的 `PushIf(id, buf)` 和 `GraceCloseIf(id)`。传输层在锁内核对 CID 后入队，优雅关闭在等待写队列排空后再次核对 CID。加密连接将原 CID 传递到密文入队步骤。强制关闭使用 `CloseIf(id)`。这些可选方法不改变 `network.Conn` 接口。未实现可选方法的插件只能在调用前检查 CID。若插件会复用连接对象，须实现相应方法才能消除检查与操作之间的竞态。
+
+返回成功或成功数量通常表示相应入队路径成功，不代表所有玩家已经读取或处理。部分失败应结合成功计数和日志判断；需要业务确认的房间指令或资产通知应另建应用层 ACK/补拉协议。
 
 源码：[cluster/gate/gate.go](../../cluster/gate/gate.go)、[cluster/gate/proxy.go](../../cluster/gate/proxy.go)、[cluster/gate/provider.go](../../cluster/gate/provider.go)、[cluster/gate/session.go](../../cluster/gate/session.go)。
 
@@ -238,9 +249,15 @@ Node 将注册的路由能力写入 `registry.ServiceInstance.Routes`。Gate/Nod
 | `Authorized` | 发现路由路径要求 UID 非零 | Token 验证、身份真实性、资源权限与风控 |
 | `Middlewares` | 按顺序拦截和推进 handler | 请求校验、指标、幂等、错误响应等统一逻辑 |
 
-无状态路由优先从 Work 实例中选择；没有 Work 时回退 Busy；Hang 不参与普通无状态选择。支持 random、rr、wrr，wrr 使用按权重预计算的平滑序列以降低热路径计算。显式 NID 或已绑定 NID 的定向路由可以找到 Work、Busy、Hang 中的目标。
+无状态路由优先从 Work 实例中选择；没有 Work 时回退 Busy；Hang 不参与普通无状态选择。支持 random、rr、wrr。显式 NID 或已绑定 NID 的定向路由可以找到 Work、Busy、Hang 中的目标。
 
 指定 NID 的直连分支不经过所有发现路由策略检查；Node provider 对 Stateful 路由核查位置，但并未把全部 Internal/Authorized 标志当作每次本地执行的统一鉴权器。因此这些选项是路由政策的一部分，不能替代业务鉴权中间件或内网安全。
+
+每次刷新时，同一服务实例的路由与事件共用本次快照的只读端点。当所有实例的路由 ID 集合相同，或这些集合可分为互不相交的组时，每组路由共享本次快照内的只读端点列表与实例索引。分组按完整的 ID 集合判定，与别名和 ID 顺序无关。实例内有重复 ID 或集合部分重叠时，整个快照回退到逐条插入。端点解析失败的实例不参与投递，组内首个有效实例提供各路由的元数据。每条路由独立维护元数据、轮询计数器和动态权重。未指定实例且只有一个可用端点时，随机和轮询策略直接返回该端点。wrr 首次选址时，同一索引组内只计算一次不可变的选址序列或双端点选址参数。各路由仍独立推进选址，快照之间不复用序列。非正权重按 1 处理，平滑加权分数相同时优先选择快照中靠前的端点。等权时直接轮询。不等权时先用最大公约数归一化，归一化权重之和为周期长度。
+
+- 周期不超过 1024 时预计算完整平滑序列。每张预计算表最多保存 1024 个端点指针。
+- 周期更长时，双端点且周期不超过 `2^32-1` 的路由根据累计配额直接选址。归一化后最大和最小权重相差 1 且端点不超过 1024 个时，可保存一轮按权重从高到低、同权保持原顺序的端点列表。每个周期由若干完整轮次和最后一轮高权重端点组成。这两种路径与完整序列一样通过原子计数器取号。
+- 其余长周期逐次计算并按路由加锁。归一化权重和或中间分数可能超出 64 位整数范围时使用大整数逐次计算。
 
 发现侧路由表以 Route ID 为键，多个实例应对同一编号发布一致的服务组和选项。不同服务组复用同一编号会发生能力混合，而不是得到天然命名空间隔离。**建议**统一管理 Route ID、Schema、服务组和兼容性版本；同组副本发布相同契约。
 
@@ -270,7 +287,7 @@ sequenceDiagram
 2. Gate 使用连接对象的 CID/UID，提取 Route/Seq 并转发完整 packet。UID 不由玩家包自行声明。
 3. NodeLinker 使用发现路由和用户归属解析 endpoint，按地址取得连接池；Deliver 使用 CID 选择池内连接。
 4. Node provider 解包并对 Stateful 校验 `UID + 当前服务组 + 当前 NID`；成功后进入 Router。
-5. handler 通过 `Context.Parse` 解密/反序列化；Gate 来源才执行相应公网解密路径。
+5. handler 通过 `Context.Parse` 解密/反序列化；Gate 来源才执行相应公网解密路径。[类型化路由处理器](../../cluster/node/README-ZH.md)可按函数签名自动解析请求并在正常返回后回复，原有 `RouteHandler` 仍由业务自行控制。
 6. `Response` 复用原 Route/Seq，通常按 GID+CID 回原连接，再由客户端路由回调处理。
 
 `Reply` 不总是回玩家：它按请求来源选择 Gate、源 Actor 或源 Node。`Response` 也不是框架自动维护的同步 Promise；业务要自行决定应答时机、错误格式及超时处理。投递错误可能仅在转发侧记录日志，不自动转换为可供玩家理解的错误包。
@@ -286,6 +303,10 @@ sequenceDiagram
 | Gate 推送 `Ack=false` | 内部发送队列接纳命令 |
 | Gate 推送 `Ack=true` | Gate provider 已执行对应会话操作；正常推送是外网写队列接纳 |
 | 跨 Gate 多播/广播 `Ack=true` 返回的数量 | 成功接纳推送的会话数量；`Ack=false` 正常返回 0，不提供成功数量，0 不代表未推送 |
+
+按 UID 间接调用 Gate 时，若发送前找不到网关端点，调用方会清除仍指向该网关的位置缓存，再定位一次。若新位置也没有端点，同样清除失效缓存并返回错误。端点缺失、会话不存在和按 UID 查询得到离线结果共用一次重新定位机会。在线查询回查到同一 Gate 或无绑定时保留离线结果，定位到其他 Gate 才再次查询。ACK 推送收到会话不存在时，只有目标 Gate 改变才重发，定位到原 Gate 时保留本次推送的会话错误。超时或断链不会触发重新投递。显式指定 GID 的调用不会自动切换网关。
+
+Node 和 Mesh 未指定 GID 的 UID 多播仍逐个目标发起独立 RPC，重复的 UID 逐次投递。无 ACK 时每批最多 16 个协程动态领取目标，全部协程等待定位或入队时，剩余目标需要排队。带 ACK 时每个目标独立并发等待响应和执行重定位。单个目标失败不会取消其他推送。开启 ACK 后，部分成功时只计成功数，全部失败时返回 0 和错误。解绑仍允许同一 Gate 上的会话已不存在。
 
 以上均不表示玩家已收到、解码或执行业务。对于需要确认的状态变更，业务协议应另设 request ID、应用层 ACK、补拉和去重。公网 Seq、内部 RPC seq、事件 ID 是不同概念，不应共同充当事务提交凭据。
 
@@ -319,7 +340,11 @@ flowchart LR
 
 request、event、middleware 使用对象池。Context version 标记执行阶段，避免旧阶段在对象已经转交后重复回收；它不是任意并发读写的安全屏障。
 
-- `ctx.Task` 交出同一个 Context，不自动复制。每个 Context 最多一次 Task，不能与 Next 混用。Task 不返回提交状态，Node 已进入 Shut 时不会调度任务；调用后原 handler 应立即返回，不能依据返回值确认执行。
+- `node.Handle` 在注册时按消息类型或有序请求响应类型对取得共享池，自动回复完成后清零回收。`node.Async` 将解析、业务调用、响应和回收一并交给 `ctx.Task`。`node.NoPool` 分开分配请求和响应，不延长 Context 或接收缓冲区的生命周期。
+- 显式启用 [`node.ReuseProtoBytes`](../../cluster/node/README-ZH.md#按路由复用-protobuf-字节) 时，符合条件的单个 proto3 `bytes` 字段复制到独立的池化缓冲区，处理器退出及自动响应完成后归还。未启用时和 `node.NoPool` 仍走原解码路径。
+- 普通处理器调用 `ctx.Task` 交出同一个 Context，随后应立即返回。每个 Context 最多一次 Task，不能与 Next 混用。任务被接受时取消原阶段的延迟回调。Task 不返回提交状态，Node 已进入 Shut 时不调度任务，原延迟回调保留。
+- 执行 `Defer` 前先分离本阶段的回调链。回调内成功转交 Task 或 Actor 后，旧链停止执行剩余回调，新阶段的回调独立保留。Actor 入队失败时恢复原链。事件 `ctx.Next()` 成功返回时取消此前的回调，之后注册的回调仍可执行。
+- 前置和后置路由钩子只借用请求。钩子内的 Task 使用独立的 Context 副本，副本回收时跳过后置钩子。钩子和它们的任务不能通过 `ctx.Next` 或 `Actor.Next` 转交请求。异步前置任务可能和主路由并发执行。
 - `Actor.Next` 成功后 Context 归 mailbox；失败时撤销阶段变更，所有权仍在调用方。成功后不得继续访问或自行释放原 Context。
 - `Clone` 复制请求元数据；字节与 Buffer 复制内容，普通对象可能通过 JSON 序列化路径克隆；标准 `context.Context` 引用仍共享。
 - Node Context 内部请求消息可能持有池化 Buffer，处理阶段结束时会释放。异步持有 Context 必须采用受支持的转交或复制方式，不能只把接口变量存入业务对象；解析后的业务值是否独立仍需按 codec 和字段类型判断。Client Context 另提供 Data，它返回的内容也受接收 Buffer 生命周期限制。
@@ -332,13 +357,21 @@ request、event、middleware 使用对象池。Context version 标记执行阶�
 
 Actor 的 PID 由 `kind/id` 组成，存于当前 Node Scheduler 的本地表中。每个 Actor 拥有消息 mailbox、函数队列、dispatcher、Processor、用户绑定与处理器。框架没有对应的跨 Node Actor 注册、持久 mailbox 或自动迁移协议。
 
-请求经 Scheduler 按 `Route → Kind`、`UID + Kind → Actor` 定位；同一 UID 可绑定多个 Kind，每个 Kind 对应一个当前 Actor。请求缺少 UID、路由映射或绑定时返回具体错误。
+请求经 Scheduler 按 `Route → Kind`、`UID + Kind → Actor` 定位；绑定表按 UID 分成 256 个分片，分片内按 Kind 组织 UID 到 Actor 的映射，最后一个用户解绑时移除该分片内对应的 Kind 表。同一 UID 可绑定多个 Kind，每个 Kind 对应一个当前 Actor。重新绑定同一 Kind 时，Scheduler 在 UID 分片锁内同时更新用户映射和 Actor 的反向记录。旧 Actor 销毁时只清理仍归它所有的绑定。请求缺少 UID、路由映射或绑定时返回具体错误。
 
-事件 `ctx.Next` 只向注册了该事件的可调度 Actor 投递：Scheduler 维护 `Event → Actor` 订阅索引，为订阅者 Clone 后投递，不扫描全部 Actor，也不是自动只发给该 UID 绑定的 Actor。连接事件广播的业务过滤、订阅者数量带来的扇出成本仍应由业务控制。
+事件 `ctx.Next` 向注册了该事件的所有可调度 Actor 投递，不按 UID 过滤。Scheduler 按事件缓存只读订阅快照，成员变化后由下一次分发重建。每次投递仍在锁外为各订阅者单独 Clone。事件对象回收时清空延迟回调和取消状态，保留空链供下次使用。调度器先尝试立即入队，暂时无法投递的副本由调用方和整个 Scheduler 共享的最多 15 个辅助协程重试。默认每个目标沿用自己的写超时，全部尝试结束后同步返回。失败副本由框架释放，事件 Next 不汇总返回各 Actor 的错误。单个慢目标仍会影响 Node 同步调度，连续同步广播保持先后次序。
+
+`node.WithEventBroadcastTimeout` 或配置 `etc.cluster.node.eventBroadcastTimeout` 可限制一次事件广播的累计等待时间，默认 `0s` 关闭。正值从广播开始计时，仍先尝试所有目标的即时入队。重试受共享截止时间和各自写超时约束，先到者生效。截止时放弃尚未成功的重试并回收副本，不撤回已入队消息。遍历、复制和回收仍消耗时间，整个调用可能超过等待预算。
+
+`Proxy.EventBroadcastStats()` 返回 Node 存活期内有订阅者的广播完成次数、累计耗时、首次未能投递而进入重试的目标数、因共享截止时间而失败的目标数。各项为独立采样的累计值。
+
+`Proxy.ActorQueueStats()` 按 Kind 汇总当前注册 Actor 的消息队列深度、容量、进入等待路径次数、超时和失败次数。失败包含队列写超时与共享截止时间导致的失败，按存活实例累计，移除 Actor 后相应计数也会移除。采样遍历全部注册 Actor，适合定期采集。Actor 或 Node 执行 Destroy 时会中断等待中的消息写入，包括未设置写超时的情况。已入队消息仍按原有生命周期处理。
 
 多个 Kind 不应竞争同一 Route 的映射。Actor 创建后的动态处理器注册通过任务队列提交，API 返回并不一定意味着路由已生效；需要明确的初始化完成屏障。
 
 ### 7.4 Invoke、Timer 与销毁边界
+
+Node 和 Actor 的 Tasker 共用任务对象池。任务执行或取消后清空回调和等待组引用再归池。各自的队列、容量和关闭状态独立，每次同步提交单独创建等待组。
 
 | API | 已实现语义 |
 | --- | --- |
@@ -351,7 +384,9 @@ Actor 的 PID 由 `kind/id` 组成，存于当前 Node Scheduler 的本地表中
 
 同队列自等待防护不能解决 Node 与 Actor 互相同步等待的循环；入队超时也不限制已入队函数的执行时长。跨执行域应优先采用异步请求和结果回投。
 
-Actor Init/Start/Destroy 生命周期回调不是全部在 Actor dispatcher 中执行。当前 `Actor.destroy` 关闭队列并清理剩余 Context，但没有 join dispatcher 或等待已运行 handler；Processor.Destroy 可在调用方执行。Node Destroy 也没有自动遍历并销毁所有 Actors。
+`Actor.Destroy()` 只移除当前实例，旧句柄不能销毁同 PID 的新实例。`Proxy.Kill` 按 PID 移除当前注册的实例。若销毁先于 Start 取得执行权，框架跳过 Start。若 Start 正在运行，销毁会先关闭队列、清理剩余 Context 和事件订阅，等 Start 退出后再调用 Processor.Destroy 并释放 Node 等待计数。Start 内可以调用自身的 Destroy。
+
+Actor 的生命周期回调可以在 dispatcher 之外执行。销毁不会等待已运行的 handler 退出。Node Destroy 也没有自动遍历并销毁所有 Actor。
 
 **业务建议**：先在 Actor 执行域标记业务终结、停止新工作、保存数据并处理状态版本，再由受控路径销毁；不要把 Destroy 当成“mailbox 全部处理完毕”的屏障。Actor 对象及 Timer 都应按一次生命周期管理。
 
@@ -383,6 +418,8 @@ Actor Init/Start/Destroy 生命周期回调不是全部在 Actor dispatcher 中�
 
 `packet.Read` 读取完整帧；`ExtractRouteSeq` 只检查和提取；`UnpackMessage` 用 `Slide` 移动 Buffer 视图，并不另复制正文。`packet.SetPacker` 可以替换全局封包逻辑，应在启动前完成配置，所有客户端、Gate 和 Node 采用兼容设置；当前没有协商不同 Packer 版本的通用握手。
 
+Client 在首次启动前持注册锁构建路由表。开始安装网络回调后，接收路径直接读取已发布的路由快照。即使 Destroy 后状态再次变为 Shut，后续路由注册仍通过复制发布新表，避免改变在途回调正在使用的快照。
+
 Codec 与包格式分开：packet 解决帧边界、路由和序号；codec 解决 payload 对象序列化；Encryptor 解决指定路径中的 payload 加解密。内网传递裸 `[]byte` 的部分路径直接透传并跳过后续加密，不应假定任意 raw byte API 都自动执行相同变换。
 
 源码：[packet/options.go](../../packet/options.go)、[packet/packer.go](../../packet/packer.go)、[packet/packet.go](../../packet/packet.go)、[encoding/codec.go](../../encoding/codec.go)。
@@ -400,11 +437,25 @@ TCP 默认最大连接数 5000、写队列 1024、心跳间隔 10 秒、resp 心
 
 公网服务器可响应式或定时推送心跳；心跳关闭不等于 TCP/QUIC 传输层完全没有保活行为。QUIC 首次 Dial 用心跳宣告 stream，使服务器能够先推送；其 transport keepalive 与应用心跳配置也有独立作用。
 
-授权超时判断是否及时绑定 UID，不替代账号 Token 验证。网络连接的 graceful Close 主要排空写队列后关闭，Force Close 中断底层 I/O；两者都不承诺玩家已处理消息。回调中同步关闭自身执行链可能阻塞，应通过异步受控路径操作。
+授权超时判断是否及时绑定 UID，不替代账号 Token 验证。网络连接的 graceful Close 主要排空写队列后关闭，Force Close 中断底层 I/O；两者都不承诺玩家已处理消息。TCP 的正值 `closeTimeout` 从尝试写入关闭标记前开始计时，覆盖满队列等待和最后一批写出。超时会关闭该次连接的套接字，业务回调仍需自行退出。回调中同步关闭自身执行链可能阻塞，应通过异步受控路径操作。
 
 ### 8.3 Buffer 与零拷贝边界
 
 `core/buffer` 包含池化 Bytes、Writer 和组合式 NocopyBuffer。Bytes 使用视图游标，NocopyBuffer 可挂载多个片段，通过 `VisitBytes` 支持分片写出；多片段调用 `Bytes()` 可能分配并合并，因此“减少复制”比“端到端零复制”更准确。
+
+多播、订阅和取消订阅等请求通过 `Writer.WriteInt64s` 批量写入目标 ID。多个值采用标准大端字节序时一次预留连续空间并统一更新写入位置，单值及其他字节序沿用逐值写入逻辑。
+
+内建 Gate 通过 `NewServerWithBorrowedTargets` 启用[目标切片复用](../../internal/transporter/internal/protocol/targets.go)。接收端校验请求后，按容量分档借用 1 至 16,384 个 ID 的切片，在 Provider 返回后归还。更大的列表和普通 `NewServer` 使用独立切片。Provider 如需异步保留 ID，必须使用普通构造方式或自行复制。
+
+多播正文可在 Provider 返回后继续由多个连接共享。接收缓冲区容量至少为 32 KiB、正文非空且不超过 4 KiB 时，[Gate 传输层](../../internal/transporter/gate/server.go)在分发前将正文复制一次并释放原帧，避免慢连接长期占用目标列表所在的大块内存。
+
+Push、Multicast、Broadcast、Publish 的响应，以及 Bind、Unbind、GetIP、Disconnect、Subscribe、Unsubscribe、Stat、IsOnline、GetState、SetState 和 Trigger 的请求和响应由单段 Writer 直接入队，失败时仍由 DRPC 释放。Node Trigger 仍按 CID 选择连接，默认不等待响应。
+
+[DRPC 服务端](../../internal/transporter/internal/drpc/server.go)复用异步管理命令的任务对象，处理结束后清空连接、处理器和请求引用再归池。请求缓冲区仍由处理器释放。Push、Multicast、Broadcast、Publish、Deliver 和 Trigger 继续在读取协程内同步执行。
+
+Push 请求在独占的 Bytes 缓冲区且预留空间足够时原地写入包头。共享的 Bytes 或预留空间不足时，传输层为每个目标借用一个[双段推送帧](../../internal/transporter/internal/protocol/push_frame.go)。各帧独立保存包头和读取位置，各持有正文的一次释放权。写完、写入失败或清理队列时，帧释放正文引用并清空指针后归池。其他缓冲区继续使用原分段编码。带 ACK 的 Push 保留轮询选连接方式。Writer 与非空原始字节切片组成的双段缓冲区将容器和两个节点合并分配，原始字节仍由调用方提供，发送完成前不能修改。
+
+TCP 和内部 DRPC 的写协程在同步写入期间借用各段字节。单段直接调用 `Write`，多段使用 `net.Buffers.WriteTo`。写完或发生写错误后，清空分段引用并释放本批 Buffer。TCP 写协程取出单个非空 `*buffer.Bytes` 且队列无积压时，跳过批次组装，沿用原写超时和释放规则。TCP 初始预留 4 条消息和 8 个分段，按需增长，每批最多取 64 条消息。TCP 和 DRPC 每个写协程最多保留 256 个分段的切片容量。实际分段数在上限内但扩容超过上限时，换成容量 256 的切片供后续复用。超过 256 段仍完整写入本批，随后丢弃该切片。
 
 | 边界 | 所有权规则 |
 | --- | --- |
@@ -414,6 +465,19 @@ TCP 默认最大连接数 5000、写队列 1024、心跳间隔 10 秒、resp 心
 | `session.push` | 包装层处理会话不存在及裸 Push 失败时的释放 |
 | 内部 DRPC Call/Push | 内部层失败路径也可能释放其命令 Buffer；不能套用裸 network 的释放规则再次释放 |
 | 广播共享 Buffer | 发送前设置 `Delay(n)`，每个消费者负责一次释放，期间内容必须不变 |
+| 本地 Actor 的 `Push` 和 `Deliver` | 未配置加密器时，内置 Protobuf 编码结果为 1 字节至 64 KiB 的消息可直接写入池化 Buffer。请求处理结束或入队失败时释放，跨队列传递的仍是编码后的消息 |
+| Node 异步路由钩子 | 独立复制正文及已缓存的明文。`[]byte`、`*buffer.Bytes`、`*buffer.NocopyBuffer` 的正文和明文各自在 1 字节至 64 KiB 时可使用池化副本。释放前清空池化明文及可能包含明文的池化正文。公开的 `Context.Clone` 仍独立复制字节 |
+
+Client、GateLinker 和 NodeLinker 共用[池化编码实现](../../internal/packetbuf/encoder.go)。Client 在默认打包器、内置 Protobuf 或 JSON 且未开启会话安全和静态加密时，直接向预留包头的 Buffer 编码结构化消息。Client 初始容量为含包头的 128 字节，同一个 Client 下的连接共享容量提示。原始字节、空载荷、自定义编解码器和自定义打包器沿用原有发送流程。
+
+GateLinker 和 NodeLinker 在默认打包器下分别为 Push 和 Deliver 预留传输头，初始正文容量为 1024 字节。内置 Protobuf 和 JSON 在无需加密且编码结果超出初始缓冲区时，沿用分段打包。打包成功且正文与预留头部合计不超过 64 KiB 时，记录容量提示。该上限只约束容量提示，消息大小仍由 Packer 校验。
+
+如果 `Appender.Append` 返回偏移切片，且结果长度在原目标容量内，编码器先把内容复制回持有的缓冲区再打包。只有结果长度超过原目标容量时，才会提前归还原缓冲区并使用分段打包。
+
+- Protobuf 按路由号低 14 位设置位图。命中后测量当前消息，多个路由共享同一位时不会互相清除提示。
+- JSON 有 256 个槽位，按完整路由号匹配记录的编码长度。连续 16 次正文不超过记录长度的一半时，降低或移除提示，避免偶发大包长期影响小包。
+
+验证场景见 [Node 路由基准](../../cluster/node/handler_bench_test.go)、[打包基准](../../internal/link/pack_bench_test.go) 和 [Deliver 帧测试](../../internal/transporter/node/client_test.go)。
 
 网络层既有的读写错误清理路径会使用公共任务池，需保持 `etc.task.nonblocking = true`（默认），自定义任务池也不得阻塞提交；该约束与是否开启安全会话无关。Gate 的独立关闭协程只消除了 Gate 自身的任务池依赖。
 
@@ -427,7 +491,7 @@ Gate 与 Client 可通过 `WithSessionSecurity` 启用会话安全。握手建�
 
 安全校验失败或握手超时时，Gate 为每个安全会话最多启动一个独立的强制关闭协程，避免接收回调在同步 Close 中等待自身退出；Destroy 在网络服务器停止后先停止接受新的关闭请求并停掉各会话的握手定时器，再等待已启动的协程完成，避免清理滞后于网络服务器停止的断连回调在等待期间登记新协程。任务绑定捕获的 CID 与原安全状态，执行前再次检查映射，断开时移除状态、停止定时器，使过期任务失效；最终关闭通过 `network.Conn.CloseIf` 在传输层内按 CID 比较后再执行，因此连接对象被回收复用后不会误关新连接。启用安全会话时，Connect 在握手确认后触发，未确认会话断开不触发 Disconnect。
 
-`Session.SealMessage` / `OpenMessage` 接受调用方的目标切片，复用每次调用独占的 nonce/AAD 工作区；原有 `Seal` / `Open` 保留独立输出的语义。Gate 和 Client 使用池化 Bytes 保存输出。广播明文可以共享，每个连接必须生成独立密文；密文 buffer 成功入队后由网络写出路径释放，失败时释放新密文，原明文仍按调用方的所有权规则处理。
+`Session.SealMessage` / `OpenMessage` 接受调用方的目标切片，复用每次调用独占的 nonce/AAD 工作区；原有 `Seal` / `Open` 保留独立输出的语义。Gate 和 Client 使用池化 Bytes 保存输出。Gate 解密上行消息时，若使用默认 Packer 且预留传输头不会扩大缓冲区容量档位，则为 Deliver 帧头预留空间，供后续原地编码。其他情况沿用 Packer 原有的消息头预留量。广播明文可以共享，每个连接必须生成独立密文；密文 buffer 成功入队后由网络写出路径释放，失败时释放新密文，原明文仍按调用方的所有权规则处理。
 
 默认 Packer 的 `ExtractRouteSeq` 和 `ExtractMessage` 使用 `NocopyBuffer.Slice` 读取指定范围；范围位于单个连续块内时直接引用，跨块时仅复制所需范围。`packet.PackMessageBuffer` 成功后接管池化 payload，失败时由调用方释放；自定义 Packer 可实现可选的 `MessageBufferPacker` 接口，否则经复制兼容原接口。Client 接收 handler 返回后释放池化明文，异步保存数据应复制内容或显式延长 buffer 生命周期。
 
@@ -438,6 +502,8 @@ Gate 与 Client 可通过 `WithSessionSecurity` 启用会话安全。握手建�
 ### 9.1 链接器、服务封装与物理连接
 
 NodeLinker/GateLinker 负责实例发现、位置缓存、endpoint 选择、业务 packet 编码及目标服务操作；`internal/transporter/node`、`gate` 将操作封装成内部命令；DRPC 用自定义 TCP 协议承载命令和响应。
+
+Gate 触发连接、重连、断开事件时，单订阅节点直接调用，多个订阅节点仍并行发送并等待全部尝试结束。单节点建连或发送错误保留原告警。找不到事件订阅时，各 Gate 对每种事件每分钟最多记录一次常规告警，下一条告警汇总省略次数，关闭时输出剩余计数。
 
 Builder 按地址懒创建 Client，并用 singleflight 合并并发建连；不是注册中心每出现一个实例就立即建立全部连接。每个 Client 默认 5 条连接，给定索引按池大小取模，无索引时轮询；玩家 Deliver/Trigger 通常按 CID 选择连接，有助于同 CID 保持同一路径，但不提供跨连接或跨进程全局顺序。
 
@@ -464,9 +530,13 @@ Builder 按地址懒创建 Client，并用 singleflight 合并并发建连；不
 
 DRPC server 在连接读 goroutine 中顺序执行 Deliver/Trigger 及推送家族命令，其他部分管理操作进入任务池。这既维持一条连接上的命令顺序，也使下游队满时压力回传到 TCP；实际业务 handler 仍由 Node/Actor 执行域决定。
 
-Call 注册 pending，命令入队后等待响应或取消；迟到响应被丢弃并释放。调用超时不撤销已经入队的命令，更不撤销远端副作用。默认 `callTimeout=3s`、`dialTimeout=3s` 是局部配置，不是整个建连、握手、排队、业务执行的硬上限；部分握手及入队等待不受相同 deadline 完整覆盖。
+Gate 和 Node 的 Builder 在地址解析完成后调用 DRPC Establish。首次建立连接池时，所有并发连接共享一份 `dialTimeout` 预算（默认 3 秒），覆盖 TCP 拨号、握手、重试及退避。关闭 Builder 或客户端可取消进行中的建连。后台重连按单次拨号和握手限制时间，等待重连的调用可单独取消。
 
-重拨有退避和连接 session 检查，避免旧读写 goroutine 破坏新连接。尚未取出的出站命令可能保留到恢复后发送；已经取出的失败写批次不会自动放回。服务端按 Kind/ID/epoch 暂存剩余响应，同 epoch 在约 1 秒有效窗口内重连可回放；这是一项短期内存恢复优化，不是持久交付。
+DRPC Call 的 `callTimeout`（默认 3 秒）覆盖等待重连、入队和等待响应。调用方截止时间更早或相同时直接沿用其上下文。内部期限更早时，已连接且能立即入队的调用用计时器等待响应，同时监听调用方取消。重连、锁竞争或队满时按同一截止时间创建子上下文，等待入队后不会重新计时。两种超时配置非正值时不额外设置对应期限。Push 的重连和入队也可通过调用方上下文取消。
+
+pending 使用 64 个连续分片，按需初始化各自的 map。收到响应时先在分片锁内移除记录，再发送唯一的响应。调用方成功取出响应后才将等待通道和已停用的计时器归还到当前客户端的池中。取消、超时、入队失败和断连时不复用等待对象。入队失败时释放请求，迟到响应会被释放。超时无法撤销已入队的命令或远端副作用。
+
+重拨有退避和连接 session 检查，避免旧读写 goroutine 破坏新连接。尚未取出的出站命令可能保留到恢复后发送；已经取出的失败写批次不会自动放回。服务端先登记连接再启动读写协程，强制关闭时先中断阻塞的入队和套接字写入，等待写协程释放当前批次后按 Kind/ID/epoch 暂存剩余响应，同 epoch 在约 1 秒有效窗口内重连可回放；这是一项短期内存恢复优化，不是持久交付。
 
 框架没有由这一链路实现的业务去重日志或 exactly-once 保证。应用层重试需按操作性质分类：查询可重试，写入使用业务 request ID 与幂等存储；超时应视为结果不确定，而不是执行失败的证明。
 
@@ -490,17 +560,97 @@ Mesh Proxy 同时持有 GateLinker/NodeLinker，可向玩家 Push 或向 Node De
 | `direct://instance_id` | 依赖发现缓存按 Mesh 实例解析 |
 | `discovery://business_service_name` | 订阅 Mesh 实例并按 Services 过滤 |
 
-gRPC/RPCX discovery 按每个业务服务独立采用 `Work > Busy > Hang`：没有 Work/Busy 时仍回退 Hang。它与 Node 无状态路由排除 Hang 的规则不同，Hang 不能单独充当 Mesh 的强制流量隔离措施；direct 实例调用也不遵循上述统一选择。
+gRPC 和 RPCX 都在首次 `NewClient` 时初始化同一 `Transporter` 共享的构建器。首次创建客户端前已配置 Discovery 时，所有目标（包括直连地址）都要先完成 Mesh 实例订阅和查询。两个传输器均先订阅再查询，查询失败时释放本次订阅。
 
-gRPC 支持随机、轮询、加权轮询、一致性哈希；RPCX 映射到底层选择模式。gRPC 一致性哈希默认按 RPC FullMethodName，不是自动按 UID 的会话亲和性。RPCX 默认 Failtry 也不完成业务幂等。
+初始化失败后，重试间隔从 1 秒起逐次翻倍，最长 30 秒，从每次失败返回时计时。间隔内直接返回最近一次初始化错误，到期后的下一次调用触发重试，并发调用共享结果。初始化成功后复用构建器，`Close` 后禁止再次初始化。该机制不重放业务 RPC，也不改变 RPCX 的 FailMode。
+
+gRPC 的 `SetDefaultDiscovery` 仅在未配置 Discovery 时生效。先直连再注入时，已有构建器仍可处理 `direct://host:port`。如已创建 `direct://实例ID` 客户端，注入后会在后台补建订阅，失败时与前台调用共用 1 至 30 秒的退避，原客户端可原地恢复。只创建过地址直连时，等下一次非地址目标调用 `NewClient` 再初始化。初始化和重试冷却均不阻塞地址直连。内置直连地址要求主机非空且端口为 1 至 65535，非法目标返回 `ErrInvalidArgument`，显式原生 Resolver 可处理自己的格式。没有可用解析器的 `discovery://` 目标返回 `ErrMissingDiscovery`。原生 `ClientConn` 由传输器共享管理，业务关闭它会影响所有持有者。再次调用 `NewClient` 会替换已进入 Shutdown 的连接。构建器每分钟清理一次已关闭的缓存项，保留空闲或暂时断线的连接。
+
+gRPC 在初始化锁外调用 `Watch` 和 `Services`。同一协程从初始化回调再次请求依赖本次初始化的客户端会立即收到错误，其他并发调用共享当次结果。回调不能同步等待其他协程完成同一次初始化。关闭开始后所有目标均拒绝新客户端。首次 `Close` 并行停止订阅和关闭已发布连接。停止订阅与等待监听退出共用 1 秒，等待连接进入 `Shutdown` 和原生回调退出共用 250 毫秒。同一协程重入关闭直接返回，其他并发关闭等到连接进入 `Shutdown` 或连接关闭时限届满。自定义 `Watcher.Stop` 仍需及时返回。超时后，首次关闭返回 `context.DeadlineExceeded`，未完成的清理可在后台继续。若空闲回收中的解析器同步发起关闭，超时后发起方收到 `context.DeadlineExceeded`（已有订阅停止错误优先），原生清理在回调返回后继续。尚未返回的初始化调用负责释放迟到的订阅。
+
+gRPC 首次订阅和重建订阅时，若推送与初始列表有差异，会重新调用 `Services` 校准。校准查询失败后间隔 1 秒再试一次，连续两次失败则保留最后有效快照，停止旧订阅并按退避策略重建。未提供版本的实现应让 `Services` 返回最新完整列表，并按序推送。Discovery 和 Watcher 也可分别提供 `ServicesWithRevision(context.Context, string)` 和 `NextWithRevision()`，均返回 `([]*registry.ServiceInstance, uint64, error)`。两个方法同时存在时，以同一订阅内单调递增的版本为准，忽略重复及过期事件。
+
+gRPC 将订阅初始化期间 `Watch`、`Services` 的同步 panic 转成初始化错误，释放本轮已取得的订阅并按原策略退避。`Watch` 同时返回非空订阅和错误时也会释放该订阅。监听期间，普通 `Next` 错误在 1 秒后重试，读取推送或校准时发生 panic 则重建订阅。Watcher 意外返回 `ErrWatcherStopped` 时，传输器保留最后一次快照，按 1 至 30 秒的指数退避重新订阅并查询，成功后刷新原有连接的地址。主动关闭会取消重试。
+
+关闭时，传输器先取消初始化，在锁内移除构建器，再在锁外停止订阅并释放连接。自定义 Watcher 的 `Stop` 应及时返回并唤醒阻塞的 `Next`。若 `Stop` 返回错误，传输器保留该错误并继续清理。若 `Stop` 返回成功，传输器最多再等待 1 秒让监听协程退出，超时返回 `context.DeadlineExceeded` 并继续清理。该期限不覆盖 `Stop` 本身或注册中心的同步调用。自定义实现迟到返回的 `Next` 结果会被丢弃。
+
+按服务名或实例 ID 寻址时，gRPC 先注册解析器，再读取地址。推送期间收到的变更会在当前推送结束后重新读取。RPCX 在订阅时补发当前快照，每个订阅者独立持有地址列表。慢订阅者只保留最近一次未消费的完整快照，全部实例下线时也会收到空列表。地址变化不会触发业务请求重放。
+
+RPCX 的 Due 客户端按调用隔离请求和响应元数据。响应回填会合并到调用方的 map，调用方应等共享该 map 的调用全部结束后再读取。
+
+默认 MessagePack 参数只预编码一次。常用内置标量和不超过 1 KiB 的字符串、字节切片在调用协程中编码。其他参数及发送前回调在独立协程中执行。每个构建器最多同时运行 64 个编码或发送前回调任务。取消或超时会结束等待并丢弃结果。已经开始的自定义序列化函数和发送前回调可能继续运行，需自行保证能退出，避免同时修改其读取的参数。
+
+重试和并发备用请求可只读共享预编码结果。发送前插件和压缩器各次尝试使用独立的载荷副本。只有未交给发送前插件的请求消息才可复用。等待响应的对象在收到唯一结果或确认从登记表中独占移除后回收，取消时已由解码协程接管的对象不回收。
+
+RPCX 的 Due 客户端每次尝试都用独立的零值对象接收响应，成功后整体替换响应值。非空响应参数必须是有效指针，自定义解码器需要支持零值接收者，不能依赖调用方预填字段。传入 `nil` 仍是单向调用。默认 MessagePack 路径会将 `MarshalMsg` 和 `UnmarshalMsg` 的 panic 转换为调用错误。解码失败不会触发重试，调用返回错误后，迟到的解码不会覆盖调用方复用的对象。
+
+Due 的 `Call` 通过 RPCX OneClient 进行服务发现、鉴权和选址，按池成员、服务与地址复用 TCP 连接。同一轮并发建连共享结果，发起者取消后等待者可重新建连。TCP 拨号、TLS 握手和重试等待受调用上下文约束。单个节点建连超时后，若调用仍有剩余时间，按失败策略继续尝试。仅 `ClientConnected` 回调在当前协程同步重入时可使用待确认连接，其他请求等待回调通过。回调不能同步等待另一个协程通过同一池成员、服务和地址建连。
+
+Due 使用 RPCX 的消息格式和编解码器，按连接分配序号并登记等待响应的请求。响应、写失败、断连和取消按序号竞争一次完成权。同一连接串行写入，排队期间取消不影响当前写入。写入前刷新服务端剩余超时并检查取消，单次网络写入上限为 10 秒，调用期限更早时采用调用期限。写入失败、连接关闭或地址从发现列表移除时淘汰对应连接。地址变更允许在途调用完成。已经开始的写入无法保证撤回。
+
+插件应在并发使用客户端前配置完成。首次 `PreCall` 拒绝会终止本次调用。插件可以在 `ClientBeforeEncode` 修改该次请求的内容和元数据，序号和单向标记由客户端管理。该回调返回错误时，本次尝试不会写入或触发重试。
+
+Failbackup 超过备用延迟后可并行发送第二个请求。一路选址、建连、发送前回调或网络传输失败时继续等待已启动的另一路。成功响应或服务端业务错误在释放连接引用和执行 `PostCall` 前确认，慢关闭回调不会触发额外的备用请求。两路独立使用请求和响应元数据，最终只回填所选结果的元数据。调用返回前会取消未完成的另一路，等待已启动的尝试和 `PostCall` 退出。两路都可能在服务端执行，写操作需要业务去重。
+
+通过 `Client()` 直接调用原生 `*client.OneClient` 时，SDK 自行管理连接和失败策略，与 Due 的 `Call` 使用独立连接。上述取消、重试和编解码保护仅适用于 Due 的调用路径。
+
+RPCX 传输器关闭后，已取得的 Due 客户端再调用 `Call` 会返回 `ErrClientClosed`。关闭会取消进行中的 Due 调用，连接池在最后一个调用返回后释放。取消不保证服务端尚未执行。通过 `Client()` 取得的原生 RPCX 句柄由连接池管理，业务方应在关闭前停止使用。
+
+gRPC 随机、加权轮询和一致性哈希在地址为空或所有连接均失败时，默认返回 `Unavailable`。显式启用 `WaitForReady` 的调用仍等待恢复或上下文结束。
+
+gRPC 客户端的以下三个选项仅作用于一元调用，默认值均为零，非正值关闭对应功能。配置项前缀为 `etc.transport.grpc.client.`。
+
+| 选项 | 配置项 | 行为 |
+| --- | --- | --- |
+| `WithClientEmptySnapshotWait` | `emptySnapshotWait` | 内置解析器曾为服务名或实例 ID 解析出地址，随后整个 Mesh 快照变空时立即撤销旧地址。从撤销时开始计时，处于 `TransientFailure` 的调用可在剩余窗口内等待状态变化。重复空快照不续期。 |
+| `WithClientConcurrencyLimit` | `concurrencyLimit` | 同一 Transporter 下所有目标和连接共享一元调用名额。等待空快照恢复的额外时间不占名额。流式 RPC 不占名额。 |
+| `WithClientQueueTimeout` | `queueTimeout` | 仅限制等待名额的时间，超时返回 `DeadlineExceeded`。取得名额后沿用原调用上下文。未设置并发上限时无效。 |
+
+Nacos 重启与最后一个实例正常下线都可能产生空快照。启用等待可能推迟下线报错。初次为空、非空快照中某个目标消失、直连主机端口和用户自定义解析器均不触发该窗口。每次调用显式传入的 `grpc.WaitForReady(true)` 或 `grpc.WaitForReady(false)` 优先。窗口结束后交由 gRPC 处理，框架不重发业务请求。调用方应设置覆盖路由等待、排队和执行的总截止时间。排队期间取消返回 `Canceled`，关闭 Transporter 会唤醒排队者并返回 `Unavailable`。只设并发上限时，无截止时间的调用可能长期排队，建议同时设置排队超时。
+
+gRPC 的 `WithClientDialOptions` 传入的本地 Resolver 优先于 Due 同名解析器，并保留原始目标参数。内置解析器按协议和主机部分复用连接，忽略末尾的单个斜杠、查询参数和片段。内置地址须使用 `direct://` 或 `discovery://`，不接受省略斜杠的格式。默认 HTTP/2 `:authority` 取目标主机部分，保留显式设置的 authority 和凭证中的 ServerName。
+
+随机、加权轮询和一致性哈希支持 `Addresses` 与 `Endpoints`，同一 Endpoint 的多个地址按顺序尝试，只计一次权重。单纯重排地址时，已就绪的连接在下一次拨号前应用新顺序。传输属性或可比较的原生 `Address.Metadata` 变化时立即更新 SubConn。Due 四种内置策略均保留非空的 `*metadata.MD`，在交给底层连接之前过滤不可比较的元数据及类型为 `*metadata.MD` 的空指针。默认轮询经 `due_round_robin` 过滤后仍由 grpc-go 原生轮询策略调度。显式指定其他原生策略时由该策略处理元数据。Due 解析器通过 `BalancerAttributes` 传递权重，默认轮询只改权重时复用连接。优先使用 Endpoint 权重，未指定时取地址中的最大有效权重，缺省为 1。临时解析错误保留已就绪的连接，明确推送空列表仍会移除所有地址。
+
+gRPC 使用无版本号的服务发现时，首次同步和重新订阅会逐字段比较查询结果与监听事件，保留列表顺序并区分 `nil` 和空集合。路由刷新只比较 ID、Endpoint、状态、有效权重和服务列表。实例重排时按 ID 和 Endpoint 查找移动的记录。仅状态或有效权重变化时复用已复制的身份、地址和服务列表。权重 1～16 共享不可变属性，其他权重按需创建。标准 `grpc://IPv4:端口` 地址可带 `?is_secure=true` 或 `?is_secure=false`，直接校验地址和端口。其他形式沿用 URL 解析。
+
+每个客户端构建器最多保留上一批前 4096 个位置、16384 个服务名条目和 1 MiB 路由文本。增删实例时复用快照私有数组并移动未变的尾段，缩容时清空多余引用，长度低于容量的四分之一时更换数组。超出预算的记录仅参与当前批次，仍按原顺序处理。超限记录的非常用权重只在需要发布生效服务路由时创建属性。首次刷新、从空列表恢复、上批或本批超限、大范围重排时比较全部路由。列表变空时清空地址索引和路由表，向订阅方通知已移除的目标。其余刷新只比较受影响的实例 ID 和服务名。
+
+地址索引按保留的实例记录统计每个 Endpoint 的引用次数。局部增删和替换只更新相关条目，最后一个引用移除后删除该地址。大范围重排或原有地址因超限移出保留区时重建索引。超限记录复用相邻的相同地址，标准 IPv4 地址直接解析，其余地址按需使用批次内的临时映射。
+
+直连解析器按实例 ID 比较地址，忽略权重。服务发现解析器按服务名优先选择 Work，其次 Busy，最后 Hang。只有生效地址、顺序或有效权重变化时才替换地址列表。增量刷新只涉及一个目标且最终只有一个生效地址时，直接用首轮比较结果生成新状态。多地址仍按注册中心顺序填充。
+
+每条订阅首次发送完整地址列表，之后遍历变更目标与已订阅目标中较小的集合，调度匹配目标的所有订阅。推送失败的订阅在下次刷新时重试，即使路由没有变化。
+
+随机、加权轮询和一致性哈希各自复用核对后端地址的临时映射，每个后端键只记录当前批次首次出现的下标，刷新结束即清空条目。超过 512 个 Endpoint 的批次使用单独的临时映射，仍处理全部后端。没有就绪连接时直接按聚合连接状态发布等待或失败 Picker，保留重复状态通知。就绪集合与选址所需的属性不变时复用 Picker。单个就绪实例直接返回。
+
+解析器刷新时，新连接从 Idle 开始。已有就绪连接且没有移除就绪成员时，随机和一致性哈希直接复用当前 Picker。加权轮询还会在就绪成员的地址或属性变动时核对有效权重。随机和加权轮询在单个连接进入或离开就绪集合时，按上一版 Picker 的成员数增减。两种策略都按就绪数量分配成员切片，加权轮询在连续数组中保存成员和权重。
+
+等权轮询使用原子计数器，不等权时按平滑加权算法分配请求。权重之和除以最大公约数得到归一化周期。就绪成员不超过 256 个时用 `uint8` 索引记录最长 8192 次选址，超过 256 个时用 `uint16` 索引记录最长 4096 次选址。每个 Picker 最多使用一张 8 KiB 的索引表。首个周期结束且动态权重全部归零后按原顺序循环选址。超出周期上限时继续逐次计算。轮询计数器与只读选址字段间隔 64 字节，降低并发写入时的缓存行竞争。权重变化时复用连接并更新 Picker，移除权重后回到默认值 1。
+
+一致性哈希每次查找只计算一次请求键哈希。更新已有哈希环时过滤离开的成员，将新增成员的虚拟节点排序后与旧环合并。仅移除一个成员时按成员指针过滤，多个成员离开时先建立离开成员的指针集合。旧成员数超过新成员数的 8 倍时，直接按新集合重建哈希环。哈希值相同时依次按实例键和虚拟节点编号排序。
+
+一致性哈希在 SubConn 总数不超过 256 且就绪集合收缩时，最多额外保留一版不可变 Picker。只有就绪成员数量、连接身份和实例键全部一致时才复用。解析器刷新、收到 Shutdown、没有就绪连接或关闭负载均衡器时清除缓存。
+
+gRPC 内置目标地址标准化后再次检查连接缓存。带普通查询参数的 `direct://IPv4:端口` 地址可直接校验主机和端口，借用原字符串前缀查询缓存。创建连接前复制该前缀，避免长期持有查询参数。带转义、片段或非 ASCII 字符的地址仍使用 URL 解析。通用 `Call` 在进程内共享 128 个方法路径缓存槽，只缓存服务名和方法名均非空、完整路径不超过 512 字节的调用。命中时核对两个名称，缓存不持有客户端、连接、请求或调用选项。
+
+按服务名或实例 ID 解析时，gRPC 跳过 `rpcx://`，RPCX 跳过 `grpc://`。保留自定义协议和直接指定主机端口的用法。gRPC/RPCX discovery 按每个业务服务独立采用 `Work > Busy > Hang`：没有 Work/Busy 时仍回退 Hang。它与 Node 无状态路由排除 Hang 的规则不同，Hang 不能单独充当 Mesh 的强制流量隔离措施；direct 实例调用也不遵循上述统一选择。
+
+gRPC 和 RPCX 均支持随机、轮询、加权轮询和一致性哈希。gRPC 一致性哈希可通过 `grpc.WithHashKey(ctx, key)` 按业务键路由，未设置或键为空时按 RPC FullMethodName 路由。RPCX 一致性哈希按服务、方法和参数的文本表示对当前地址做 Rendezvous 哈希。连接池各客户端使用同一地址快照时，选择结果与地址顺序无关。升级后原有键可能重新分配，业务需确保参数的文本表示稳定。RPCX 默认 Failtry 可能向已从发现列表移除的原实例重试。奖励等非幂等操作应按业务流水号去重，可为这类客户端单独配置 Failfast。
 
 ### 10.3 启停与扩展
 
-Mesh Close 切换 Hang、发布状态并执行 Close hooks，没有自身在途 RPC 计数或禁止新请求的统一门禁。Destroy 才注销并停止 server。gRPC 使用 `GracefulStop`，插件内没有强制截止时间；RPCX Shutdown 使用 5 秒 context。Container 的等待期限不能让阻塞函数自动终止。
+Mesh Close 切换 Hang、发布状态并执行 Close hooks，没有自身在途 RPC 计数或禁止新请求的统一门禁。Destroy 才注销并停止 server。gRPC 默认给 `GracefulStop` 5 秒，超时会关闭仍由 gRPC 管理的套接字（含握手中的连接），保留通过 `credentials.ErrConnDispatched` 移交的连接，异步完成原生 `Stop`，并向调用方返回 `context.DeadlineExceeded`。可通过 `WithServerShutdownTimeout` 或 `etc.transport.grpc.server.shutdownTimeout` 调整，非正值恢复无限等待。自定义握手和业务方法仍需自行退出，阻塞的回调可能延迟原生资源回收。通过原生选项配置凭证时，框架根据最终生效的 TLS 凭证发布 `is_secure` 标记。仅实现握手的凭证若在 `Info()` 中 panic，框架记录警告，沿用 `is_secure=false` 并保留原握手实现。启用限时停服时，框架包装 `ServerHandshake`，只在返回 `credentials.ErrConnDispatched` 时放弃原始套接字的所有权。grpc-go v1.86.0 没有公开的服务端凭证读取接口，框架通过反射只读访问未启动服务器的 `opts.creds`，字段布局不兼容时创建服务器会返回错误。升级 grpc-go 时须回归凭证选项与混合连接停服测试。RPCX Shutdown 使用 5 秒 context。Container 的等待期限不能让阻塞函数自动终止。
 
 Mesh Destroy 不自动关闭注入的 Registry、Locator、Transporter，Container 的全局清理也未覆盖这些注入对象。应用需统一安排客户端和插件生命周期，尤其不能由单个组件提前关闭其他组件仍在使用的共享实例。
 
-gRPC 提供原生 ServerOption/DialOption 扩展点，可安装认证、deadline、指标和追踪拦截器；默认 recovery 不构成完整生产治理。TLS 需完整配置证书/密钥或客户端 CA/ServerName，不是只填一个参数就启用。
+gRPC 的 `NewServer` 在返回前完成端口绑定，`Start` 复用该监听器。端口占用、凭证无效等创建失败场景返回空的服务接口和对应错误。即使尚未启动，也应调用 `Stop` 释放端口，已停止后迟到的 `Start` 会直接返回。通配监听地址使用 `WithServerExpose` 选择公网或私网注册地址。
+
+启用限时停服、传入原生 ServerOption 且未使用 Due 服务端证书时，Due 在监听前通过反射只读检查 grpc-go v1.86.0 的 `Server.opts.creds` 是否为空。确认没有凭证时跳过内部连接跟踪用的 StatsHandler，用户注册的统计处理器仍生效。存在原生凭证或无法判断时，Due 先停止尚未监听的原生 Server，再带连接跟踪创建 Server。升级 grpc-go 时需要回归凭证检测、统计回调及混合协议停服测试。
+
+直接调用 `RegisterService` 时，重复方法名、未声明流方向、实现类型不符、重复注册和启动后注册均返回错误。只有不声明 `HandlerType` 的自包含描述符可使用 nil 实现。Mesh 和 Node 仍按自己的启动策略处理注册失败。
+
+gRPC 提供原生 ServerOption/DialOption 扩展点，可安装认证、deadline、指标和追踪拦截器。框架捕获 Unary 和 Stream 业务方法、链式拦截器以及原生 Unary 拦截器中的同步 panic，向客户端返回 `Internal`。原生 `grpc.StreamInterceptor` 在链外执行，需自行处理其自身的 panic，也可使用 `grpc.ChainStreamInterceptor` 接入。业务自行启动的协程需独立处理 panic。TLS 需完整配置证书/密钥或客户端 CA/ServerName，不是只填一个参数就启用。
 
 **业务建议**：Mesh 适合账号查询、配置计算、匹配入口、排行榜查询和通用业务接口。匹配池、排行榜写入等若持有内存状态，仍须设计分片与恢复，不能因为使用 Mesh 就随意重启。
 
@@ -518,8 +668,10 @@ gRPC 提供原生 ServerOption/DialOption 扩展点，可安装认证、deadline
 | --- | --- | --- |
 | etcd | 实例 key + Lease，默认 TTL 15 秒；KeepAlive；revision 连续 watch | 初始/恢复全量拉取、定期校正；通知合并为最新快照，调用端不瞬时同步 |
 | Consul | metadata 映射、TCP 检查 + TTL 心跳、passingOnly 健康查询 | blocking query 与退避；有限恢复失败可终止监听，需关注健康状态 |
-| Nacos | naming SDK、ephemeral/healthy 实例及订阅 | SDK 心跳与超时；部分 API 不完整透传 Go context |
+| Nacos | naming SDK、ephemeral/healthy 实例及订阅 | 先订阅再同步快照，每 10 秒校准。Services 和 Watch 可取消等待，底层调用仍受 SDK 超时约束 |
 | Polaris | Provider/Consumer API、实例订阅与权重 | 重复注册兼容；一致性与超时依赖 SDK 和配置 |
+
+Nacos 注册和发现要求非空的 `ID`、`Name`、`Kind`、`State` 以及带协议、主机和有效端口的 `Endpoint`。发现时，元数据中的名称必须与查询的服务名一致。内建服务的类型必须与名称一致，状态限于 `work`、`busy`、`hang`、`shut`。发现时跳过无效实例。若健康、启用且权重大于零的实例全部解析失败，监听保留旧快照。可用实例确实为零时发布空列表。
 
 etcd watcher 默认约每 5 分钟全量校正；etcd/Consul 的 Services 在 manager 健康时可读本地缓存，而非每次直读远端。注册成功、已开始监听、业务 readiness 是不同条件。
 
@@ -536,11 +688,19 @@ etcd watcher 默认约每 5 分钟全量校正；etcd/Consul 的 Services 在 ma
 | 用户节点归属 | Redis Hash，以 Node 服务组为 field；回答 UID 在某组对应哪个 NID |
 | Actor 绑定 | Node 本地 Scheduler；回答 UID+Kind 对应哪个本机 Actor |
 
-Redis BindGate 覆盖 GID并保留已有 TTL，BindNode 覆盖服务组字段；实现不主动为新定位数据设置 TTL。Unbind 使用 Lua 比较 GID/NID 后删除，旧实例不能误删已换绑的新位置；不匹配时无删除，API 仍可能返回 nil。
+Redis BindGate 覆盖 GID 并保留已有 TTL，BindNode 覆盖服务组字段；实现不主动为新定位数据设置 TTL。Unbind 使用 Lua 比较 GID/NID 后删除，旧实例不能误删已换绑的新位置；不匹配时无删除，API 仍可能返回 nil。
 
-存储更新后再单独 Pub/Sub 通知，通知失败可能仅记录日志而绑定返回成功。Watcher 容量 1024，满时丢旧事件；断线重订阅不提供历史补放。链接器的本地位置缓存因此是尽力通知更新，并有查询/部分失败再定位路径，不是严格一致的全局会话表。
+Redis 在同一 Lua 脚本内更新定位并发布 Pub/Sub 事件，避免并发写入和发布交错。解绑条件不匹配时不发布。调用账户需要脚本执行和相关数据命令权限。发布失败时记录日志，已生效的写入仍返回成功。每个 Watcher 独立接收事件副本，缓冲容量为 1024，满时丢弃最旧的事件。停止后 Next 返回 ErrWatcherStopped。
 
-NodeLinker 观察绑定到本 NID 的用户时登记 Node 关闭等待计数，解绑定或迁出时释放；定位通知质量也会影响局部缓存与停服等待。进程崩溃后，Registry 租约到期不会自动删除所有 Locator 记录。
+Redis Watch 等待所有频道的订阅确认，最长等待 5 秒，调用方可提前取消。首次订阅失败会返回错误。已建立的订阅断开后持续重试，退避从 100 毫秒增加到最多 3 秒。重订阅成功或队列溢出时，配套版本的 Due 核心和 Redis 定位模块通过可选的 NextWithReset 通知 GateLinker、NodeLinker 清除旧位置缓存。NodeLinker 在后台重新核对本机等待中的用户，查询失败时退避重试。普通 Next 仅返回定位事件。断线期间缓存可能过期，Redis Pub/Sub 不补放历史消息。
+
+GateLinker 合并同一 UID 的并发位置查询。同一批等待者共享未命中和查询错误，后续请求可重新查询。发起查询的上下文取消时，仍有效的等待者可接手查询。绑定通知可覆盖在途查询的旧结果和未命中错误。条件解绑会唤醒等待者，并按 GID 排除已解绑的查询结果。收到新绑定通知、匹配的解绑或发起后续绑定后，旧绑定响应不能再写回缓存。带 GID 的解绑通知和成功的解绑 RPC 只清理匹配的缓存。相同 GID 上的新旧会话仍需业务版本号区分。
+
+GateLinker 和 NodeLinker 在父上下文取消或关闭时主动停止定位及实例监听。关闭时最多等待监听退出 3 秒。Redis 最后一个监听器停止或定位器关闭时会主动断开当前订阅，等待接收协程退出。重连后的连接也遵循这一规则，外部注入的客户端仍由调用方管理。自定义监听器应确保 `Stop` 能唤醒阻塞的 `Next`。
+
+NodeLinker 按 UID 选择分片，分片内按服务组保存 UID 到 NID 的映射。相同 UID 和服务组的并发未命中共用一次定位查询。等待者可以单独取消，发起方因取消而失败时，其他请求可在原有两次尝试的上限内接手。普通错误和空结果只通知当前等待者，不写入缓存。新绑定和订阅重置会唤醒等待者，旧查询不能覆盖新位置。
+
+重置时逐分片清空服务组映射。Gate 和 Mesh 无需遍历每个 UID。Node 先保留仍计入停服等待的本机位置，再由后台任务核对归属。NodeLinker 按 UID 和服务组跟踪绑定变更，收到新绑定或匹配的解绑后丢弃旧结果。旧节点的条件解绑不影响其他节点的查询结果。重叠写入结束后，通过定位器核对最终归属。发送有状态消息前找不到节点端点时，仅清除仍匹配的路由缓存并允许一次重新定位。本机停服等待计数在确认解绑或迁移后才释放。显式指定 NID 或发送结果不确定时不重投。定位通知质量仍会影响局部缓存与停服等待。进程崩溃后，Registry 租约到期不会自动删除所有 Locator 记录。
 
 **业务建议**：登录和迁移使用 session generation 或业务 fencing、明确旧连接踢除与位置校正；为崩溃后的旧绑定设计清理和恢复。定位 Hash 不能替代持久的玩家/房间状态表。
 
@@ -556,11 +716,14 @@ NodeLinker 观察绑定到本 NID 的用户时登记 Node 关闭等待计数，�
 
 `config` 是独立的业务配置中心，支持 File、etcd、Consul、Nacos、Polaris Source，以及 Get/Set/Match/Watch/Load/Store：
 
-- 初始加载按 source 参数顺序，同名配置后加载者覆盖前者；同名 Source 也可能覆盖查询映射。
+- 各业务配置源默认不启用任何文件。省略 `files` 或清单为空时，批量读取返回空结果，指定文件读写受清单限制，监听不产生事件。需要全量时使用 `files = ["*"]` 或 `WithFiles("*")`。框架启动配置 `etc` 仍读取启动路径下的配置文件。
+- 初始加载按 source 参数顺序，同名配置后加载者覆盖前者；同名 Source 保留首个实例。
 - Watch 以新事件合并当前视图，不是持续按静态 source 优先级重算；同名内容可能由后到事件覆盖。
 - Set 修改内存；Store 才尝试写源，仍受读写模式限制。
 - 配置内容支持 JSON/XML/YAML/TOML；它与消息 codec 的支持列表不同。
-- 文件 Remove/Rename 与上层配置删除不会清除已加载的值（存储是 merge-only）；空内容或解码失败的配置会被忽略并保留旧值，因此不应把“动态合并”当作严格快照替换。
+- 未显式标记删除时，文件缺失、空内容或解码失败会保留旧值。Nacos 对列表中消失的文件按 dataId 回查，回查失败时保留旧值。回查或精确条目读取成功且内容为空时发送 `Configuration.Deleted`，仅当来源和路径仍匹配时删除当前值。
+- Nacos 可读源的 Watch 在后台单独扫描通配列表，每个源同时最多一次扫描。精确读取、通配内容读取和删除回查都由异步任务执行，每个源最多同时读取 8 个文件。读取结果只向该次读取开始前已注册的 Watcher 发布。刷新协程统一校验并发布读取结果，收到同一 dataId 的变更后会丢弃过期内容或删除结果。监听注册失败时按 dataId 独立退避重试，不依赖目录扫描恢复。内置 SDK 默认禁止远程失败时回退磁盘快照，兼容开关见 [Nacos 配置说明](../../config/nacos/README-ZH.md)。
+- 配置器通过可选的 `WithWatchSnapshot` 为每个 Nacos 监听保留启动快照摘要，重开时沿用 `Next` 已交付的进度。`Configurator.Load` 只查询，不推进该进度。直接调用 `Source.Watch` 默认仍以最近一次成功的全量加载为准。
 - 日志默认值：`core/config` 不内置 logger，未通过 `core/config.WithLogger` 注入时丢弃日志；`config` 门面默认注入 Due logger（`log` 包未初始化时回退标准库）；`etc` 在 `etc/logger.go` 自行实现标准库 logger 并显式注入。
 
 运行模式支持 debug、test、pre-release、release，优先级为配置文件 < `DUE_MODE` < `--mode` < `mode.SetMode`。mode 是进程级运行标志，不能代替环境 namespace、权限或部署隔离。
@@ -605,18 +768,18 @@ Memcache 实现采用 Add、CAS 和秒级到期；部分底层 API 不透传 ctx
 
 ### 12.5 事件总线
 
-公共 `EventHandler func(*Event)` 没有 error 返回或显式 ACK/NACK。事件 ID 只提供标识，不自动完成去重。
+公共 `EventHandler func(*Event)` 保留原签名，正常返回视为处理成功。四种实现均支持可选的 `PublishWithID`，重试可沿用业务 ID。Redis 和 Kafka 支持 `SubscribeReliable`，处理器用返回值报告消费结果。详见[事件总线使用说明](../../eventbus/README-ZH.md)。
 
 | 实现 | 已实现投递方式 | 可靠性边界 |
 | --- | --- | --- |
-| Process | 进程内异步任务；可均衡到一个订阅者 | 无持久化，无订阅者也可成功返回 |
-| NATS | 普通 Publish/Subscribe/QueueSubscribe | 非 JetStream，无持久业务 ACK 或离线补发 |
+| Process | 进程内异步任务，可指定默认均衡模式 | 无持久化，无订阅者也可成功返回 |
+| NATS | 有前缀时拒绝首段通配符。按实际 Subject 校验事件主题，连接重建或 SDK 自动重连后，本实例发布前等待匹配的订阅恢复 | 重连后订阅超额时匹配的发布返回错误，内置连接退避重连，外部连接由所有者恢复。无持久业务 ACK 或离线补发 |
 | Redis 广播 | 写 Stream 后 Pub/Sub 通知 | 普通订阅不回读 Stream，离线广播仍会丢 |
-| Redis balance | consumer group、XREADGROUP、XAUTOCLAIM、过期处理 | handler 投递到任务池后即 XACK，未等业务完成 |
-| Kafka 广播 | 各 partition 从 newest 消费 | 断线恢复不是完整历史重放 |
-| Kafka balance | consumer group；handler 调用后 MarkMessage | panic recovery/业务失败未必重投，与数据库副作用不原子 |
+| Redis 消费组 | 启动失败时检查新建组能否回滚，默认保护已有组未读消息，处理期间续租，读失败后重新等待就绪。可通过 `WithStreamPrefix` 单独隔离 Stream、组和死信 | 空前缀默认沿用旧组，切换前缀不迁移进度。不删除有待确认记录的消费者，显式保留期允许裁剪过期未读消息，过期回收或已标记失败的消息转入死信 |
+| Kafka 广播 | 初始分区记录启动时的具体末尾偏移量，首条消息前中断也从该位置恢复。每 30 秒发现新增分区并从最早保留位置读取，新增订阅等待已知分区就绪 | 中断时处理已缓冲的消息，按日志保留范围恢复偏移量，不保证历史重放 |
+| Kafka 消费组 | 订阅和消费等待当前会话分区就绪，可靠组过期消息写入死信后再 MarkMessage | 普通组仍跳过过期消息，标记与实际提交存在时间差，重平衡可能重复投递 |
 
-因此不能用共同接口宣称可靠业务至少一次或恰好一次。**建议**关键奖励、支付、结算使用 outbox、幂等消费、明确重试/死信及数据库提交关联；普通总线用于可补拉通知、运营广播和统计解耦。
+Redis 和 Kafka 在读者就绪后才激活新增订阅，等待期间不向新处理器投递。等待失败不影响已激活的订阅。两种消费组每次投递最多尝试处理三次，解码失败直接进入死信流程。事件 ID 不自动去重，确认与业务事务相互独立。奖励、支付和结算建议使用事务发件箱，在业务事务中按事件 ID 幂等处理，并监控积压和死信。
 
 源码：[cache/cache.go](../../cache/cache.go)、[cache/redis/cache.go](../../cache/redis/cache.go)、[cache/memcache/cache.go](../../cache/memcache/cache.go)、[lock/redis/locker.go](../../lock/redis/locker.go)、[lock/redis/script.go](../../lock/redis/script.go)、[lock/memcache/maker.go](../../lock/memcache/maker.go)、[eventbus/eventbus.go](../../eventbus/eventbus.go)、[eventbus/redis/eventbus.go](../../eventbus/redis/eventbus.go)、[eventbus/redis/consumer.go](../../eventbus/redis/consumer.go)、[eventbus/kafka/consumer.go](../../eventbus/kafka/consumer.go)。
 
@@ -636,7 +799,11 @@ Memcache 实现采用 Add、CAS 和秒级到期；部分底层 API 不透传 ctx
 | Gate/Node 内建 DRPC server 回包队列 | 每连接 128，写超时 0（实现最低容量 128） | 当前创建 server 未传入上述出站队列参数 |
 | DRPC 调用/拨号/故障恢复配置 | 3 秒 / 3 秒 / 5 秒 | 局部时间参数，不是完整端到端硬期限 |
 | 默认 task pool | 100000，非阻塞提交 | ants 实现；拒绝时便捷 Add 可降级 goroutine |
-| 公网 TCP 写队列 | 1024 | 其他协议各自核对 |
+| 公网 TCP 写队列 | 1024 | 特定无 ACK 单推在队满时每连接最多额外暂存 16 条，其他协议各自核对 |
+
+公网 TCP 的写超时为 0 时，无 ACK 且不要求断开的普通 DRPC 单推遇到满队列后，由该连接的一个临时协程按接收顺序转入主队列。每批最多暂存 16 条，不循环补位。超过上限后，调用方仍会等待。后续同步推送和优雅关闭标记必须等待已接纳的暂存消息入队。强关会中断套接字写入，回收前等待该协程结束。加密连接、带 ACK、要求断开或配置正写超时的推送不使用暂存。
+
+可通过 TCP 服务端的可选接口 `interface{ WriteQueueStats() tcp.WriteQueueStats }` 查看应用推送的背压。`Pending` 是当前暂存消息数，`Deferred`、`Blocked` 和 `Timeouts` 分别累计暂存、同步等待和入队超时次数。`Wait` 累计已完成的同步等待和每批暂存的排空耗时。源码见 [write_backlog.go](../../network/tcp/write_backlog.go)。
 
 0 写超时表示队满后阻塞等待，不是立即失败。队列的 Done 在消费者取出时归还容量，不代表 handler 已完成；sentinel/Wait 也只是局部队列协议，不是数据库或业务确认。
 
@@ -763,6 +930,8 @@ Stateful 路由以 UID 定位，Room Actor 以本地 Kind/ID 组织状态，两�
 
 日志使用 Logger/Syncer，可输出 Console、File、Aliyun、Tencent，文件支持缓冲、轮转与压缩。默认配置含 Console+File、info 级别；文件默认约 1 秒刷新、32 KiB 缓冲。日志调用不保证将出口写入失败反馈业务，也不等同持久审计账本。
 
+内置 Logger 仅在至少一个终端接收日志时格式化消息。Gate 在 Debug 模式下按装配时的内置 Logger 过滤规则决定是否构造投递成功日志参数。自定义 Logger 仍自行决定如何处理 `Debugf`。
+
 当前 slog 适配的 WithAttrs/WithGroup 返回自身，记录转换不完整保留全部 attrs；接入结构化关联字段时应专项验证。Fatal/Fatalf 调用 `os.Exit(1)`，不会走完整的组件退出流程。
 
 | 组件 | 实现与边界 |
@@ -791,6 +960,7 @@ request ID、UID、room ID、GID/NID、Route、generation 用于日志和追踪�
 
 - DRPC 默认是裸 TCP，Kind/ID 握手不认证调用者。需网络隔离或在受控入口建立认证/加密保护。
 - Authorized 表示 UID 非零，不验证 Token。每个业务接口需身份、权限、输入与频率检查；`limiter/memory` 内置 token bucket，但不会自动保护所有路由。
+- `limiter/memory` 默认每分钟启动一轮清理。维度键短于 32 字节时按原 FNV-1a 算法选择分片，达到 32 字节时使用进程内固定种子的 `maphash.String` 并混入场景编号。桶仍按完整场景编号和维度键区分。32 个分片轮流扫描，每次持锁至多检查 512 个键。每轮按各分片初始键数的四分之一安排最低扫描量，按批向上取整。当批过期比例达到 1/8 时可继续扫描。每个分片每轮最多 32 批，且不追扫新增键。清理时达到过 4096 键的分片清空后，下一轮仍为空时更换空 Map。大分片连续两轮开始时仅剩 1～512 个键，则按现有键顺序重建索引和切片，每轮最多处理 8 个非空分片。保留扫描游标和原桶指针，缩容不会补充令牌。令牌桶直接存放在桶结构内，首次填充和访问共用创建时间。清理在批次之间检查 2 ms 工作预算，达到预算后暂停 5 ms，Close 可中断暂停。Allow 在分片锁内刷新访问时间，避免刚访问的桶被当作过期桶删除。
 - payload Encryptor 与独立 Signer 不自动构成完整的传输认证、签名校验和防重放协议；TLS、业务签名和重放防护分别设计。
 - WebSocket Origin 与可信代理范围按实际客户端配置；Forwarded 地址不能直接作为可信用户身份。
 - MQTT 没有 auth/ACL 配置时可能安装 AllowHook；debug hook 可输出敏感包信息和密码，生产需明确认证并禁用该调试方式。
@@ -848,13 +1018,13 @@ request ID、UID、room ID、GID/NID、Route、generation 用于日志和追踪�
 
 ### 19.2 需要专项验证的当前实现点
 
-1. **DRPC GetState 空载荷**：`EncodeGetStateReq` 只写公共头；`ServerConn.read` 当前跳过长度为 0 的私有负载，因此按静态路径该请求不会进入状态 handler。已有 API 不等于完整可用链路，依赖前需复现、修复和回归验证。
-2. **端到端 deadline**：Builder 有 DialTimeout 配置，但部分建连/握手和 Call 入队等待没有同一硬截止时间覆盖；应专项验证半开连接、队满和握手不回包。
+1. **DRPC GetState 空载荷**：`EncodeGetStateReq` 只写公共头；服务端只跳过序号为 0 的空推送，带请求序号的空负载应进入状态 handler。
+2. **端到端 deadline**：首次建连与单次调用分别计时，服务发现、地址解析和远端业务执行没有共用这两份预算。
 3. **Actor 终结屏障**：destroy 不等待正在运行的 handler，生命周期回调并非全部串行；需业务终结协议，或后续明确 drain/join 契约。
 4. **配置删除与优先级**：动态合并不等于快照替换；Source 同名、删除和空值应有明确可测试语义。
 5. **消息可靠性**：DRPC 队列恢复与总线 ACK 不是业务提交确认；关键数据链路应先补幂等、持久化和恢复协议。
 
-前两点的直接代码入口：[protocol/state.go](../../internal/transporter/internal/protocol/state.go)、[drpc/server_conn.go](../../internal/transporter/internal/drpc/server_conn.go)、[node/builder.go](../../internal/transporter/node/builder.go)、[drpc/client_conn.go](../../internal/transporter/internal/drpc/client_conn.go)。本次仅记录静态结论，未修改框架或运行故障复现。
+前两点的直接代码入口：[protocol/state.go](../../internal/transporter/internal/protocol/state.go)、[drpc/server_conn.go](../../internal/transporter/internal/drpc/server_conn.go)、[node/builder.go](../../internal/transporter/node/builder.go)、[drpc/client_conn.go](../../internal/transporter/internal/drpc/client_conn.go)。
 
 ### 19.3 建议演进顺序
 

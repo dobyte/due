@@ -220,27 +220,21 @@ func TestUnmarshalRoutesLegacyJSONTooMany(t *testing.T) {
 	}
 }
 
+func routeHost(id, routes string) model.Instance {
+	host := testHosts(id, 1)[0]
+	host.Metadata[metaFieldName] = "node"
+	host.Metadata[metaFieldKind] = "node"
+	host.Metadata[metaFieldRoutes] = routes
+	return host
+}
+
 func TestParseInstancesSkipsInvalidRoutes(t *testing.T) {
 	instances := []model.Instance{
-		{
-			Healthy: true,
-			Enable:  true,
-			Metadata: map[string]string{
-				metaFieldID:     "bad",
-				metaFieldRoutes: "x:1",
-			},
-		},
-		{
-			Healthy: true,
-			Enable:  true,
-			Metadata: map[string]string{
-				metaFieldID:     "good",
-				metaFieldRoutes: "s:1-2",
-			},
-		},
+		routeHost("bad", "x:1"),
+		routeHost("good", "s:1-2"),
 	}
 
-	services, err := parseInstances(instances)
+	services, err := parseInstances("node", instances)
 	if err != nil {
 		t.Fatalf("parseInstances() error = %v", err)
 	}
@@ -261,27 +255,13 @@ func TestParseInstancesSkipsInvalidRoutes(t *testing.T) {
 
 func TestParseInstancesAllInvalid(t *testing.T) {
 	instances := []model.Instance{
-		{
-			Healthy: true,
-			Enable:  true,
-			Metadata: map[string]string{
-				metaFieldID:     "bad-1",
-				metaFieldRoutes: "x:1",
-			},
-		},
-		{
-			Healthy: true,
-			Enable:  true,
-			Metadata: map[string]string{
-				metaFieldID:     "bad-2",
-				metaFieldRoutes: "s:3-1",
-			},
-		},
+		routeHost("bad-1", "x:1"),
+		routeHost("bad-2", "s:3-1"),
 	}
 
-	services, err := parseInstances(instances)
-	if !errors.Is(err, errAllInstancesParseFailed) {
-		t.Fatalf("parseInstances() error = %v, want %v", err, errAllInstancesParseFailed)
+	services, err := parseInstances("node", instances)
+	if !errors.Is(err, errors.ErrAllInstancesParseFailed) {
+		t.Fatalf("parseInstances() error = %v, want %v", err, errors.ErrAllInstancesParseFailed)
 	}
 
 	if services != nil {
@@ -299,7 +279,7 @@ func TestParseInstancesNoHealthy(t *testing.T) {
 		},
 	}
 
-	services, err := parseInstances(instances)
+	services, err := parseInstances("node", instances)
 	if err != nil {
 		t.Fatalf("parseInstances() error = %v", err)
 	}
@@ -313,16 +293,7 @@ func TestWatcherCallbackKeepsSnapshotWhenAllInstancesFail(t *testing.T) {
 	old := []*registry.ServiceInstance{{ID: "old", Routes: []registry.Route{{ID: 1}}}}
 	wm := newWatcherMgr(&Registry{}, "node", old)
 
-	wm.callback([]model.Instance{
-		{
-			Healthy: true,
-			Enable:  true,
-			Metadata: map[string]string{
-				metaFieldID:     "bad",
-				metaFieldRoutes: "x:1",
-			},
-		},
-	}, nil)
+	wm.callback([]model.Instance{routeHost("bad", "x:1")}, nil)
 
 	services, err := wm.services()
 	if err != nil {
