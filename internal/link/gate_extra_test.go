@@ -441,6 +441,21 @@ func TestGateLinkerGetIP(t *testing.T) {
 
 // TestGateLinkerStat verifies session counting across gate endpoints.
 func TestGateLinkerStat(t *testing.T) {
+	t.Run("multiple gates", func(t *testing.T) {
+		var (
+			first  = &gateProviderStub{}
+			second = &gateProviderStub{}
+			linker = newGateLinker()
+		)
+		defer linker.Close()
+		_, addr1 := startGateServer(t, first)
+		_, addr2 := startGateServer(t, second)
+		linker.dispatcher.ReplaceServices(gateService("first", addr1), gateService("second", addr2))
+		total, err := linker.Stat(t.Context(), cluster.User)
+		if err != nil || total != 14 || first.statCount.Load() != 1 || second.statCount.Load() != 1 {
+			t.Fatalf("total=%d err=%v calls=%d/%d", total, err, first.statCount.Load(), second.statCount.Load())
+		}
+	})
 	t.Run("success", func(t *testing.T) {
 		provider := &gateProviderStub{statFn: func(context.Context, cluster.Session) (int64, error) {
 			return 7, nil

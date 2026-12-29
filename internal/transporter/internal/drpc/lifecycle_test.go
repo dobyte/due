@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/core/queue"
 	"github.com/dobyte/due/v2/errors"
@@ -330,4 +331,130 @@ func TestCallFrameReconnectDeadline(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A stopped timer from an earlier call must not end a later wait. Exercise
+// reuse directly, since sync.Pool is free to drop entries at any time.
+func TestCallWaiterDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			w     = callWaiter{reply: make(chan *buffer.Bytes, 1)}
+			start = time.Now()
+			reply = buffer.NewBytes([]byte("ok"))
+		)
+		defer reply.Release()
+		w.reply <- reply
+		if got, err := w.wait(t.Context(), start.Add(time.Second)); err != nil || got != reply {
+			t.Fatal("missing first reply", err)
+		}
+		go func() {
+			time.Sleep(2 * time.Second)
+			w.reply <- reply
+		}()
+		if got, err := w.wait(t.Context(), start.Add(3*time.Second)); err != nil || got != reply {
+			t.Fatal("stale timer", err)
+		}
+		if _, err := w.wait(t.Context(), start.Add(4*time.Second)); err != context.DeadlineExceeded || time.Since(start) != 4*time.Second {
+			t.Fatalf("deadline error=%v elapsed=%v", err, time.Since(start))
+		}
+	})
+}
+
+func TestCallBudgetAfterQueueWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			cli   = &Client{opts: &ClientOptions{CallTimeout: time.Second}}
+			c     = newClientConn(cli)
+			start = time.Now()
+			done  = make(chan error, 1)
+		)
+		defer c.destroy()
+		c.state.Store(connOpened)
+		for range cap(c.queue.Read()) {
+			if err := c.queue.Write(buffer.NewBytes([]byte("busy"))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		go func() {
+			_, err := c.call(t.Context(), 42, protocol.EncodeStatReqFrame(42, cluster.Conn))
+			done <- err
+		}()
+		synctest.Wait()
+		time.Sleep(750 * time.Millisecond)
+		(<-c.queue.Read()).Release()
+		c.queue.Done(false)
+		synctest.Wait()
+		if len(c.queue.Read()) != cap(c.queue.Read()) {
+			t.Fatal("call did not enter the queue")
+		}
+		if err := <-done; err != context.DeadlineExceeded || time.Since(start) != time.Second || c.pending.reply(42, nil) {
+			t.Fatalf("err=%v elapsed=%v", err, time.Since(start))
+		}
+	})
+}
+
+func TestCallImmediateEnqueueDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cli, c := newIdleClientConn()
+		defer c.destroy()
+		c.state.Store(connOpened)
+		for i, limit := range []time.Duration{time.Second, 2 * time.Second, 0} {
+			var (
+				start = time.Now()
+				seq   = uint64(i + 1)
+				want  = min(1500*time.Millisecond, limit)
+			)
+			if limit == 0 {
+				want = 1500 * time.Millisecond
+			}
+			cli.opts.CallTimeout = limit
+			ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+			_, err := c.call(ctx, seq, protocol.EncodeStatReqFrame(seq, cluster.Conn))
+			cancel()
+			if err != context.DeadlineExceeded || time.Since(start) != want || c.pending.reply(seq, nil) {
+				t.Fatalf("limit=%v error=%v elapsed=%v", limit, err, time.Since(start))
+			}
+			(<-c.queue.Read()).Release()
+			c.queue.Done(false)
+		}
+	})
+}
+
+// Either side may win at the deadline. A late response must never reach
+// the next call, and exactly one owner must release the response buffer.
+func TestCallReplyAtDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, c := newIdleClientConn()
+		defer c.destroy()
+		c.state.Store(connOpened)
+		for i := range 48 {
+			var (
+				seq   = uint64(i + 1)
+				delay = time.Second + time.Duration(i%3-1)*time.Millisecond
+				reply = buffer.NewBytes([]byte{byte(i)})
+			)
+			go func() {
+				(<-c.queue.Read()).Release()
+				c.queue.Done(false)
+				time.Sleep(delay)
+				if !c.pending.reply(seq, reply) {
+					reply.Release()
+				}
+			}()
+			res, err := c.call(t.Context(), seq, protocol.EncodeStatReqFrame(seq, cluster.User))
+			if err == nil {
+				if res != reply || delay > time.Second {
+					t.Fatal("unexpected reply", seq)
+				}
+				res.Release()
+			} else if err != context.DeadlineExceeded || delay < time.Second {
+				t.Fatalf("seq=%d err=%v", seq, err)
+			}
+			time.Sleep(2 * time.Millisecond)
+			synctest.Wait()
+			if reply.Len() != 0 || c.pending.delete(seq) {
+				t.Fatal("retained reply or call", seq)
+			}
+		}
+	})
 }

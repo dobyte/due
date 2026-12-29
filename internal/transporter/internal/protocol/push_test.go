@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"bytes"
+	"sync"
 	"testing"
 
 	"github.com/dobyte/due/v2/cluster"
@@ -150,4 +151,110 @@ func TestDecodePushRes(t *testing.T) {
 	}
 
 	t.Logf("code: %v", code)
+}
+
+func TestPushFrameSharedViews(t *testing.T) {
+	var (
+		payload = []byte("shared")
+		body    = buffer.MallocBytesWithHeadroom(protocol.PushReqHeadroom(), len(payload))
+	)
+	copy(body.Bytes(), payload)
+	body.Delay(2)
+	var (
+		first  = protocol.EncodePushFrame(0, cluster.Conn, 1, false, body)
+		second = protocol.EncodePushFrame(42, cluster.User, -7, true, body)
+		want   = protocol.EncodePushReq(42, cluster.User, -7, true, buffer.NewBytes(payload))
+	)
+	defer want.Release()
+	if first.Nodes() != 2 || second.Nodes() != 2 || !bytes.Equal(second.Bytes(), want.Bytes()) {
+		t.Fatal("unexpected shared frame")
+	}
+	if first.VisitBytes(func([]byte) bool { return false }) {
+		t.Fatal("ignored early stop")
+	}
+	first.Delay(2)
+	first.Release()
+	for _, n := range []int{1, protocol.PushReqHeadroom() - 1, 1, len(payload) - 1} {
+		before := first.Bytes()
+		if first.Slide(-1) || first.Slide(first.Len()+1) || !first.Slide(n) {
+			t.Fatal("invalid slide result")
+		}
+		var (
+			parts int
+			data  []byte
+		)
+		first.VisitBytes(func(p []byte) bool {
+			parts++
+			data = append(data, p...)
+			return true
+		})
+		if first.Nodes() != parts || first.Len() != len(data) || !bytes.Equal(data, before[n:]) || !bytes.Equal(data, first.Bytes()) {
+			t.Fatalf("wrong view after sliding %d bytes", n)
+		}
+	}
+	first.Release()
+	if !bytes.Equal(body.Bytes(), payload) || !bytes.Equal(second.Bytes(), want.Bytes()) {
+		t.Fatal("mutated another recipient's payload")
+	}
+	second.Release()
+	if body.Len() != 0 {
+		t.Fatal("payload retained after last release")
+	}
+}
+
+func TestConcurrentPushFrames(t *testing.T) {
+	const targets = 128
+	var (
+		wg      sync.WaitGroup
+		payload = []byte("shared across targets")
+		body    = buffer.MallocBytesWithHeadroom(protocol.PushReqHeadroom(), len(payload))
+	)
+	copy(body.Bytes(), payload)
+	// Keep the final reference for a retry after all concurrent writes finish.
+	body.Delay(targets + 1)
+	for i := range targets {
+		wg.Go(func() {
+			var (
+				disconnect = i%2 != 0
+				frame      = protocol.EncodePushFrame(uint64(i), cluster.User, int64(i), disconnect, body)
+				want       = protocol.EncodePushReq(uint64(i), cluster.User, int64(i), disconnect, buffer.NewBytes(payload))
+			)
+			if !bytes.Equal(frame.Bytes(), want.Bytes()) {
+				t.Errorf("frame %d changed", i)
+			}
+			frame.Release()
+			want.Release()
+		})
+	}
+	wg.Wait()
+	if !bytes.Equal(body.Bytes(), payload) {
+		t.Fatal("retry lost payload")
+	}
+	retry := protocol.EncodePushFrame(200, cluster.User, 7, false, body)
+	if retry != body {
+		t.Fatal("exclusive retry did not use reserved headroom")
+	}
+	retry.Release()
+}
+
+func BenchmarkSharedPushFrame(b *testing.B) {
+	for _, pooled := range []bool{false, true} {
+		name := "segmented"
+		if pooled {
+			name = "pooled"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				body := buffer.MallocBytesWithHeadroom(protocol.PushReqHeadroom(), 64)
+				body.Delay(2)
+				if pooled {
+					protocol.EncodePushFrame(1, cluster.User, 3, false, body).Release()
+				} else {
+					protocol.EncodePushReqBuffer(1, cluster.User, 3, false, body).Release()
+				}
+				body.Release()
+			}
+		})
+	}
 }

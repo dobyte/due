@@ -334,7 +334,7 @@ func TestGateLinkerMulticastIndirectFanOut(t *testing.T) {
 }
 
 func TestIndirectMulticastTargetCounts(t *testing.T) {
-	const n = 96
+	const n = 128
 	var (
 		visits   [n]atomic.Int32
 		linker   = newGateLinker()
@@ -372,5 +372,50 @@ func TestIndirectMulticastTargetCounts(t *testing.T) {
 		if got := visits[i].Load(); got != want {
 			t.Errorf("target %d received %d, want %d", i+1, got, want)
 		}
+	}
+}
+
+func TestIndirectMulticastCancel(t *testing.T) {
+	const n = 128
+	var (
+		linker  *GateLinker
+		opts    = baseLinkOptions()
+		targets = make([]int64, n)
+		msg     = buffer.NewBytes([]byte("payload"))
+		ready   = make(chan struct{}, n)
+		done    = make(chan error, 1)
+	)
+	for i := range targets {
+		targets[i] = int64(i + 1)
+	}
+	opts.Locator = &locatorStub{locateGateFn: func(ctx context.Context, uid int64) (string, error) {
+		ready <- struct{}{}
+		<-ctx.Done()
+		return "", ctx.Err()
+	}}
+	linker = NewGateLinker(t.Context(), opts)
+	defer linker.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	msg.Delay(n * gateRPCAttempts)
+	go func() {
+		_, err := linker.doMulticast(ctx, cluster.User, targets, false, msg, true)
+		done <- err
+	}()
+	for range n {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			t.Fatal("ACK batch failed to start all lookups")
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled || msg.Len() != 0 {
+			t.Fatalf("err=%v retained %d bytes", err, msg.Len())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("caller cancellation did not interrupt all lookups")
 	}
 }

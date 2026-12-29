@@ -1,6 +1,7 @@
 package drpc
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -8,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/core/queue"
+	"github.com/dobyte/due/v2/internal/transporter/internal/protocol"
 )
 
 func TestClientBatchWriteReuse(t *testing.T) {
@@ -145,5 +148,53 @@ func BenchmarkBatchSegments(b *testing.B) {
 		if err := writeBatch(&dst, conn); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestSharedPushFrameOwnership(t *testing.T) {
+	conn, peer := newTCPPair(t)
+	_, c := newIdleClientConn()
+	var (
+		s       = &session{conn: conn}
+		payload = []byte("shared")
+		body    = buffer.NewBytes(payload)
+		want    = protocol.EncodePushReq(1, cluster.User, 42, true, buffer.NewBytes(payload))
+		got     = make([]byte, want.Len())
+		frame   = func() buffer.Buffer { return protocol.EncodePushFrame(1, cluster.User, 42, true, body) }
+	)
+	defer want.Release()
+	c.state.Store(connOpened)
+	// One release per attempt plus the caller's reference for a retry.
+	body.Delay(5)
+	if err := c.doBatchWrite(s, frame()); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(peer, got); err != nil || !bytes.Equal(got, want.Bytes()) {
+		t.Fatal("incorrect push frame", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.doBatchWrite(s, frame()); err == nil {
+		t.Fatal("closed socket accepted write")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := c.call(ctx, 2, frame()); err != context.Canceled {
+		t.Fatal("expected rejected write", err)
+	}
+	if err := c.push(t.Context(), frame()); err != nil {
+		t.Fatal(err)
+	}
+	c.destroy()
+	if !bytes.Equal(body.Bytes(), payload) {
+		t.Fatal("early release or corrupted retry body")
+	}
+	body.Release()
+	if body.Len() != 0 {
+		t.Fatal("retained payload")
 	}
 }

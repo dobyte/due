@@ -36,13 +36,25 @@ func PushReqHeadroom() int {
 // EncodePushReqBuffer encodes a push request into the headroom reserved by message. It returns
 // message itself on success and falls back to EncodePushReq when the headroom is insufficient.
 func EncodePushReqBuffer(seq uint64, kind cluster.Session, target int64, disconnect bool, message *buffer.Bytes) buffer.Buffer {
-	payload := message.Len()
-
-	header := message.Prepend(pushReqBytes)
-	if header == nil {
+	if !prependPush(seq, kind, target, disconnect, message) {
 		return EncodePushReq(seq, kind, target, disconnect, message)
 	}
+	return message
+}
 
+func prependPush(seq uint64, kind cluster.Session, target int64, disconnect bool, message *buffer.Bytes) bool {
+	var (
+		payload = message.Len()
+		header  = message.Prepend(pushReqBytes)
+	)
+	if header == nil {
+		return false
+	}
+	writePushHeader(header, payload, seq, kind, target, disconnect)
+	return true
+}
+
+func writePushHeader(header []byte, payload int, seq uint64, kind cluster.Session, target int64, disconnect bool) {
 	binary.BigEndian.PutUint32(header, uint32(pushReqBytes-def.SizeBytes+payload))
 
 	offset := def.SizeBytes
@@ -61,8 +73,6 @@ func EncodePushReqBuffer(seq uint64, kind cluster.Session, target int64, disconn
 	} else {
 		header[offset] = 0
 	}
-
-	return message
 }
 
 // DecodePushReq decodes a push request.

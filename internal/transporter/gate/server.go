@@ -132,7 +132,7 @@ func (s *Server) stat(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) erro
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeStatRes(seq, codes.ErrorToCode(err), uint64(total)))
+		return conn.PushFrame(protocol.EncodeStatResFrame(seq, codes.ErrorToCode(err), uint64(total)))
 	}
 }
 
@@ -151,7 +151,7 @@ func (s *Server) isOnline(conn *drpc.ServerConn, seq uint64, req *buffer.Bytes) 
 	if seq == 0 {
 		return err
 	} else {
-		return conn.Push(protocol.EncodeIsOnlineRes(seq, codes.ErrorToCode(err), isOnline))
+		return conn.PushFrame(protocol.EncodeIsOnlineResFrame(seq, codes.ErrorToCode(err), isOnline))
 	}
 }
 

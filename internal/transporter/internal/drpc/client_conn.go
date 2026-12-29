@@ -18,10 +18,6 @@ import (
 	"github.com/dobyte/due/v2/mode"
 )
 
-var responseChannels = sync.Pool{
-	New: func() any { return make(chan *buffer.Bytes, 1) },
-}
-
 // session represents the lifetime of one connection; the read and write goroutines use it to
 // access the connection and its context.
 type session struct {
@@ -314,40 +310,136 @@ func (c *ClientConn) push(ctx context.Context, buf buffer.Buffer) error {
 	return err
 }
 
-// call sends a request and waits for its response.
+// call uses one absolute deadline for reconnect, enqueue and response. A
+// connection that can send immediately only needs a timer for the last step.
 func (c *ClientConn) call(ctx context.Context, seq uint64, buf buffer.Buffer) (buffer.Buffer, error) {
+	var deadline time.Time
 	if timeout := c.cli.opts.CallTimeout; timeout > 0 {
-		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > timeout {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, timeout)
-			defer cancel()
+		limit := time.Now().Add(timeout)
+		if parent, ok := ctx.Deadline(); !ok || limit.Before(parent) {
+			deadline = limit
 		}
 	}
 
-	if err := c.ready(ctx); err != nil {
-		buf.Release()
-		return nil, err
+	if c.closed.Load() || c.state.Load() != connOpened {
+		if !deadline.IsZero() {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+			deadline = time.Time{}
+		}
+		if err := c.ready(ctx); err != nil {
+			buf.Release()
+			return nil, err
+		}
 	}
 
-	call := responseChannels.Get().(chan *buffer.Bytes)
-	c.pending.store(seq, call)
+	waiter, _ := c.cli.waiters.Get().(*callWaiter)
+	if waiter == nil {
+		waiter = &callWaiter{reply: make(chan *buffer.Bytes, 1)}
+	}
+	c.pending.store(seq, waiter.reply)
+	res, err := c.sendCall(ctx, deadline, buf, waiter)
+	if err != nil {
+		c.discard(seq, waiter.reply)
+		return nil, err
+	}
+	// Only reply removes the entry and sends a single value. The channel
+	// is now empty and closeAll can no longer reach it.
+	c.cli.waiters.Put(waiter)
+	return res, nil
+}
+
+// A nonzero deadline is the internal time limit not already enforced by ctx.
+func (c *ClientConn) sendCall(ctx context.Context, deadline time.Time, buf buffer.Buffer, waiter *callWaiter) (*buffer.Bytes, error) {
+	if !deadline.IsZero() {
+		sent, err := c.tryEnqueue(ctx, buf, deadline)
+		if err != nil {
+			buf.Release()
+			return nil, err
+		}
+		if sent {
+			return waiter.wait(ctx, deadline)
+		}
+		// The queue or lock was busy. Preserve the original deadline through
+		// both the blocking write and the subsequent response wait.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	if err := c.enqueue(ctx, buf); err != nil {
 		buf.Release()
-		c.discard(seq, call)
 		return nil, err
 	}
+	return waiter.wait(ctx, time.Time{})
+}
 
+// tryEnqueue mirrors WriteContext's cancellation checks under the same close
+// guard. On contention the caller falls back to the original timed enqueue.
+func (c *ClientConn) tryEnqueue(ctx context.Context, buf buffer.Buffer, deadline time.Time) (bool, error) {
+	if !c.rw.TryRLock() {
+		return false, nil
+	}
+	var (
+		sent bool
+		err  = ctx.Err()
+	)
+	if err == nil {
+		switch {
+		case c.life.Err() != nil:
+			err = errors.ErrQueueClosed
+		case time.Until(deadline) <= 0:
+			err = context.DeadlineExceeded
+		default:
+			sent, err = c.queue.TryWrite(buf)
+		}
+	}
+	c.rw.RUnlock()
+	return sent, err
+}
+
+type callWaiter struct {
+	reply   chan *buffer.Bytes
+	timer   *time.Timer
+	expired <-chan struct{}
+}
+
+func (w *callWaiter) wait(ctx context.Context, deadline time.Time) (*buffer.Bytes, error) {
+	if deadline.IsZero() {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case res, ok := <-w.reply:
+			if !ok {
+				return nil, errors.ErrConnectionHanged
+			}
+			return res, nil
+		}
+	}
+
+	// Only a stopped timer may be reset. The callback captures its own
+	// channel so even a concurrent expiration cannot touch a later call.
+	if w.timer == nil {
+		expired := make(chan struct{})
+		w.expired = expired
+		w.timer = time.AfterFunc(time.Until(deadline), func() { close(expired) })
+	} else {
+		w.timer.Reset(time.Until(deadline))
+	}
 	select {
 	case <-ctx.Done():
-		c.discard(seq, call)
+		w.timer.Stop()
 		return nil, ctx.Err()
-	case res, ok := <-call:
+	case <-w.expired:
+		return nil, context.DeadlineExceeded
+	case res, ok := <-w.reply:
+		if !w.timer.Stop() {
+			w.timer = nil
+			w.expired = nil
+		}
 		if !ok {
 			return nil, errors.ErrConnectionHanged
 		}
-		// reply removes the entry before sending its only value. Only this
-		// receive proves the channel is empty and cannot be closed by pending.
-		responseChannels.Put(call)
 		return res, nil
 	}
 }

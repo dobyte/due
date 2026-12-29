@@ -99,9 +99,9 @@ func (c *Client) GetIP(ctx context.Context, kind cluster.Session, target int64) 
 // Stat returns the total number of sessions of the given kind.
 func (c *Client) Stat(ctx context.Context, kind cluster.Session) (int64, error) {
 	seq := c.doGenSequence()
-	req := protocol.EncodeStatReq(seq, kind)
+	req := protocol.EncodeStatReqFrame(seq, kind)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return 0, err
 	}
@@ -120,9 +120,9 @@ func (c *Client) Stat(ctx context.Context, kind cluster.Session) (int64, error) 
 // IsOnline reports whether the target session is online.
 func (c *Client) IsOnline(ctx context.Context, kind cluster.Session, target int64) (bool, error) {
 	seq := c.doGenSequence()
-	req := protocol.EncodeIsOnlineReq(seq, kind, target)
+	req := protocol.EncodeIsOnlineReqFrame(seq, kind, target)
 
-	res, err := c.cli.Call(ctx, seq, req)
+	res, err := c.cli.CallFrame(ctx, seq, req)
 	if err != nil {
 		return false, err
 	}
@@ -169,7 +169,7 @@ func (c *Client) Push(ctx context.Context, kind cluster.Session, target int64, d
 		seq = c.doGenSequence()
 	}
 	if payload, ok := buf.(*buffer.Bytes); ok {
-		req = protocol.EncodePushReqBuffer(seq, kind, target, disconnect, payload)
+		req = protocol.EncodePushFrame(seq, kind, target, disconnect, payload)
 	} else {
 		req = protocol.EncodePushReq(seq, kind, target, disconnect, buf)
 	}

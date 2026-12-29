@@ -4,6 +4,7 @@ import (
 	"net"
 
 	"github.com/dobyte/due/v2/core/buffer"
+	"github.com/dobyte/due/v2/internal/transporter/internal/protocol"
 )
 
 // collectBatch borrows each segment until the write completes. Keep concrete
@@ -15,6 +16,11 @@ func collectBatch(dst *net.Buffers, batch []buffer.Buffer) {
 			*dst = append(*dst, b.Bytes())
 		case *buffer.Writer:
 			*dst = append(*dst, b.Bytes())
+		case *protocol.PushFrame:
+			b.VisitBytes(func(part []byte) bool {
+				*dst = append(*dst, part)
+				return true
+			})
 		case *buffer.NocopyBuffer:
 			b.VisitBytes(func(part []byte) bool {
 				*dst = append(*dst, part)

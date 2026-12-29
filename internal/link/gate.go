@@ -7,7 +7,6 @@ import (
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
-	"github.com/dobyte/due/v2/core/endpoint"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/internal/dispatcher"
 	"github.com/dobyte/due/v2/internal/packetbuf"
@@ -352,35 +351,45 @@ func (l *GateLinker) doIndirectGetIP(ctx context.Context, uid int64) (string, er
 }
 
 // Stat returns the total number of sessions of the given kind across all gates.
-func (l *GateLinker) Stat(ctx context.Context, kind cluster.Session) (total int64, err error) {
-	eg, ctx := errgroup.WithContext(ctx)
-
-	l.dispatcher.VisitEndpoints(func(_ string, ep *endpoint.Endpoint) bool {
-		eg.Go(func() error {
-			client, err := l.builder.Build(ep.Address())
-			if err != nil {
-				return err
-			}
-
-			if n, err := client.Stat(ctx, kind); err != nil {
-				return err
-			} else {
-				atomic.AddInt64(&total, n)
-
-				return nil
-			}
-		})
-
-		return true
-	})
-
-	err = eg.Wait()
-
-	if total > 0 {
-		return total, nil
+func (l *GateLinker) Stat(ctx context.Context, kind cluster.Session) (int64, error) {
+	endpoints := l.dispatcher.Endpoints()
+	switch len(endpoints) {
+	case 0:
+		return 0, nil
+	case 1:
+		for _, ep := range endpoints {
+			return l.statGate(ctx, ep.Address(), kind)
+		}
 	}
+	var (
+		total           atomic.Int64
+		group, groupCtx = errgroup.WithContext(ctx)
+	)
+	for _, ep := range endpoints {
+		group.Go(func() error {
+			n, err := l.statGate(groupCtx, ep.Address(), kind)
+			if err == nil {
+				total.Add(n)
+			}
+			return err
+		})
+	}
+	var (
+		err = group.Wait()
+		n   = total.Load()
+	)
+	if n > 0 {
+		return n, nil
+	}
+	return n, err
+}
 
-	return total, err
+func (l *GateLinker) statGate(ctx context.Context, addr string, kind cluster.Session) (int64, error) {
+	client, err := l.builder.Build(addr)
+	if err != nil {
+		return 0, err
+	}
+	return client.Stat(ctx, kind)
 }
 
 // IsOnline reports whether the session target is online.
@@ -625,7 +634,16 @@ func (l *GateLinker) doIndirectMulticast(ctx context.Context, args *MulticastArg
 // doMulticast pushes a message to each target concurrently and reports how many succeeded.
 func (l *GateLinker) doMulticast(ctx context.Context, kind cluster.Session, targets []int64, disconnect bool, message buffer.Buffer, ack bool) (total int64, err error) {
 	// A missing session must not cancel delivery to the other recipients.
+	const (
+		minGroupedTargets = 128
+		cancelGroups      = 8
+	)
+	type group struct {
+		ctx    context.Context
+		cancel context.CancelFunc
+	}
 	var (
+		groups  *[cancelGroups]group
 		eg      errgroup.Group
 		next    atomic.Int64
 		bounded = !ack && len(targets) > maxNoAckWorkers
@@ -641,7 +659,11 @@ func (l *GateLinker) doMulticast(ctx context.Context, kind cluster.Session, targ
 					break
 				}
 				// Every occurrence owns a reference even after cancellation or failure.
-				if err := l.doPush(ctx, kind, targets[i], disconnect, message, ack); err != nil {
+				callCtx := ctx
+				if groups != nil {
+					callCtx = groups[i%cancelGroups].ctx
+				}
+				if err := l.doPush(callCtx, kind, targets[i], disconnect, message, ack); err != nil {
 					if first == nil {
 						first = err
 					}
@@ -660,12 +682,26 @@ func (l *GateLinker) doMulticast(ctx context.Context, kind cluster.Session, targ
 	)
 	if bounded {
 		workers = maxNoAckWorkers
+	} else if ack && len(targets) >= minGroupedTargets && ctx.Done() != nil {
+		// Immediate RPCs wait on the caller's Done channel. Spread large
+		// batches across a fixed number of children to reduce contention
+		// without limiting concurrent calls or sharing their RPC timeouts.
+		groups = new([cancelGroups]group)
+		for i := range groups {
+			groups[i].ctx, groups[i].cancel = context.WithCancel(ctx)
+		}
 	}
 	for range workers {
 		eg.Go(push)
 	}
 
-	if err = eg.Wait(); err != nil && total == 0 {
+	err = eg.Wait()
+	if groups != nil {
+		for i := range groups {
+			groups[i].cancel()
+		}
+	}
+	if err != nil && total == 0 {
 		return 0, err
 	} else {
 		return total, nil

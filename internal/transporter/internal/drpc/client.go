@@ -14,14 +14,15 @@ import (
 )
 
 type Client struct {
-	mu     sync.Mutex // Serializes Establish and Close without locking the send path.
-	ctx    context.Context
-	cancel context.CancelFunc
-	epoch  atomic.Uint64
-	opts   *ClientOptions
-	addr   *net.TCPAddr
-	idx    atomic.Uint64
-	conns  []*ClientConn
+	mu      sync.Mutex // Serializes Establish and Close without locking the send path.
+	ctx     context.Context
+	cancel  context.CancelFunc
+	epoch   atomic.Uint64
+	opts    *ClientOptions
+	addr    *net.TCPAddr
+	idx     atomic.Uint64
+	conns   []*ClientConn
+	waiters sync.Pool // Successful calls share idle response channels and stopped timers across connections.
 }
 
 func NewClient(addr string, opts *ClientOptions) (*Client, error) {

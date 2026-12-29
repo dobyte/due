@@ -77,6 +77,13 @@ func TestDirectResponseWireFormat(t *testing.T) {
 		frame buffer.Buffer
 		want  string
 	}{
+		{EncodeStatReqFrame(1, cluster.User), "0000000b0005000000000000000102"},
+		{EncodeStatResFrame(1, codes.OK, 42), "00000014000500000000000000010000000000000000002a"},
+		{EncodeStatResFrame(1, codes.OK, 0), "0000000c000500000000000000010000"},
+		{EncodeStatRes(1, codes.NotFoundSession, 42), "0000000c000500000000000000010001"},
+		{EncodeIsOnlineReqFrame(1, cluster.Conn, 42), "000000130006000000000000000101000000000000002a"},
+		{EncodeIsOnlineResFrame(1, codes.OK, true), "0000000d00060000000000000001000001"},
+		{EncodeIsOnlineRes(1, codes.NotFoundSession, false), "0000000d00060000000000000001000100"},
 		{EncodePushResFrame(1, codes.OK), "0000000c000800000000000000010000"},
 		{EncodePushResFrame(1, codes.InternalError), "0000000c000800000000000000010002"},
 		{EncodeMulticastResFrame(1, codes.OK), "0000000c000900000000000000010000"},
