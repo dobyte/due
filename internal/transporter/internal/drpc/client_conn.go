@@ -25,6 +25,7 @@ type session struct {
 	cancel        context.CancelFunc
 	conn          *net.TCPConn
 	reader        *reader
+	writerDone    chan struct{}   // Closed before the writer can initiate a retry.
 	dueBuffers    []buffer.Buffer // Message buffers pending write (owned by the write goroutine)
 	netBuffers    net.Buffers     // Byte slices pending write (owned by the write goroutine)
 	writeDeadline time.Time       // Write deadline (owned by the write goroutine)
@@ -38,6 +39,7 @@ type ClientConn struct {
 	mu            sync.Mutex                  // Guards dialing and state transitions
 	cond          *sync.Cond                  // Condition variable for dial completion
 	rw            sync.RWMutex                // Serializes queue writes against close, preventing a write to a closed queue from panicking
+	calls         sync.RWMutex                // Read-held by RPCs, exclusively acquired only during retirement
 	session       atomic.Pointer[session]     // Current session
 	state         atomic.Int32                // Connection state
 	queue         *queue.Queue[buffer.Buffer] // Message queue
@@ -51,7 +53,7 @@ func newClientConn(cli *Client) *ClientConn {
 	c := &ClientConn{}
 	c.life, c.cancel = context.WithCancel(context.Background())
 	c.cli = cli
-	c.epoch = cli.doGenEpoch()
+	c.epoch = nextEpoch(&connectionEpoch)
 	c.state.Store(connClosed)
 	c.queue = queue.NewQueue[buffer.Buffer](int32(max(128, cli.opts.WriteQueueSize)), cli.opts.WriteTimeout)
 	c.pending = newPending()
@@ -206,6 +208,7 @@ func (c *ClientConn) dialAttempt(ctx context.Context) error {
 	}
 
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.writerDone = make(chan struct{})
 	c.mu.Lock()
 
 	// Discard dial results that arrive while closing, so a destroyed connection is never marked
@@ -467,13 +470,23 @@ func (c *ClientConn) read(s *session) {
 	}
 }
 
-// write writes queued messages to the connection.
+// write relinquishes the shared queue before retrying. A read failure can be
+// retrying concurrently and must be able to join this writer in either case.
+func (c *ClientConn) write(s *session) {
+	retry := c.writeLoop(s)
+	close(s.writerDone)
+	if retry {
+		c.retry(s)
+	}
+}
+
+// writeLoop writes queued messages to the connection and reports whether to retry.
 //
 // Messages are taken from the queue in batches. An idle connection sends a heartbeat at a fixed
 // interval; because a data frame itself proves liveness, no heartbeat is sent while busy. The
 // first heartbeat timer includes random jitter to spread out the heartbeat spikes produced when a
 // cluster starts all at once.
-func (c *ClientConn) write(s *session) {
+func (c *ClientConn) writeLoop(s *session) bool {
 	var lastWrite time.Time
 
 	timer := time.NewTimer(time.Duration(rand.Int64N(int64(heartbeatInterval))))
@@ -482,7 +495,7 @@ func (c *ClientConn) write(s *session) {
 	for {
 		select {
 		case <-s.ctx.Done():
-			return
+			return false
 		case <-timer.C:
 			// Send a heartbeat only when the connection is idle: a data frame itself proves liveness.
 			if time.Since(lastWrite) >= heartbeatInterval {
@@ -493,8 +506,7 @@ func (c *ClientConn) write(s *session) {
 
 				if _, err := s.conn.Write(protocol.Heartbeat()); err != nil {
 					log.Warnf("write heartbeat message error: %v", err)
-					c.retry(s)
-					return
+					return true
 				}
 
 				lastWrite = time.Now()
@@ -503,12 +515,11 @@ func (c *ClientConn) write(s *session) {
 			timer.Reset(heartbeatInterval)
 		case buf, ok := <-c.queue.Read():
 			if !ok {
-				return
+				return false
 			}
 
 			if err := c.doBatchWrite(s, buf); err != nil {
-				c.retry(s)
-				return
+				return true
 			}
 
 			lastWrite = time.Now()
@@ -516,14 +527,64 @@ func (c *ClientConn) write(s *session) {
 	}
 }
 
+// drainSignal is a local end-of-queue marker. Its empty payload is never sent.
+// The writer may finish after the shutdown deadline, so it must not block.
+type drainSignal struct {
+	buffer.Writer
+	done chan error
+}
+
+// drain waits for the active writer to finish the last batch, including frames
+// already removed from the queue. Never dial a new session during shutdown.
+func (c *ClientConn) drain(ctx context.Context) error {
+	if c.closed.Load() {
+		// A retiring connection has canceled life. Join any producer that
+		// passed its cancellation check before appending the marker.
+		c.rw.Lock()
+		c.rw.Unlock()
+	}
+	s := c.session.Load()
+	if s == nil || c.state.Load() != connOpened {
+		return errors.ErrConnectionClosed
+	}
+	end := &drainSignal{done: make(chan error, 1)}
+	c.rw.RLock()
+	err := c.queue.WriteUntil(ctx, end, s.ctx.Done())
+	c.rw.RUnlock()
+	if err != nil {
+		return err
+	}
+	select {
+	case err := <-end.done:
+		if c.session.Load() != s || s.ctx.Err() != nil {
+			return errors.ErrConnectionClosed
+		}
+		return err
+	case <-s.ctx.Done():
+		return errors.ErrConnectionClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func finishBatch(end buffer.Buffer, err error) {
+	if signal, ok := end.(*drainSignal); ok {
+		signal.done <- err
+	}
+	end.Release()
+}
+
 // doBatchWrite drains a batch in queue order and writes its segments together.
 func (c *ClientConn) doBatchWrite(s *session, first buffer.Buffer) (err error) {
-	closeSig := first.Len() == 0
+	var (
+		end      buffer.Buffer
+		closeSig = first.Len() == 0
+	)
 
 	c.queue.Done(closeSig)
 
 	if closeSig {
-		first.Release()
+		finishBatch(first, nil)
 		return
 	}
 
@@ -542,7 +603,7 @@ func (c *ClientConn) doBatchWrite(s *session, first buffer.Buffer) (err error) {
 			c.queue.Done(closeSig)
 
 			if closeSig {
-				buf.Release()
+				end = buf
 				goto OVER
 			}
 
@@ -574,6 +635,10 @@ OVER:
 	}
 	s.dueBuffers = s.dueBuffers[:0]
 
+	if end != nil {
+		finishBatch(end, err)
+	}
+
 	if err != nil && !errors.Is(err, net.ErrClosed) {
 		log.Errorf("write message error: %v", err)
 	}
@@ -600,6 +665,15 @@ func (c *ClientConn) retry(s *session) {
 
 	_ = s.conn.Close()
 	s.cancel()
+
+	// Cancellation alone does not exclude a ready queue receive. Publish the
+	// next session only after the old writer can no longer take frames or a
+	// drain marker from the queue shared across reconnects.
+	select {
+	case <-s.writerDone:
+	case <-c.life.Done():
+		return
+	}
 
 	if err := c.dial(c.life); err != nil {
 		log.Warnf("retry dial failed: %v", err)

@@ -14,6 +14,22 @@ type benchPayload struct {
 	SentAt  int64  `json:"sentAt"`
 }
 
+func BenchmarkJSONCollidingRoutes(b *testing.B) {
+	var (
+		l   = &GateLinker{opts: baseLinkOptions()}
+		msg = &Message{Route: 1, Data: &benchPayload{Message: strings.Repeat("x", 4096)}}
+	)
+	b.ReportAllocs()
+	for b.Loop() {
+		msg.Route ^= 256
+		buf, err := l.PackMessage(msg, true)
+		if err != nil {
+			b.Fatal(err)
+		}
+		buf.Release()
+	}
+}
+
 // Exercise both fixed payloads and a single route that alternates buffer grades.
 func BenchmarkProtobufPack(b *testing.B) {
 	for _, test := range []struct {

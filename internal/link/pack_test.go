@@ -113,6 +113,13 @@ func TestJSONSizeHints(t *testing.T) {
 	if check(255, small, true) >= warm {
 		t.Fatal("a colliding route borrowed the wrong size")
 	}
+	check(255, large, false)
+	check(511, large, false)
+	for range 4 {
+		check(-1, large, true)
+		check(255, large, true)
+		check(511, large, true)
+	}
 	for range 16 - 1 {
 		check(-1, small, true)
 	}
@@ -123,6 +130,16 @@ func TestJSONSizeHints(t *testing.T) {
 	if check(-1, small, true) >= warm {
 		t.Fatal("large buffer grade was not retired")
 	}
+	// The primary is now empty. Its alternate must remain reachable and
+	// independently shrink after a run of small messages.
+	check(255, large, true)
+	for range 16 {
+		check(255, small, true)
+	}
+	if check(255, small, true) != 256 {
+		t.Fatal("alternate did not return to the small packet grade")
+	}
+	check(511, large, true)
 	check(0, large, false)
 	check(0, large, true)
 	if _, err := linker.PackMessage(&Message{Route: 1, Data: &benchPayload{Message: strings.Repeat("a", 5000)}}, true); !errors.Is(err, errors.ErrMessageTooLarge) {
@@ -130,6 +147,44 @@ func TestJSONSizeHints(t *testing.T) {
 	}
 	// A rejected payload must not warm the next large packet on the same route.
 	check(1, large, false)
+}
+
+func TestLinkPacketGrades(t *testing.T) {
+	for _, name := range []string{"gate", "node"} {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				size  int
+				grade int
+			}{{64, 256}, {512, 1024}, {1024, 2048}} {
+				for _, protobuf := range []bool{false, true} {
+					var (
+						opts = baseLinkOptions()
+						msg  = &Message{Route: 1, Data: &benchPayload{Message: strings.Repeat("x", tc.size)}}
+						pack = (&GateLinker{opts: opts}).PackMessage
+					)
+					if protobuf {
+						opts.Codec = proto.DefaultCodec
+						msg.Data = wrapperspb.Bytes(make([]byte, tc.size))
+					}
+					if name == "node" {
+						pack = (&NodeLinker{opts: opts}).PackMessage
+					}
+					for i := range 2 {
+						buf, err := pack(msg, true)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if i == 1 || tc.size == 64 {
+							if b, ok := buf.(*buffer.Bytes); !ok || b.Cap() != tc.grade {
+								t.Errorf("codec %s, size %d, attempt %d: expected grade %d, got %T", opts.Codec.Name(), tc.size, i, tc.grade, buf)
+							}
+						}
+						buf.Release()
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestConcurrentJSONSizeHints(t *testing.T) {

@@ -17,7 +17,6 @@ type Client struct {
 	mu      sync.Mutex // Serializes Establish and Close without locking the send path.
 	ctx     context.Context
 	cancel  context.CancelFunc
-	epoch   atomic.Uint64
 	opts    *ClientOptions
 	addr    *net.TCPAddr
 	idx     atomic.Uint64
@@ -147,6 +146,16 @@ func (c *Client) doEstablish(ctx context.Context, num int) ([]*ClientConn, error
 	return conns, nil
 }
 
+// Drain ends writes on all established connections before Close. The caller
+// stops producers first. One failed connection must not cancel other writers.
+func (c *Client) Drain(ctx context.Context) error {
+	var group errgroup.Group
+	for _, conn := range c.conns {
+		group.Go(func() error { return conn.drain(ctx) })
+	}
+	return group.Wait()
+}
+
 // Close closes every connection of the client and wakes up all waiters.
 //
 // The connection slice no longer changes after Establish completes, so it is kept intact here and
@@ -179,7 +188,12 @@ func (c *Client) CallFrame(ctx context.Context, seq uint64, buf buffer.Buffer, i
 		buf.Release()
 		return nil, err
 	}
-	return conn.call(ctx, seq, buf)
+	// Retirement must not interrupt an RPC, including its reconnect and
+	// response wait. Explicit Close remains able to wake blocked callers.
+	conn.calls.RLock()
+	res, err := conn.call(ctx, seq, buf)
+	conn.calls.RUnlock()
+	return res, err
 }
 
 // Push sends a message without waiting for a response.
@@ -209,11 +223,34 @@ func (c *Client) doLoadConn(ctx context.Context, idx ...int64) (*ClientConn, err
 	return nil, errors.ErrClientClosed
 }
 
-// doGenEpoch generates a connection epoch, skipping the value 0.
-func (c *Client) doGenEpoch() uint64 {
-	if epoch := c.epoch.Add(1); epoch == 0 {
-		return c.epoch.Add(1)
+// A rebuilt pool must not replay replies from the server's previous queue.
+// Reconnecting an existing ClientConn still uses its original epoch.
+var connectionEpoch atomic.Uint64
+
+func nextEpoch(counter *atomic.Uint64) uint64 {
+	if epoch := counter.Add(1); epoch == 0 {
+		return counter.Add(1)
 	} else {
 		return epoch
 	}
+}
+
+// tryRetire stops admission only when every connection is between RPCs.
+// Canceling life interrupts blocked queue producers but leaves session writers
+// running until Drain has flushed all accepted frames.
+func (c *Client) tryRetire() bool {
+	for i, conn := range c.conns {
+		if !conn.calls.TryLock() {
+			for _, locked := range c.conns[:i] {
+				locked.calls.Unlock()
+			}
+			return false
+		}
+	}
+	for _, conn := range c.conns {
+		conn.closed.Store(true)
+		conn.cancel()
+		conn.calls.Unlock()
+	}
+	return true
 }

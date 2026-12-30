@@ -40,7 +40,12 @@ type Gate struct {
 	guard        *guard                    // per-IP admission and ban guard
 	security     *securityManager          // session security manager
 	mu           sync.Mutex                // serializes connection admission with the transition to Hang or Shut
-	wg           sync.WaitGroup            // waits for connection cleanup
+	pending      atomic.Int64              // admitted connections awaiting cleanup
+	drained      chan struct{}             // releases Close on cleanup or forced teardown
+	drainOnce    sync.Once
+	destroyBy    atomic.Pointer[time.Time]
+	cleanupCtx   context.Context // registration and location work, separate from event delivery
+	stopCleanup  context.CancelFunc
 }
 
 // NewGate returns a new gate server component configured by the given options.
@@ -53,6 +58,8 @@ func NewGate(opts ...Option) *Gate {
 	g := &Gate{}
 	g.opts = o
 	g.ctx, g.cancel = context.WithCancel(o.ctx)
+	g.cleanupCtx, g.stopCleanup = context.WithCancel(g.ctx)
+	g.drained = make(chan struct{})
 	g.proxy = newProxy(g)
 	g.session = newSession()
 	g.guard = newGuard(o.guard)
@@ -140,13 +147,28 @@ func (g *Gate) Close() {
 
 	g.refreshServiceInstance()
 
-	g.wg.Wait()
+	g.signalDrained()
+	<-g.drained
+}
+
+// signalDrained checks the count only after admission has stopped. A transient
+// zero while the gate is accepting connections must not end a later shutdown.
+func (g *Gate) signalDrained() {
+	if state := g.getState(); (state == cluster.Hang || state == cluster.Shut) && g.pending.Load() == 0 {
+		g.drainOnce.Do(func() { close(g.drained) })
+	}
+}
+
+// SetDestroyDeadline supplies the container's absolute deadline before Destroy.
+// Standalone gates use the same five-second window starting at Destroy.
+func (g *Gate) SetDestroyDeadline(deadline time.Time) {
+	g.destroyBy.Store(&deadline)
 }
 
 // Destroy destroys the component.
 //
-// It deregisters the service instance, stops the network server and the link server in turn,
-// closes the clients to the business nodes, and cancels the component context.
+// It deregisters the service instance, stops network admission, finishes
+// disconnect notifications, closes the internal links and cancels the component.
 func (g *Gate) Destroy() {
 	g.mu.Lock()
 	if !g.state.CompareAndSwap(int32(cluster.Hang), int32(cluster.Shut)) {
@@ -155,15 +177,50 @@ func (g *Gate) Destroy() {
 	}
 	g.mu.Unlock()
 
-	g.deregisterServiceInstance()
+	deadline := time.Now().Add(5 * time.Second)
+	if outer := g.destroyBy.Load(); outer != nil && outer.Before(deadline) {
+		deadline = *outer
+	}
+	// Cap registry and locator work first. Leave time to enqueue and flush
+	// Disconnect even when an unbind uses its entire local timeout.
+	cleanup := time.AfterFunc(time.Until(deadline.Add(-time.Second)), g.stopCleanup)
+	defer cleanup.Stop()
+	writes, cancelWrites := context.WithDeadline(context.Background(), deadline.Add(-500*time.Millisecond))
+	defer cancelWrites()
+	final, cancelFinal := context.WithDeadline(context.Background(), deadline.Add(-100*time.Millisecond))
+	defer cancelFinal()
+	// A full queue can block a producer before drain starts. Close on
+	// expiry to unblock it, and join that close before tearing down the gate.
+	closed := make(chan struct{})
+	stop := context.AfterFunc(writes, func() {
+		g.proxy.close(final)
+		close(closed)
+	})
 
+	g.deregisterServiceInstance()
 	g.stopNetworkServer()
 
-	g.wg.Wait()
+	g.signalDrained()
+	select {
+	case <-g.drained:
+		// The three-second flush window starts after producers finish and
+		// cannot extend the overall deadline.
+		ctx, cancel := context.WithTimeout(writes, 3*time.Second)
+		if err := g.proxy.nodeLinker.Drain(ctx); err != nil {
+			log.Warnf("drain node writes failed, gid: %s, err: %v", g.opts.id, err)
+		}
+		cancel()
+	case <-writes.Done():
+		g.drainOnce.Do(func() { close(g.drained) })
+		log.Warnf("disconnect cleanup timed out, gid: %s, pending: %d", g.opts.id, g.pending.Load())
+	}
 
+	if stop() {
+		g.proxy.close(final)
+	} else {
+		<-closed
+	}
 	g.stopLinkerServer()
-
-	g.proxy.close()
 
 	g.cancel()
 
@@ -227,7 +284,7 @@ func (g *Gate) handleConnect(conn network.Conn) {
 
 	g.mu.Lock()
 	if state := g.getState(); state == cluster.Work || state == cluster.Busy {
-		g.wg.Add(1)
+		g.pending.Add(1)
 
 		if g.security != nil {
 			g.session.addConn(g.security.wrap(conn))
@@ -263,14 +320,14 @@ func closeConnAsync(conn network.Conn) {
 //
 // For a connection whose session is registered, it removes the local session synchronously and
 // queues the location cleanup and the Disconnect event for asynchronous delivery, completing the
-// WaitGroup counter once that work finishes; a connection that is not registered (rejected during
+// cleanup count once that work finishes; a connection that is not registered (rejected during
 // the closing phase) only has its rate limiter bucket and guard entry released. When session
 // security is enabled, the Disconnect event is triggered only for a connection whose Connect event
 // was committed, and it waits for an in-flight Connect delivery, so the two events always arrive in
 // order: the Connect event is deferred until the handshake is confirmed and the Disconnect event is
 // skipped entirely when the connection is removed first. RemConn atomically performs the existence
 // check and removal, so when concurrent duplicate disconnects happen only the first call takes
-// effect, keeping the WaitGroup's Add/Done balanced.
+// effect, so each admitted connection decrements the pending count once.
 func (g *Gate) handleDisconnect(conn network.Conn) {
 	var (
 		cid   = conn.ID()
@@ -308,7 +365,7 @@ func (g *Gate) handleDisconnect(conn network.Conn) {
 				// either observes the removal before writing, or this cleanup follows its write.
 				userLock = g.userBindings.lock(uid)
 				if online, _ := g.session.has(cluster.User, uid); !online {
-					ctx, cancel := context.WithTimeout(g.ctx, 3*time.Second)
+					ctx, cancel := context.WithTimeout(g.cleanupCtx, 3*time.Second)
 					defer cancel()
 					_ = g.proxy.cleanupGate(ctx, cid, uid)
 				}
@@ -320,7 +377,9 @@ func (g *Gate) handleDisconnect(conn network.Conn) {
 				g.proxy.trigger(g.ctx, cluster.Disconnect, cid, uid)
 			}
 
-			g.wg.Done()
+			if g.pending.Add(-1) == 0 {
+				g.signalDrained()
+			}
 
 			if userLock != nil {
 				userLock.unlock()
@@ -444,7 +503,7 @@ func (g *Gate) deregisterServiceInstance() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(g.ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(g.cleanupCtx, 3*time.Second)
 	err := g.opts.registry.Deregister(ctx, g.instance)
 	cancel()
 	g.registryMu.Unlock()
@@ -459,7 +518,7 @@ func (g *Gate) deregisterServiceInstance() {
 func (g *Gate) doRegisterServiceInstance() error {
 	g.instance.State = g.getState().String()
 
-	ctx, cancel := context.WithTimeout(g.ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(g.cleanupCtx, 3*time.Second)
 	err := g.opts.registry.Register(ctx, g.instance)
 	cancel()
 

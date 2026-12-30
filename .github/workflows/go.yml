@@ -49,7 +49,7 @@ jobs:
 
       - name: Check module versions
         run: |
-          go run -mod=readonly ./tools/release check > "$RUNNER_TEMP/modules.json"
+          go run -mod=readonly ./.harness/tools/release check > "$RUNNER_TEMP/modules.json"
           cat "$RUNNER_TEMP/modules.json"
 
       - name: Build release modules
@@ -61,11 +61,15 @@ jobs:
             go -C "$(dirname "$file")" build -mod=readonly ./...
           done < "$RUNNER_TEMP/modules.txt"
 
+      # Go's ./... pattern skips hidden directories.
       - name: Build
-        run: go build -v ./...
+        run: go build -v ./... ./.harness/tools/release
+
+      - name: Vet release tool
+        run: go vet -mod=readonly ./.harness/tools/release
 
       - name: Test
-        run: go test -v -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
+        run: go test -v -covermode=atomic -coverpkg=./...,./.harness/tools/release -coverprofile=coverage.out ./... ./.harness/tools/release
 
       - name: Coverage Summary
         run: go tool cover -func coverage.out

@@ -207,9 +207,12 @@ func (c *ServerConn) doBatchWrite(conn net.Conn, first buffer.Buffer) {
 	c.dueBuffers = append(c.dueBuffers, first)
 
 	for len(c.dueBuffers) < maxBatchWriteNum {
-		select {
-		case <-c.ctx.Done():
+		// Keep the nonblocking receive on a single channel. Check cancellation
+		// before taking another frame, even when the queue stays full.
+		if c.ctx.Err() != nil {
 			goto OVER
+		}
+		select {
 		case buf, ok := <-c.queue.Read():
 			if !ok {
 				goto OVER

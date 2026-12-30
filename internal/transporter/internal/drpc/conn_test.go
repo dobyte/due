@@ -3,6 +3,7 @@ package drpc
 import (
 	"context"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,10 +28,10 @@ func newIdleClientConn() (*Client, *ClientConn) {
 
 // TestClientGenEpochWrap verifies that the epoch generator skips the zero value.
 func TestClientGenEpochWrap(t *testing.T) {
-	cli := &Client{opts: &ClientOptions{WriteQueueSize: 8, WriteTimeout: time.Second}}
-	cli.epoch.Store(math.MaxUint64)
+	var counter atomic.Uint64
+	counter.Store(math.MaxUint64)
 
-	if epoch := cli.doGenEpoch(); epoch != 1 {
+	if epoch := nextEpoch(&counter); epoch != 1 {
 		t.Fatalf("expect epoch 1 after wrap, got %d", epoch)
 	}
 }

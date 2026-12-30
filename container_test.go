@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/dobyte/due/v2/component"
 	"github.com/dobyte/due/v2/etc"
@@ -43,6 +45,34 @@ func (m *mockComponent) Close() { m.record("close") }
 
 // Destroy records a destroy call.
 func (m *mockComponent) Destroy() { m.record("destroy") }
+
+type deadlineComponent struct {
+	mockComponent
+	deadline time.Time
+}
+
+func (m *deadlineComponent) SetDestroyDeadline(deadline time.Time) { m.deadline = deadline }
+
+func TestContainerSharedDestroyDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			c             = NewContainer()
+			first, second deadlineComponent
+			legacy        mockComponent
+			want          = time.Now().Add(5 * time.Second)
+		)
+		c.Add(&first, &legacy, &second)
+		c.destroyAllComponents()
+		for _, m := range []*deadlineComponent{&first, &second} {
+			if !m.deadline.Equal(want) || !m.has("destroy") {
+				t.Fatalf("deadline = %v, events = %v", m.deadline, m.snapshot())
+			}
+		}
+		if !legacy.has("destroy") {
+			t.Fatal("legacy component did not receive Destroy")
+		}
+	})
+}
 
 // snapshot returns a copy of the recorded events.
 func (m *mockComponent) snapshot() []string {

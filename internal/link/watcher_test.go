@@ -116,6 +116,52 @@ func TestLinkerWatchClusterInstanceStopsOnTerminalError(t *testing.T) {
 	}
 }
 
+func TestLinkerRetiresOnlyAfterSuccessfulEmptySnapshot(t *testing.T) {
+	for _, kind := range []string{"node", "gate"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const addr = "127.0.0.1:12345"
+				var (
+					build func() (any, error)
+					w     = &registryWatcherStub{steps: make(chan registryWatchStep, 1)}
+					opts  = baseLinkOptions()
+				)
+				opts.ConnNum = 0 // Exercise the cache without real network I/O.
+				opts.Registry = &registryStub{watchFn: func(context.Context, string) (registry.Watcher, error) {
+					return w, nil
+				}}
+				if kind == "node" {
+					l := NewNodeLinker(t.Context(), opts)
+					defer l.Close()
+					build = func() (any, error) { return l.builder.Build(addr) }
+					l.WatchClusterInstance()
+				} else {
+					l := NewGateLinker(t.Context(), opts)
+					defer l.Close()
+					build = func() (any, error) { return l.builder.Build(addr) }
+					l.WatchClusterInstance()
+				}
+				w.steps <- registryWatchStep{services: []*registry.ServiceInstance{{ID: kind, Endpoint: "drpc://" + addr}}}
+				synctest.Wait()
+				first, err := build()
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.steps <- registryWatchStep{err: context.DeadlineExceeded}
+				time.Sleep(time.Minute)
+				if got, err := build(); err != nil || got != first {
+					t.Fatalf("watch error retired the last good snapshot: %v", err)
+				}
+				w.steps <- registryWatchStep{}
+				time.Sleep(time.Minute)
+				if got, err := build(); err != nil || got == first {
+					t.Fatalf("empty snapshot failed to retire the client: %v", err)
+				}
+			})
+		})
+	}
+}
+
 type blockingWatch[T any] struct {
 	done   chan struct{}
 	stops  atomic.Int32

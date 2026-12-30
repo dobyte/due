@@ -15,7 +15,6 @@ import (
 	"github.com/dobyte/due/v2/log"
 	"github.com/dobyte/due/v2/packet"
 	"github.com/dobyte/due/v2/registry"
-	"golang.org/x/sync/errgroup"
 )
 
 // sourceShardNum is the number of shards in the user source node cache. It is a power of two so
@@ -95,11 +94,23 @@ func NewNodeLinker(ctx context.Context, opts *Options) *NodeLinker {
 	return l
 }
 
+// Drain finishes outbound writes after the gate has stopped producing events.
+// It must be followed by Close even when the deadline expires.
+func (l *NodeLinker) Drain(ctx context.Context) error {
+	return l.builder.Drain(ctx)
+}
+
 // Close closes the clients to the business nodes and rejects new RPCs to them.
 func (l *NodeLinker) Close() error {
+	return l.CloseContext(context.Background())
+}
+
+// CloseContext closes clients unconditionally and limits the wait for watchers
+// to the component's remaining shutdown budget.
+func (l *NodeLinker) CloseContext(ctx context.Context) error {
 	l.watches.cancel()
 	err := l.builder.Close()
-	if watchErr := l.watches.wait(); err == nil {
+	if watchErr := l.watches.waitContext(ctx); err == nil {
 		err = watchErr
 	}
 	return err
@@ -436,15 +447,27 @@ func (l *NodeLinker) Trigger(ctx context.Context, args *TriggerArgs) error {
 		l.triggerNode(ctx, args, id, ep)
 		return nil
 	}
-	eg, groupCtx := errgroup.WithContext(ctx)
+	// Let the caller handle one endpoint after starting all other sends.
+	// Only the fan-out needs a shared copy of the caller's arguments.
+	var (
+		wg       sync.WaitGroup
+		first    *endpoint.Endpoint
+		firstID  string
+		snapshot = *args
+	)
 	event.VisitEndpoints(func(id string, ep *endpoint.Endpoint) bool {
-		eg.Go(func() error {
-			l.triggerNode(groupCtx, args, id, ep)
-			return nil
-		})
+		if first == nil {
+			first, firstID = ep, id
+			return true
+		}
+		wg.Go(func() { l.triggerNode(ctx, &snapshot, id, ep) })
 		return true
 	})
-	return eg.Wait()
+	if first != nil {
+		l.triggerNode(ctx, &snapshot, firstID, first)
+	}
+	wg.Wait()
+	return nil
 }
 
 func (l *NodeLinker) triggerNode(ctx context.Context, args *TriggerArgs, insID string, ep *endpoint.Endpoint) {
@@ -709,5 +732,6 @@ func (l *NodeLinker) WatchClusterInstance() {
 		return l.opts.Registry.Watch(ctx, cluster.Node.String())
 	}, func(services []*registry.ServiceInstance) {
 		l.dispatcher.ReplaceServices(services...)
+		l.builder.UpdateEndpoints(l.dispatcher.Endpoints())
 	})
 }

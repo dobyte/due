@@ -1,6 +1,6 @@
 # Due 版本自动化发布流程
 
-统一版本检查和手动发布已在 [Go CI](../../.github/workflows/go.yml)、[发布工作流](../../.github/workflows/release.yml) 和 [发布工具](../../tools/release/) 中实现，合入默认分支后可用。下文的 AI 日志生成、证据归集、预览和归档仍是设计方案。当前由维护者提供已审核的英文 Markdown 发布说明。
+统一版本检查和手动发布已在 [Go CI](../../.github/workflows/go.yml)、[发布工作流](../../.github/workflows/release.yml) 和 [发布工具](../tools/release/) 中实现，合入默认分支后可用。下文的 AI 日志生成、证据归集、预览和归档仍是设计方案。当前由维护者提供已审核的英文 Markdown 发布说明。
 
 流程说明使用中文；实际版本变更日志和 Git 提交信息仍使用英文，遵循仓库发布规范。
 
@@ -13,8 +13,8 @@
 在仓库根目录修改 `due.go` 中的版本常量。新模块的 `go.mod` 需要先纳入 Git 跟踪。工具通过 Git 自动发现模块，校验目录和模块声明，保留本地 `replace`。以下两条命令均不创建标签。
 
 ```sh
-go run ./tools/release sync
-go run ./tools/release check
+go run ./.harness/tools/release sync
+go run ./.harness/tools/release check
 ```
 
 `sync` 仅对缺失或版本不符的根模块依赖执行 `go mod edit -require`。`check` 只读，输出 JSON 清单，版本不一致时返回非零状态。将版本和依赖修改一起提交。Go CI 在构建前执行同一检查。
@@ -28,8 +28,8 @@ gh workflow run release.yml --ref main -f version=v2.7.0 -F notes=@release-notes
 ```
 
 1. 工作流复用 Go CI，执行根模块构建、测试和所有子模块构建。发布作业检查目标提交、版本确认值和发布说明，版本确认值不能覆盖 `due.go`。
-2. `go run ./tools/release tags <完整提交 SHA>` 是有写入权限的发布步骤。工具要求处于干净的 `main`，同时核对本地 HEAD 和远端 `origin/main`。校验本地与远端同名标签指向的提交，再创建缺失的附注标签。使用一次 `git push --atomic` 仅推送本次缺失的标签。远端不支持原子推送时直接失败。
-3. `go run ./tools/release verify` 从仓库外的临时消费项目下载全部模块，关闭 Go 工作区并核对实际解析版本。发布作业使用全新的模块缓存，直接从源仓库解析。代理缓存可能稍后才可见。
+2. `go run ./.harness/tools/release tags <完整提交 SHA>` 是有写入权限的发布步骤。工具要求处于干净的 `main`，同时核对本地 HEAD 和远端 `origin/main`。校验本地与远端同名标签指向的提交，再创建缺失的附注标签。使用一次 `git push --atomic` 仅推送本次缺失的标签。远端不支持原子推送时直接失败。
+3. `go run ./.harness/tools/release verify` 从仓库外的临时消费项目下载全部模块，关闭 Go 工作区并核对实际解析版本。发布作业使用全新的模块缓存，直接从源仓库解析。代理缓存可能稍后才可见。
 4. 验证通过后只为根标签创建一个正式 GitHub Release。若 GitHub 已有同名 Release，校验标题、说明和发布状态，发现差异时停止。
 
 如果标签已推送而下载验证或 Release 创建失败，保留远端标签。在 `main` 仍指向原提交时，用相同版本和说明重新运行，已存在且指向正确提交的标签会跳过。分支已前移、标签指向不同提交或正文不一致时，停止并人工核对，不移动或删除历史标签。
@@ -163,9 +163,9 @@ git show --format=fuller --stat COMMIT_SHA
 ```text
 .github/workflows/release-preview.yml
 .github/workflows/release.yml
-tools/release/                  # 解析、收集、校验、渲染
-tools/release/prompts/          # 有版本记录的提示词
-tools/release/testdata/         # 提交图与模型输出测试数据
+.harness/tools/release/          # 解析、收集、校验、渲染
+.harness/tools/release/prompts/  # 有版本记录的提示词
+.harness/tools/release/testdata/ # 提交图与模型输出测试数据
 ```
 
 - 预览作业默认 `contents: read`，上传产物并将 Markdown 写入作业摘要。

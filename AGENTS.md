@@ -26,5 +26,6 @@
 
 ## 规范维护
 
-- `.harness/rules/` 保存编码规则，`.harness/notes/` 保存架构与知识文档，`.harness/workflows/` 保存操作流程；本文件维护入口、读取时机和执行约定。
+- `.harness/rules/` 保存编码规则，`.harness/notes/` 保存架构与知识文档，`.harness/workflows/` 保存操作流程，`.harness/tools/` 存放框架维护工具。本文件维护入口、读取时机和执行约定。
+- 根目录的 `./...` 会跳过隐藏目录。验证维护工具时显式指定包路径，例如 `go test ./.harness/tools/release`。
 - 后续 Due 编码规则追加到专属规范，保留稳定的 `DUE-xxx` 编号；新增规范文档时同步更新入口及必要的交叉链接，避免在本文件重复维护详细条款。

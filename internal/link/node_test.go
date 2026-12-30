@@ -3,6 +3,8 @@ package link
 import (
 	"context"
 	"net"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,6 +73,7 @@ func newTestNodeLinker() *NodeLinker {
 
 func TestNodeLinkerTriggerNotFoundEvent(t *testing.T) {
 	linker := newTestNodeLinker()
+	defer linker.Close()
 
 	err := linker.Trigger(context.Background(), &TriggerArgs{Event: cluster.Connect, CID: 100, UID: 200})
 	if !errors.Is(err, errors.ErrNotFoundEvent) {
@@ -97,6 +100,7 @@ func TestNodeLinkerTrigger(t *testing.T) {
 	// Register a reachable node and an unreachable node at the same time: a failing trigger on
 	// the unreachable node must neither block the caller nor affect event delivery to the
 	// reachable node.
+	defer linker.Close()
 	linker.dispatcher.ReplaceServices(
 		&registry.ServiceInstance{
 			ID:       "test-node",
@@ -133,6 +137,91 @@ func TestNodeLinkerTrigger(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("provider did not receive the event in time")
+	}
+}
+
+type triggerCounter struct {
+	mockProvider
+	received atomic.Int64
+}
+
+func (p *triggerCounter) Trigger(context.Context, string, int64, int64, cluster.Event) error {
+	p.received.Add(1)
+	return nil
+}
+
+func newTriggerSubscribers(t testing.TB, n int) (*NodeLinker, []*triggerCounter) {
+	t.Helper()
+	var (
+		l         = newTestNodeLinker()
+		providers = make([]*triggerCounter, n)
+		services  = make([]*registry.ServiceInstance, n)
+	)
+	for i := range n {
+		providers[i] = &triggerCounter{}
+		s, err := node.NewServer(providers[i], &node.ServerOptions{Addr: "127.0.0.1:0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Stop() })
+		services[i] = &registry.ServiceInstance{
+			ID: strconv.Itoa(i), State: cluster.Work.String(), Events: []int{int(cluster.Disconnect)}, Endpoint: s.Endpoint().String(),
+		}
+	}
+	t.Cleanup(func() { l.Close() })
+	l.dispatcher.ReplaceServices(services...)
+	for _, ep := range l.dispatcher.Endpoints() {
+		if _, err := l.builder.Build(ep.Address()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return l, providers
+}
+
+func checkTriggerDeliveries(t testing.TB, l *NodeLinker, providers []*triggerCounter, want int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := l.Drain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range providers {
+		for p.received.Load() < want && ctx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		if got := p.received.Load(); got != want {
+			t.Fatalf("subscriber %d received %d events, want %d", i, got, want)
+		}
+	}
+}
+
+func TestTriggerMultipleSubscribers(t *testing.T) {
+	l, providers := newTriggerSubscribers(t, 4)
+	for i := range 32 {
+		if err := l.Trigger(t.Context(), &TriggerArgs{Event: cluster.Disconnect, CID: int64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkTriggerDeliveries(t, l, providers, 32)
+}
+
+func BenchmarkNodeLinkerTrigger(b *testing.B) {
+	for _, n := range []int{0, 1, 2, 4} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			l, providers := newTriggerSubscribers(b, n)
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				err := l.Trigger(ctx, &TriggerArgs{Event: cluster.Disconnect, CID: 1, UID: 42})
+				if n != 0 && err != nil {
+					b.Fatal(err)
+				}
+			}
+			checkTriggerDeliveries(b, l, providers, int64(b.N))
+		})
 	}
 }
 

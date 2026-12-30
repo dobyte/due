@@ -203,13 +203,13 @@ func (p *proxy) watch() {
 }
 
 // close closes the clients to the business nodes.
-func (p *proxy) close() {
+func (p *proxy) close(ctx context.Context) {
 	for event := cluster.Connect; event <= cluster.Disconnect; event++ {
 		if skipped := p.missing[event].drain(); skipped != 0 {
 			log.Warnf("no subscriber for %s, suppressed: %d", event.String(), skipped)
 		}
 	}
-	if err := p.nodeLinker.Close(); err != nil {
+	if err := p.nodeLinker.CloseContext(ctx); err != nil {
 		log.Errorf("close node linker failed: %v", err)
 	}
 }

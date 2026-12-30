@@ -229,6 +229,22 @@ func (c *Client) Multicast(ctx context.Context, kind cluster.Session, targets []
 	}
 }
 
+// BroadcastFrame transfers the packed message into a shareable no-ACK frame.
+func BroadcastFrame(kind cluster.Session, disconnect bool, message buffer.Buffer) buffer.Buffer {
+	return protocol.EncodeBroadcastFrame(kind, disconnect, message)
+}
+
+// PublishFrame returns a shareable no-ACK frame, or nil without taking
+// ownership if the channel is too long.
+func PublishFrame(channel string, disconnect bool, message buffer.Buffer) buffer.Buffer {
+	return protocol.EncodePublishFrame(channel, disconnect, message)
+}
+
+// PushFrame consumes one reference to a complete no-ACK frame, even on error.
+func (c *Client) PushFrame(ctx context.Context, frame buffer.Buffer) error {
+	return c.cli.Push(ctx, frame)
+}
+
 // Broadcast pushes a message to all sessions. When ack is true it waits for the response and
 // returns the number of sessions that received the message.
 func (c *Client) Broadcast(ctx context.Context, kind cluster.Session, disconnect bool, buf buffer.Buffer, ack bool) (int64, error) {
@@ -251,7 +267,7 @@ func (c *Client) Broadcast(ctx context.Context, kind cluster.Session, disconnect
 			return int64(total), codes.CodeToError(code)
 		}
 	} else {
-		return 0, c.cli.Push(ctx, protocol.EncodeBroadcastReq(0, kind, disconnect, buf))
+		return 0, c.PushFrame(ctx, BroadcastFrame(kind, disconnect, buf))
 	}
 }
 
@@ -282,7 +298,7 @@ func (c *Client) Publish(ctx context.Context, channel string, disconnect bool, b
 			return int64(total), codes.CodeToError(code)
 		}
 	} else {
-		return 0, c.cli.Push(ctx, protocol.EncodePublishReq(0, channel, disconnect, buf))
+		return 0, c.PushFrame(ctx, PublishFrame(channel, disconnect, buf))
 	}
 }
 

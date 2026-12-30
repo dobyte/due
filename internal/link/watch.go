@@ -51,6 +51,10 @@ func (g *watchGroup) finish(err error) {
 
 // Call after cancel. A broken third-party Stop must not stall shutdown forever.
 func (g *watchGroup) wait() error {
+	return g.waitContext(context.Background())
+}
+
+func (g *watchGroup) waitContext(ctx context.Context) error {
 	g.mu.Lock()
 	idle := g.idle
 	g.mu.Unlock()
@@ -60,6 +64,8 @@ func (g *watchGroup) wait() error {
 	select {
 	case <-idle:
 		return g.err
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-time.After(3 * time.Second):
 		return context.DeadlineExceeded
 	}

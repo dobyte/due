@@ -44,7 +44,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 || (args[0] == "tags" && len(args) != 2) || (args[0] != "tags" && len(args) != 1) {
-		return errors.New("usage: go run ./tools/release check|sync|verify|tags <main-sha>")
+		return errors.New("usage: go run ./.harness/tools/release check|sync|verify|tags <main-sha>")
 	}
 	plan, err := discover(args[0] == "sync")
 	if err != nil {
@@ -186,7 +186,7 @@ func discover(syncVersions bool) (manifest, error) {
 		}
 	}
 	if len(updates) > 0 && !syncVersions {
-		return plan, fmt.Errorf("expected %s@%s in %s. Run go run ./tools/release sync", root, version, strings.Join(updates, ", "))
+		return plan, fmt.Errorf("expected %s@%s in %s. Run go run ./.harness/tools/release sync", root, version, strings.Join(updates, ", "))
 	}
 	for _, file := range updates {
 		if _, err := command(".", "go", "mod", "edit", "-require="+root+"@"+version, file); err != nil {
