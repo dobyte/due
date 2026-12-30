@@ -985,24 +985,15 @@ KBEngine 使用官方 poller TCP 扩展和原生 BaseApp/CellApp EntityCall，�
 
 ### 18.常见问题
 
-1. 框架主模块与子模块版本不一致的问题
+1. 如何安装与主模块版本一致的插件？
 
-   原因：由于框架采用的是模块化设计，每个模块都有自己的版本号，而主模块的版本号是所有子模块版本号的基础。因此，在使用框架时，需要注意主模块与子模块的版本号是否一致，否则可能会导致一些不可预料的问题。
+   从 v2.7.0 开始，主模块和所有独立子模块使用相同版本号。版本发布后，可以一起指定主模块和所需插件的版本。
 
-   例如：due主模块版本为v2.6.2，而子模块lock/redis版本为v2.0.0-20250902100831-0402c3a6689f，这就会导致版本不一致的问题。
-
-   ```text
-   github.com/dobyte/due/v2 v2.6.2
-   github.com/dobyte/due/lock/redis/v2 v2.0.0-20250902100831-0402c3a6689f
+   ```sh
+   go get github.com/dobyte/due/v2@v2.7.0 github.com/dobyte/due/lock/redis/v2@v2.7.0
    ```
 
-   解决：
-
-   1.进入到[release](https://github.com/dobyte/due/releases)页面，找到框架发布的版本号对应的commit号：4c547b1。
-
-   2.执行go get github.com/dobyte/due/lock/redis/v2@4c547b1拉取与主模块本版对应的子模块。
-
-   3.至此，问题解决。
+   对缺少子模块标签的历史版本，可在 [Releases](https://github.com/dobyte/due/releases) 查找主模块发布提交，使用该提交哈希拉取插件。维护者操作见[统一版本发布流程](.harness/workflows/autorelease.md)。
 
 2. 环境要求
 

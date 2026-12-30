@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      build_modules:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,6 +46,20 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
+
+      - name: Check module versions
+        run: |
+          go run -mod=readonly ./tools/release check > "$RUNNER_TEMP/modules.json"
+          cat "$RUNNER_TEMP/modules.json"
+
+      - name: Build release modules
+        if: inputs.build_modules
+        run: |
+          set -euo pipefail
+          jq -r '.modules[].file | select(. != "go.mod")' "$RUNNER_TEMP/modules.json" > "$RUNNER_TEMP/modules.txt"
+          while read -r file; do
+            go -C "$(dirname "$file")" build -mod=readonly ./...
+          done < "$RUNNER_TEMP/modules.txt"
 
       - name: Build
         run: go build -v ./...

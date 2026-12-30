@@ -985,24 +985,15 @@ Raw data and reproduction parameters are in the `cluster/tcp` scenario of [due-b
 
 ### 18. FAQ
 
-1. Inconsistent versions between the framework's main module and submodules
+1. How do I install matching versions of the root module and plugins?
 
-   Reason: Because the framework uses a modular design, each module has its own version number, and the main module's version number is the basis for all submodule version numbers. Therefore, when using the framework, you need to make sure that the main module and submodule versions are consistent; otherwise, unexpected problems may occur.
+   Starting with the v2.7.0 release, every Go module in this repository uses the same version. After publication, request the root module and the plugins you use together.
 
-   For example: the due main module version is v2.6.2, while the lock/redis submodule version is v2.0.0-20250902100831-0402c3a6689f, which causes a version inconsistency.
-
-   ```text
-   github.com/dobyte/due/v2 v2.6.2
-   github.com/dobyte/due/lock/redis/v2 v2.0.0-20250902100831-0402c3a6689f
+   ```sh
+   go get github.com/dobyte/due/v2@v2.7.0 github.com/dobyte/due/lock/redis/v2@v2.7.0
    ```
 
-   Solution:
-
-   1. Go to the [release](https://github.com/dobyte/due/releases) page and find the commit corresponding to the framework's released version: 4c547b1.
-
-   2. Run `go get github.com/dobyte/due/lock/redis/v2@4c547b1` to fetch the submodule corresponding to the current main module version.
-
-   3. The problem is now resolved.
+   For older releases without plugin tags, find the root release commit on the [Releases page](https://github.com/dobyte/due/releases) and use its hash as the plugin version. Maintainers can follow the [release workflow](.harness/workflows/autorelease.md).
 
 2. Environment requirements
 
