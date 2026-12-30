@@ -47,10 +47,20 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
 
-      - name: Check module versions
+      # Go's ./... pattern skips hidden directories.
+      - name: Build release tool and check module versions
         run: |
-          go run -mod=readonly ./.harness/tools/release check > "$RUNNER_TEMP/modules.json"
+          go build -mod=readonly -o "$RUNNER_TEMP/release" ./.harness/tools/release
+          "$RUNNER_TEMP/release" check > "$RUNNER_TEMP/modules.json"
           cat "$RUNNER_TEMP/modules.json"
+
+      - name: Vet and test release tool
+        run: |
+          set -euo pipefail
+          go vet -mod=readonly ./.harness/tools/release
+          go test -mod=readonly -v -covermode=atomic -coverprofile="$RUNNER_TEMP/release.out" ./.harness/tools/release
+          go tool cover -func="$RUNNER_TEMP/release.out" | tee "$RUNNER_TEMP/release-coverage.txt"
+          awk '/^total:/ { print "Release tool coverage: " $NF }' "$RUNNER_TEMP/release-coverage.txt" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build release modules
         if: inputs.build_modules
@@ -61,22 +71,19 @@ jobs:
             go -C "$(dirname "$file")" build -mod=readonly ./...
           done < "$RUNNER_TEMP/modules.txt"
 
-      # Go's ./... pattern skips hidden directories.
       - name: Build
-        run: go build -v ./... ./.harness/tools/release
-
-      - name: Vet release tool
-        run: go vet -mod=readonly ./.harness/tools/release
+        run: go build -v ./...
 
       - name: Test
-        run: go test -v -covermode=atomic -coverpkg=./...,./.harness/tools/release -coverprofile=coverage.out ./... ./.harness/tools/release
+        run: go test -v -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
 
       - name: Coverage Summary
         run: go tool cover -func coverage.out
 
-      - name: Upload coverage reports to Codecov
+      - name: Upload framework coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage.out
+          disable_search: true
           fail_ci_if_error: false

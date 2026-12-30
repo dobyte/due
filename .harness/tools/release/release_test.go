@@ -32,17 +32,23 @@ func repository(t *testing.T) string {
 	t.Helper()
 	var (
 		work   = t.TempDir()
+		home   = t.TempDir()
 		remote = filepath.ToSlash(t.TempDir())
 	)
 	t.Chdir(work)
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	// Older Git versions read ~/.gitconfig even when GIT_CONFIG_GLOBAL is set.
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
 	t.Setenv("GIT_CONFIG_COUNT", "0")
-	mustGit(t, "init", "-q", "-b", "main")
+	mustGit(t, "init", "-q")
+	mustGit(t, "symbolic-ref", "HEAD", "refs/heads/main")
 	mustGit(t, "config", "user.name", "Due Test")
 	mustGit(t, "config", "user.email", "due@example.com")
-	mustGit(t, "init", "-q", "--bare", "-b", "main", remote)
+	mustGit(t, "init", "-q", "--bare", remote)
+	mustGit(t, "--git-dir", remote, "symbolic-ref", "HEAD", "refs/heads/main")
 	mustGit(t, "remote", "add", "origin", remote)
 	writeFile(t, "due.go", "package due\nconst Version = \"v2.7.0\"\n")
 	writeFile(t, "go.mod", "module "+root+"\n\ngo 1.27.0\n")
@@ -54,10 +60,13 @@ func repository(t *testing.T) string {
 
 func TestSyncAndCheck(t *testing.T) {
 	repository(t)
-	if _, err := discover(false); err == nil {
-		t.Fatal("accepted an outdated root dependency")
+	if err := run([]string{"check"}); err == nil || !strings.Contains(err.Error(), "go run ./.harness/tools/release sync") {
+		t.Fatalf("expected a sync hint for the outdated root dependency, got %v", err)
 	}
-	if _, err := discover(true); err != nil {
+	if err := run([]string{"sync"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"check"}); err != nil {
 		t.Fatal(err)
 	}
 	plan, err := discover(false)
@@ -84,6 +93,91 @@ func TestSyncAndCheck(t *testing.T) {
 	}
 }
 
+func TestReleaseArguments(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, args := range [][]string{nil, {"tags"}, {"tags", "sha", "extra"}, {"sync", "extra"}} {
+		if err := run(args); err == nil || !strings.Contains(err.Error(), "usage: go run ./.harness/tools/release") {
+			t.Errorf("run(%q) should report usage before reading the repository, got %v", args, err)
+		}
+	}
+	repository(t)
+	if _, err := discover(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"unknown"}); err == nil || !strings.Contains(err.Error(), "unknown release command") {
+		t.Fatalf("unexpected command result: %v", err)
+	}
+}
+
+func TestInvalidReleaseInputs(t *testing.T) {
+	repository(t)
+	const child = "network/demo/go.mod"
+	writeFile(t, "due.go", "package due\nconst Version =")
+	if err := run([]string{"sync"}); err == nil || !strings.Contains(err.Error(), "due.go") {
+		t.Fatalf("invalid version source: %v", err)
+	}
+	writeFile(t, "due.go", "package due\nvar other = 1\nconst (\nOther = 1\nVersion = Other\n)\n")
+	if err := run([]string{"sync"}); err == nil || !strings.Contains(err.Error(), "stable Version") {
+		t.Fatalf("non-literal version: %v", err)
+	}
+	writeFile(t, "due.go", "package due\nconst Version = \"v2.7.0\"\n")
+	writeFile(t, "invalid path/go.mod", "module example.com/invalid\n")
+	mustGit(t, "add", "--", "invalid path/go.mod")
+	if err := run([]string{"sync"}); err == nil || !strings.Contains(err.Error(), "invalid module directory") {
+		t.Fatalf("invalid directory: %v", err)
+	}
+	mustGit(t, "rm", "--cached", "--", "invalid path/go.mod", child)
+	if err := run([]string{"sync"}); err == nil || !strings.Contains(err.Error(), "tracked") {
+		t.Fatalf("untracked child module: %v", err)
+	}
+	writeFile(t, child, "module\n")
+	mustGit(t, "add", "--", child)
+	if err := run([]string{"sync"}); err == nil || !strings.Contains(err.Error(), child) {
+		t.Fatalf("malformed go.mod: %v", err)
+	}
+}
+
+func TestVerifyDownloadFailure(t *testing.T) {
+	repository(t)
+	if _, err := discover(true); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOMODCACHE", t.TempDir())
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GONOPROXY", "none")
+	if err := run([]string{"verify"}); err == nil || !strings.Contains(err.Error(), "go mod:") {
+		t.Fatalf("expected an offline download error, got %v", err)
+	}
+}
+
+func TestCheckResolved(t *testing.T) {
+	const (
+		version = "v2.7.0"
+		child   = repo + "/network/demo/v2"
+		first   = root + "@" + version
+		second  = child + "@" + version
+	)
+	var (
+		plan  = manifest{Version: version, Modules: []module{{Path: root}, {Path: child}}}
+		tests = []struct{ name, output, want string }{
+			{"missing", first, "unresolved modules"},
+			{"duplicate", first + "\n" + first, "unexpected module resolution"},
+			{"version", first + "\n" + child + "@v2.6.8", "unexpected module resolution"},
+			{"replacement", first + "\n" + second + " replaced", "unexpected module resolution"},
+		}
+	)
+	if err := plan.checkResolved(second + "\n" + first); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := plan.checkResolved(tt.output); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got %v, want %s", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestInvalidVersion(t *testing.T) {
 	t.Chdir(t.TempDir())
 	for _, v := range []string{"v2.07.0", "2.7.0", "v3.0.0", "v2.7", "v2.7.0-rc.1"} {
@@ -91,6 +185,53 @@ func TestInvalidVersion(t *testing.T) {
 		if _, err := readVersion(); err == nil {
 			t.Errorf("accepted %q", v)
 		}
+	}
+}
+
+func TestTagReleaseRequiresMainAndOrigin(t *testing.T) {
+	repository(t)
+	plan, err := discover(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.publishTags("HEAD"); err == nil || !strings.Contains(err.Error(), "git rev-parse:") {
+		t.Fatalf("unborn main: %v", err)
+	}
+	mustGit(t, "commit", "-qam", "fixture")
+	sha := mustGit(t, "rev-parse", "HEAD")
+	mustGit(t, "switch", "--detach", sha)
+	if err := plan.publishTags(sha); err == nil || !strings.Contains(err.Error(), "git symbolic-ref:") {
+		t.Fatalf("detached HEAD: %v", err)
+	}
+	mustGit(t, "switch", "main")
+	mustGit(t, "remote", "remove", "origin")
+	if err := plan.publishTags(sha); err == nil || !strings.Contains(err.Error(), "git ls-remote:") {
+		t.Fatalf("missing origin: %v", err)
+	}
+	if tags := mustGit(t, "tag", "--list"); tags != "" {
+		t.Fatalf("created tags before confirming origin/main: %s", tags)
+	}
+}
+
+func TestTagReleaseRequiresAtomicPush(t *testing.T) {
+	remote := repository(t)
+	plan, err := discover(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, "commit", "-qam", "fixture")
+	sha := mustGit(t, "rev-parse", "HEAD")
+	mustGit(t, "push", "origin", "main")
+	mustGit(t, "--git-dir", remote, "config", "receive.advertiseAtomic", "false")
+	if err := plan.publishTags(sha); err == nil || !strings.Contains(err.Error(), "git push:") {
+		t.Fatalf("expected atomic push rejection, got %v", err)
+	}
+	if tags := mustGit(t, "ls-remote", "--tags", "origin"); tags != "" {
+		t.Fatalf("partial publication after atomic push rejection: %s", tags)
+	}
+	mustGit(t, "--git-dir", remote, "config", "receive.advertiseAtomic", "true")
+	if err := plan.publishTags(sha); err != nil {
+		t.Fatalf("retry with existing local tags: %v", err)
 	}
 }
 
@@ -111,8 +252,23 @@ func TestTagRelease(t *testing.T) {
 	if err := plan.publishTags("HEAD"); err == nil {
 		t.Fatal("accepted a moving ref")
 	}
+	writeFile(t, "untracked", "dirty")
+	if err := run([]string{"tags", sha}); err == nil || !strings.Contains(err.Error(), "clean working tree") {
+		t.Fatalf("dirty checkout: %v", err)
+	}
+	if err := os.Remove("untracked"); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, "tag", "v2.7.0")
+	if err := plan.publishTags(sha); err == nil || !strings.Contains(err.Error(), "not an annotated tag") {
+		t.Fatalf("lightweight tag: %v", err)
+	}
+	if tags := mustGit(t, "ls-remote", "--tags", "origin"); tags != "" {
+		t.Fatalf("failed validation published tags: %s", tags)
+	}
+	mustGit(t, "tag", "-d", "v2.7.0")
 	mustGit(t, "tag", "unrelated")
-	if err := plan.publishTags(sha); err != nil {
+	if err := run([]string{"tags", sha}); err != nil {
 		t.Fatal(err)
 	}
 	before := mustGit(t, "ls-remote", "--tags", "origin")
@@ -144,10 +300,8 @@ func TestTagRelease(t *testing.T) {
 	})
 	t.Setenv("GOPROXY", "direct")
 	t.Setenv("GOSUMDB", "off")
-	t.Setenv("GIT_CONFIG_COUNT", "1")
-	t.Setenv("GIT_CONFIG_KEY_0", "url."+remote+".insteadOf")
-	t.Setenv("GIT_CONFIG_VALUE_0", "https://"+repo)
-	if err := plan.verify(); err != nil {
+	mustGit(t, "config", "--file", os.Getenv("GIT_CONFIG_GLOBAL"), "url."+remote+".insteadOf", "https://"+repo)
+	if err := run([]string{"verify"}); err != nil {
 		t.Fatal(err)
 	}
 

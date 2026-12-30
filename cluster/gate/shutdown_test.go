@@ -176,6 +176,33 @@ func TestGateDestroyBoundsMissingCallbackAndStalledWatch(t *testing.T) {
 	})
 }
 
+func TestGateDestroyAfterNodeDrainFailure(t *testing.T) {
+	var (
+		f   = newGateFixture(t)
+		g   = f.gate
+		reg = &shutdownRegistry{gateRegistry: f.registry, stopped: make(chan struct{})}
+	)
+	defer g.cancel()
+	g.opts.registry = reg
+	g.proxy = newProxy(g)
+	g.proxy.nodeLinker.WatchClusterInstance()
+	// A second drain returns ErrClientClosed. Destroy must still close the
+	// watcher, cancel the component and release shutdown waiters.
+	if err := g.proxy.nodeLinker.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	g.state.Store(int32(cluster.Hang))
+	g.Destroy()
+	if g.getState() != cluster.Shut || g.ctx.Err() == nil {
+		t.Fatal("drain failure interrupted gate shutdown")
+	}
+	select {
+	case <-reg.stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("node watcher was not stopped")
+	}
+}
+
 func TestGateDestroyWaitsForDisconnectCleanup(t *testing.T) {
 	recorder := &disconnectNode{events: make(chan disconnectRecord, 1)}
 	server, err := nodetransport.NewServer(recorder, &nodetransport.ServerOptions{Addr: "127.0.0.1:0"})

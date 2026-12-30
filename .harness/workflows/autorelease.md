@@ -19,6 +19,8 @@ go run ./.harness/tools/release check
 
 `sync` 仅对缺失或版本不符的根模块依赖执行 `go mod edit -require`。`check` 只读，输出 JSON 清单，版本不一致时返回非零状态。将版本和依赖修改一起提交。Go CI 在构建前执行同一检查。
 
+Go CI 单独构建、静态检查并测试发布工具，将其覆盖率写入作业摘要。Codecov 仅接收根模块 `./...` 的框架覆盖率报告。任一组测试失败都会阻止发布。
+
 ### 手动正式发布
 
 核对目标提交的模块检查结果和英文发布说明。合并并推送到 `main` 后，在 GitHub Actions 中选择 **Release Due modules**，使用 `main` 分支，填写版本确认值和已审核的说明。也可使用 GitHub CLI 读取仓库外的说明文件，例如：

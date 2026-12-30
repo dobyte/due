@@ -3,6 +3,7 @@ package link
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/internal/transporter/gate"
 	"github.com/dobyte/due/v2/packet"
+	"github.com/dobyte/due/v2/registry"
 )
 
 func TestNoAckBoundedMulticast(t *testing.T) {
@@ -291,12 +293,18 @@ func TestGateLinkerPublishFanOut(t *testing.T) {
 }
 
 func TestNoAckFanoutPackets(t *testing.T) {
+	t.Run("single", func(t *testing.T) { testNoAckFanoutPackets(t, 1) })
+	t.Run("shared", func(t *testing.T) { testNoAckFanoutPackets(t, 2) })
+}
+
+func testNoAckFanoutPackets(t *testing.T, gates int) {
+	t.Helper()
 	const count = 32
 	var (
-		received  [2]collector
-		addresses [2]string
-		l         = newGateLinker()
-		msg       = &Message{Route: 3, Data: &benchPayload{Message: "shared"}}
+		received = make([]collector, gates)
+		services = make([]*registry.ServiceInstance, gates)
+		l        = newGateLinker()
+		msg      = &Message{Route: 3, Data: &benchPayload{Message: "shared"}}
 	)
 	defer l.Close()
 	for i := range received {
@@ -316,9 +324,9 @@ func TestNoAckFanoutPackets(t *testing.T) {
 				return 0, nil
 			},
 		})
-		addresses[i] = addr
+		services[i] = gateService(strconv.Itoa(i), addr)
 	}
-	l.dispatcher.ReplaceServices(gateService("one", addresses[0]), gateService("two", addresses[1]))
+	l.dispatcher.ReplaceServices(services...)
 	for i := range count {
 		msg.Seq = int32(i + 1)
 		if _, err := l.Broadcast(t.Context(), &BroadcastArgs{Kind: cluster.User, Disconnect: true, Message: msg}); err != nil {

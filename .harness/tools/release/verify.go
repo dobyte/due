@@ -17,15 +17,13 @@ func (m manifest) verify() error {
 	defer os.RemoveAll(dir)
 
 	var (
-		mod      strings.Builder
-		args     = []string{"list", "-mod=readonly", "-m", "-f", "{{.Path}}@{{.Version}}{{if .Replace}} replaced{{end}}"}
-		expected = make(map[string]bool, len(m.Modules))
+		mod  strings.Builder
+		args = []string{"list", "-mod=readonly", "-m", "-f", "{{.Path}}@{{.Version}}{{if .Replace}} replaced{{end}}"}
 	)
 	fmt.Fprintf(&mod, "module example.com/due-consumer\n\ngo %s\n\nrequire (\n", m.Go)
 	for _, item := range m.Modules {
 		fmt.Fprintf(&mod, "\t%s %s\n", item.Path, m.Version)
 		args = append(args, item.Path)
-		expected[item.Path+"@"+m.Version] = true
 	}
 	mod.WriteString(")\n")
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(mod.String()), 0600); err != nil {
@@ -38,6 +36,18 @@ func (m manifest) verify() error {
 	if err != nil {
 		return err
 	}
+	if err := m.checkResolved(resolved); err != nil {
+		return err
+	}
+	fmt.Println(resolved)
+	return nil
+}
+
+func (m manifest) checkResolved(resolved string) error {
+	expected := make(map[string]bool, len(m.Modules))
+	for _, item := range m.Modules {
+		expected[item.Path+"@"+m.Version] = true
+	}
 	for line := range strings.Lines(resolved) {
 		id := strings.TrimSpace(line)
 		if !expected[id] {
@@ -48,6 +58,5 @@ func (m manifest) verify() error {
 	if len(expected) != 0 {
 		return fmt.Errorf("unresolved modules: %v", expected)
 	}
-	fmt.Println(resolved)
 	return nil
 }
