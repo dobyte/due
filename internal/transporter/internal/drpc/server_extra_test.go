@@ -63,11 +63,16 @@ func TestServerClosedQueues(t *testing.T) {
 	s := &Server{}
 
 	kept := queue.NewQueue[buffer.Buffer](4, time.Second)
+	if err := kept.Write(buffer.NewBytes([]byte("kept"))); err != nil {
+		t.Fatal(err)
+	}
+	kept.Close()
 	s.doCacheQueue("key", kept)
 
 	if loaded, ok := s.doLoadQueue("key"); !ok || loaded != kept {
 		t.Fatalf("expect the cached queue to be loaded")
 	}
+	(<-kept.Read()).Release()
 
 	// An expired queue is dropped. It must be closed so that draining terminates.
 	expired := queue.NewQueue[buffer.Buffer](4, time.Second)
@@ -81,16 +86,48 @@ func TestServerClosedQueues(t *testing.T) {
 
 	// Replacing an existing entry drains the previous queue. It must be closed as well.
 	first := queue.NewQueue[buffer.Buffer](4, time.Second)
-	first.Write(buffer.NewBytes([]byte("a")))
+	old := buffer.NewBytes([]byte("a"))
+	if err := first.Write(old); err != nil {
+		t.Fatal(err)
+	}
 	first.Close()
 	s.doCacheQueue("dup", first)
 
 	second := queue.NewQueue[buffer.Buffer](4, time.Second)
+	if err := second.Write(buffer.NewBytes([]byte("b"))); err != nil {
+		t.Fatal(err)
+	}
+	second.Close()
 	s.doCacheQueue("dup", second)
 
-	if loaded, ok := s.doLoadQueue("dup"); !ok || loaded != second {
+	if loaded, ok := s.doLoadQueue("dup"); !ok || loaded != second || old.Len() != 0 {
 		t.Error("expect the replacement queue to be cached")
 	}
+	(<-second.Read()).Release()
+}
+
+func TestEmptyReplayInvalidatesBacklog(t *testing.T) {
+	var (
+		s       Server
+		backlog = queue.NewQueue[buffer.Buffer](1, 0)
+		empty   = queue.NewQueue[buffer.Buffer](1, 0)
+		frame   = buffer.NewBytes([]byte("old response"))
+	)
+	if err := backlog.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	backlog.Close()
+	empty.Close()
+	s.doCacheQueue("peer", backlog)
+	s.doCacheQueue("peer", empty)
+	s.doCacheQueue("idle", empty)
+	if frame.Len() != 0 {
+		t.Fatal("previous response was not released")
+	}
+	s.queues.Range(func(key, _ any) bool {
+		t.Errorf("retained replay queue for %v", key)
+		return true
+	})
 }
 
 // TestServerCheck verifies the periodic heartbeat and closed-queue cleanup loop.

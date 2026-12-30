@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dobyte/due/v2/cluster"
@@ -71,6 +72,109 @@ func (w *disconnectWatcher) Next() ([]*registry.ServiceInstance, error) {
 }
 
 func (*disconnectWatcher) Stop() error { return nil }
+
+type shutdownRegistry struct {
+	*gateRegistry
+	stopped chan struct{}
+	release chan struct{}
+}
+
+func (r *shutdownRegistry) Watch(context.Context, string) (registry.Watcher, error) {
+	return r, nil
+}
+
+func (r *shutdownRegistry) Next() ([]*registry.ServiceInstance, error) {
+	<-r.stopped
+	return nil, errors.ErrWatcherStopped
+}
+
+func (r *shutdownRegistry) Stop() error {
+	if r.release != nil {
+		<-r.release
+	}
+	close(r.stopped)
+	return nil
+}
+
+func TestGateDestroyReservesTimeForWrites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newGateFixture(t)
+		g := f.gate
+		reg := &shutdownRegistry{gateRegistry: f.registry, stopped: make(chan struct{})}
+		g.opts.registry = reg
+		g.proxy = newProxy(g)
+		g.proxy.nodeLinker.WatchClusterInstance()
+		g.pending.Add(1)
+		g.state.Store(int32(cluster.Hang))
+		done := make(chan struct{})
+		go func() { g.Destroy(); close(done) }()
+		synctest.Wait()
+		// A late disconnect plus a successful unbind exceeded the old timer.
+		time.Sleep(3150 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-reg.stopped:
+			t.Error("linker closed before disconnect cleanup")
+		default:
+		}
+		g.pending.Add(-1)
+		g.signalDrained()
+		<-done
+		<-reg.stopped
+	})
+}
+
+func TestGateDestroyUsesRemainingBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newGateFixture(t).gate
+		start := time.Now()
+		g.SetDestroyDeadline(start.Add(2 * time.Second))
+		g.pending.Add(1)
+		g.state.Store(int32(cluster.Hang))
+		go func() {
+			<-g.cleanupCtx.Done()
+			g.pending.Add(-1)
+			g.signalDrained()
+		}()
+		g.Destroy()
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Fatalf("cleanup used %s, expected one second reserved for writes and close", elapsed)
+		}
+	})
+}
+
+func TestGateDestroyBoundsMissingCallbackAndStalledWatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			f   = newGateFixture(t)
+			g   = f.gate
+			reg = &shutdownRegistry{
+				gateRegistry: f.registry,
+				stopped:      make(chan struct{}),
+				release:      make(chan struct{}),
+			}
+			closed = make(chan struct{})
+			start  = time.Now()
+		)
+		defer close(reg.release)
+		g.opts.registry = reg
+		g.proxy = newProxy(g)
+		g.proxy.nodeLinker.WatchClusterInstance()
+		g.pending.Add(1)
+		g.state.Store(int32(cluster.Work))
+		go func() { g.Close(); close(closed) }()
+		synctest.Wait()
+		g.SetDestroyDeadline(start.Add(2 * time.Second))
+		g.Destroy()
+		<-closed
+		if elapsed := time.Since(start); elapsed != 1900*time.Millisecond {
+			t.Fatalf("stalled watch exceeded the shared deadline or returned early: %v", elapsed)
+		}
+		// A late callback following a forced close must remain safe.
+		g.pending.Add(-1)
+		g.signalDrained()
+	})
+}
 
 func TestGateDestroyWaitsForDisconnectCleanup(t *testing.T) {
 	recorder := &disconnectNode{events: make(chan disconnectRecord, 1)}

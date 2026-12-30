@@ -112,15 +112,26 @@ func (q *Queue[T]) tryWrite(t T) (bool, error) {
 // ownership even if cancellation happens concurrently.
 func (q *Queue[T]) WriteContext(ctx context.Context, t T, stop <-chan struct{}) error {
 	if q.rw == nil {
-		return q.writeContext(ctx, t, stop)
+		return q.writeContext(ctx, t, stop, q.timeout)
 	}
 	q.rw.RLock()
-	err := q.writeContext(ctx, t, stop)
+	err := q.writeContext(ctx, t, stop, q.timeout)
 	q.rw.RUnlock()
 	return err
 }
 
-func (q *Queue[T]) writeContext(ctx context.Context, t T, stop <-chan struct{}) error {
+// WriteUntil is like WriteContext but waits for space until ctx or stop is
+// canceled, ignoring the queue's normal write timeout. It is intended for
+// control messages with an independent deadline, such as a shutdown marker.
+func (q *Queue[T]) WriteUntil(ctx context.Context, t T, stop <-chan struct{}) error {
+	if q.rw != nil {
+		q.rw.RLock()
+		defer q.rw.RUnlock()
+	}
+	return q.writeContext(ctx, t, stop, 0)
+}
+
+func (q *Queue[T]) writeContext(ctx context.Context, t T, stop <-chan struct{}, limit time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -143,13 +154,13 @@ func (q *Queue[T]) writeContext(ctx context.Context, t T, stop <-chan struct{}) 
 	default:
 	}
 
-	return q.waitWrite(ctx, t, stop)
+	return q.waitWrite(ctx, t, stop, limit)
 }
 
-func (q *Queue[T]) waitWrite(ctx context.Context, t T, stop <-chan struct{}) error {
+func (q *Queue[T]) waitWrite(ctx context.Context, t T, stop <-chan struct{}, limit time.Duration) error {
 	var timeout <-chan time.Time
-	if q.timeout > 0 {
-		timer := time.NewTimer(q.timeout)
+	if limit > 0 {
+		timer := time.NewTimer(limit)
 		defer timer.Stop()
 		timeout = timer.C
 	}

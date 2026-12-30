@@ -3,6 +3,7 @@ package link
 import (
 	"bytes"
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
 	"github.com/dobyte/due/v2/errors"
+	"github.com/dobyte/due/v2/internal/transporter/gate"
+	"github.com/dobyte/due/v2/packet"
 )
 
 func TestNoAckBoundedMulticast(t *testing.T) {
@@ -185,8 +188,7 @@ func assertIdenticalPayloads(t *testing.T, payloads [][]byte) {
 	}
 }
 
-// TestGateLinkerBroadcastFanOut verifies a live broadcast across several gates, where every gate
-// encodes the one shared packed buffer concurrently.
+// TestGateLinkerBroadcastFanOut covers segmented messages with and without ACKs.
 func TestGateLinkerBroadcastFanOut(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -211,6 +213,7 @@ func TestGateLinkerBroadcastFanOut(t *testing.T) {
 			_, addr2 := startGateServer(t, second)
 
 			linker := NewGateLinker(context.Background(), baseLinkOptions())
+			defer linker.Close()
 			linker.dispatcher.ReplaceServices(gateService("gate-1", addr1), gateService("gate-2", addr2))
 
 			total, err := linker.Broadcast(context.Background(), &BroadcastArgs{
@@ -236,8 +239,7 @@ func TestGateLinkerBroadcastFanOut(t *testing.T) {
 	}
 }
 
-// TestGateLinkerPublishFanOut verifies a live publish across several gates, where every gate encodes
-// the one shared packed buffer concurrently.
+// TestGateLinkerPublishFanOut covers segmented messages with and without ACKs.
 func TestGateLinkerPublishFanOut(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -262,6 +264,7 @@ func TestGateLinkerPublishFanOut(t *testing.T) {
 			_, addr2 := startGateServer(t, second)
 
 			linker := NewGateLinker(context.Background(), baseLinkOptions())
+			defer linker.Close()
 			linker.dispatcher.ReplaceServices(gateService("gate-1", addr1), gateService("gate-2", addr2))
 
 			total, err := linker.Publish(context.Background(), &PublishArgs{
@@ -284,6 +287,70 @@ func TestGateLinkerPublishFanOut(t *testing.T) {
 
 			assertIdenticalPayloads(t, collected.waitPayloads(t, 2))
 		})
+	}
+}
+
+func TestNoAckFanoutPackets(t *testing.T) {
+	const count = 32
+	var (
+		received  [2]collector
+		addresses [2]string
+		l         = newGateLinker()
+		msg       = &Message{Route: 3, Data: &benchPayload{Message: "shared"}}
+	)
+	defer l.Close()
+	for i := range received {
+		_, addr := startGateServer(t, &gateProviderStub{
+			broadcastFn: func(_ context.Context, kind cluster.Session, disconnect bool, buf buffer.Buffer) (int64, error) {
+				if kind != cluster.User || !disconnect {
+					t.Error("wrong broadcast options")
+				}
+				received[i].record(buf)
+				return 0, nil
+			},
+			publishFn: func(_ context.Context, channel string, disconnect bool, buf buffer.Buffer) (int64, error) {
+				if channel != "room" || disconnect {
+					t.Error("wrong publish options")
+				}
+				received[i].record(buf)
+				return 0, nil
+			},
+		})
+		addresses[i] = addr
+	}
+	l.dispatcher.ReplaceServices(gateService("one", addresses[0]), gateService("two", addresses[1]))
+	for i := range count {
+		msg.Seq = int32(i + 1)
+		if _, err := l.Broadcast(t.Context(), &BroadcastArgs{Kind: cluster.User, Disconnect: true, Message: msg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.Publish(t.Context(), &PublishArgs{Channel: "room", Message: msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range received {
+		for j, data := range received[i].waitPayloads(t, 2*count) {
+			route, seq, _, err := packet.ExtractMessage(buffer.NewBytes(data))
+			if err != nil || route != msg.Route || seq != int32(j/2+1) {
+				t.Fatalf("gate %d packet %d: route=%d seq=%d err=%v", i, j, route, seq, err)
+			}
+		}
+	}
+	if _, err := l.Publish(t.Context(), &PublishArgs{Channel: strings.Repeat("x", 256), Message: msg}); !errors.Is(err, errors.ErrInvalidArgument) {
+		t.Fatalf("invalid channel: %v", err)
+	}
+}
+
+func TestNoAckFanoutReleasesFailedBuilds(t *testing.T) {
+	var (
+		l     = newGateLinker()
+		body  = buffer.NewBytes([]byte("payload"))
+		frame = gate.BroadcastFrame(cluster.Conn, false, body)
+	)
+	defer l.Close()
+	l.dispatcher.ReplaceServices(gateService("a", "127.0.0.1:99999"), gateService("b", "127.0.0.1:99999"))
+	if err := l.sendGateFrame(t.Context(), l.dispatcher.Endpoints(), frame); err == nil || body.Len() != 0 {
+		t.Fatalf("build failure returned %v, retained %d bytes", err, body.Len())
 	}
 }
 

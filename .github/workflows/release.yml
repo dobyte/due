@@ -50,7 +50,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           [[ "$NOTES" =~ [^[:space:]] ]]
           printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
-          go build -mod=readonly -o "$RUNNER_TEMP/release" ./tools/release
+          go build -mod=readonly -o "$RUNNER_TEMP/release" ./.harness/tools/release
           "$RUNNER_TEMP/release" check > "$RUNNER_TEMP/manifest.json"
           jq -e --arg v "$VERSION" '.version == $v' "$RUNNER_TEMP/manifest.json"
           jq -r '.modules[].tag' "$RUNNER_TEMP/manifest.json" >> "$GITHUB_STEP_SUMMARY"

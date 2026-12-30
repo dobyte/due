@@ -106,13 +106,22 @@ func (c *Container) closeAllComponents() {
 // All components are destroyed concurrently in separate goroutines, bounded overall by a
 // five-second timeout.
 func (c *Container) destroyAllComponents() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
 	g := xcall.NewGoroutines()
 
 	for _, comp := range c.components {
-		g.Add(comp.Destroy)
+		g.Add(func() {
+			// Keep calling Destroy, including overrides on embedded components.
+			if aware, ok := comp.(interface{ SetDestroyDeadline(time.Time) }); ok {
+				aware.SetDestroyDeadline(deadline)
+			}
+			comp.Destroy()
+		})
 	}
 
-	g.Run(context.Background(), 5*time.Second)
+	g.Run(ctx)
 }
 
 // waitSystemSignal waits for a system signal.

@@ -350,12 +350,19 @@ func (s *Server) doLoadQueue(key string) (*queue.Queue[buffer.Buffer], bool) {
 	return nil, false
 }
 
-// doCacheQueue caches a closed queue under key for later replay, draining any previous queue.
+// doCacheQueue runs after the writer has exited and the queue is closed.
+// An empty replacement must still invalidate any earlier replay for this key.
 func (s *Server) doCacheQueue(key string, queue *queue.Queue[buffer.Buffer]) {
-	if v, ok := s.queues.Swap(key, &closedQueue{
-		queue: queue,
-		time:  time.Now(),
-	}); ok {
+	var (
+		v  any
+		ok bool
+	)
+	if len(queue.Read()) == 0 {
+		v, ok = s.queues.LoadAndDelete(key)
+	} else {
+		v, ok = s.queues.Swap(key, &closedQueue{queue: queue, time: time.Now()})
+	}
+	if ok {
 		q := v.(*closedQueue)
 
 		for buf := range q.queue.Read() {

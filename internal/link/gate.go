@@ -7,6 +7,7 @@ import (
 
 	"github.com/dobyte/due/v2/cluster"
 	"github.com/dobyte/due/v2/core/buffer"
+	"github.com/dobyte/due/v2/core/endpoint"
 	"github.com/dobyte/due/v2/errors"
 	"github.com/dobyte/due/v2/internal/dispatcher"
 	"github.com/dobyte/due/v2/internal/packetbuf"
@@ -711,6 +712,31 @@ func (l *GateLinker) doMulticast(ctx context.Context, kind cluster.Session, targ
 	}
 }
 
+// sendGateFrame shares one immutable frame. Keep the same cancellation and
+// per-endpoint ownership as the acknowledged fan-out.
+func (l *GateLinker) sendGateFrame(ctx context.Context, endpoints map[string]*endpoint.Endpoint, frame buffer.Buffer) error {
+	if len(endpoints) == 1 {
+		for _, ep := range endpoints {
+			return l.pushGateFrame(ctx, ep.Address(), frame)
+		}
+	}
+	frame.Delay(len(endpoints))
+	group, groupCtx := errgroup.WithContext(ctx)
+	for _, ep := range endpoints {
+		group.Go(func() error { return l.pushGateFrame(groupCtx, ep.Address(), frame) })
+	}
+	return group.Wait()
+}
+
+func (l *GateLinker) pushGateFrame(ctx context.Context, addr string, frame buffer.Buffer) error {
+	client, err := l.builder.Build(addr)
+	if err != nil {
+		frame.Release()
+		return err
+	}
+	return client.PushFrame(ctx, frame)
+}
+
 // Broadcast pushes a broadcast message to every gate.
 func (l *GateLinker) Broadcast(ctx context.Context, args *BroadcastArgs) (int64, error) {
 	var (
@@ -727,6 +753,9 @@ func (l *GateLinker) Broadcast(ctx context.Context, args *BroadcastArgs) (int64,
 		return 0, err
 	}
 
+	if !args.Ack {
+		return 0, l.sendGateFrame(ctx, endpoints, gate.BroadcastFrame(args.Kind, args.Disconnect, message))
+	}
 	if n == 1 {
 		for _, ep := range endpoints {
 			return l.doBroadcast(ctx, ep.Address(), args.Kind, args.Disconnect, message, args.Ack)
@@ -790,6 +819,12 @@ func (l *GateLinker) Publish(ctx context.Context, args *PublishArgs) (int64, err
 		return 0, err
 	}
 
+	if !args.Ack {
+		// For an invalid channel preserve the existing build/validation error order.
+		if frame := gate.PublishFrame(args.Channel, args.Disconnect, message); frame != nil {
+			return 0, l.sendGateFrame(ctx, endpoints, frame)
+		}
+	}
 	if n == 1 {
 		for _, ep := range endpoints {
 			return l.doPublish(ctx, ep.Address(), args.Channel, args.Disconnect, message, args.Ack)
@@ -1054,5 +1089,6 @@ func (l *GateLinker) WatchClusterInstance() {
 		return l.opts.Registry.Watch(ctx, cluster.Gate.String())
 	}, func(services []*registry.ServiceInstance) {
 		l.dispatcher.ReplaceServices(services...)
+		l.builder.UpdateEndpoints(l.dispatcher.Endpoints())
 	})
 }

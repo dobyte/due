@@ -4,11 +4,55 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dobyte/due/v2/core/queue"
 	"github.com/dobyte/due/v2/errors"
 )
+
+func TestWriteUntilIgnoresBusinessTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			rw   sync.RWMutex
+			q    = queue.NewQueue[int](1, 10*time.Millisecond, &rw)
+			done = make(chan error, 1)
+			stop = make(chan struct{})
+		)
+		defer q.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := q.Write(1); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.WriteContext(ctx, 2, stop); err != errors.ErrWriteTimeout {
+			t.Fatalf("business write returned %v", err)
+		}
+		go func() { done <- q.WriteUntil(ctx, 3, stop) }()
+		synctest.Wait()
+		time.Sleep(100 * time.Millisecond)
+		if got := <-q.Read(); got != 1 {
+			t.Fatal(got)
+		}
+		q.Done(false)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		go func() { done <- q.WriteUntil(ctx, 4, stop) }()
+		synctest.Wait()
+		close(stop)
+		if err := <-done; err != errors.ErrQueueClosed {
+			t.Fatal(err)
+		}
+		if err := q.WriteUntil(ctx, 5, nil); err != context.DeadlineExceeded {
+			t.Fatal(err)
+		}
+		if got := <-q.Read(); got != 3 {
+			t.Fatal(got)
+		}
+		q.Done(true)
+	})
+}
 
 // waitSignal waits for sig and fails the test with msg when it does not arrive within a second.
 func waitSignal(t *testing.T, sig <-chan struct{}, msg string) {
