@@ -1,8 +1,38 @@
 # Due 版本自动化发布流程
 
-本文是一份待接入仓库的流程设计，尚未安装为可执行工作流。实施前需要核对现有 CI、标签历史、分支保护及模块测试命令。
+统一版本检查和手动发布已在 [Go CI](../../.github/workflows/go.yml)、[发布工作流](../../.github/workflows/release.yml) 和 [发布工具](../../tools/release/) 中实现，合入默认分支后可用。下文的 AI 日志生成、证据归集、预览和归档仍是设计方案。当前由维护者提供已审核的英文 Markdown 发布说明。
 
 流程说明使用中文；实际版本变更日志和 Git 提交信息仍使用英文，遵循仓库发布规范。
+
+## 统一版本操作指南
+
+从 `v2.7.0` 开始，根模块与所有独立子模块共用 [due.go](../../due.go) 的 `Version`。当前工具只接受稳定版 `v2.x.y`。根标签为 `v2.7.0`，子标签为 `<go.mod 所在的仓库相对目录>/v2.7.0`。例如 `network/quic/go.mod` 的模块路径是 `github.com/dobyte/due/network/quic/v2`，标签是 `network/quic/v2.7.0`。所有标签都指向同一个提交，未改动的模块也一起发布。没有独立 `go.mod` 的包随所属模块发布。历史版本不补打标签。
+
+### 准备和预览
+
+在仓库根目录修改 `due.go` 中的版本常量。新模块的 `go.mod` 需要先纳入 Git 跟踪。工具通过 Git 自动发现模块，校验目录和模块声明，保留本地 `replace`。以下两条命令均不创建标签。
+
+```sh
+go run ./tools/release sync
+go run ./tools/release check
+```
+
+`sync` 仅对缺失或版本不符的根模块依赖执行 `go mod edit -require`。`check` 只读，输出 JSON 清单，版本不一致时返回非零状态。将版本和依赖修改一起提交。Go CI 在构建前执行同一检查。
+
+### 手动正式发布
+
+核对目标提交的模块检查结果和英文发布说明。合并并推送到 `main` 后，在 GitHub Actions 中选择 **Release Due modules**，使用 `main` 分支，填写版本确认值和已审核的说明。也可使用 GitHub CLI 读取仓库外的说明文件，例如：
+
+```sh
+gh workflow run release.yml --ref main -f version=v2.7.0 -F notes=@release-notes.md
+```
+
+1. 工作流复用 Go CI，执行根模块构建、测试和所有子模块构建。发布作业检查目标提交、版本确认值和发布说明，版本确认值不能覆盖 `due.go`。
+2. `go run ./tools/release tags <完整提交 SHA>` 是有写入权限的发布步骤。工具要求处于干净的 `main`，同时核对本地 HEAD 和远端 `origin/main`。校验本地与远端同名标签指向的提交，再创建缺失的附注标签。使用一次 `git push --atomic` 仅推送本次缺失的标签。远端不支持原子推送时直接失败。
+3. `go run ./tools/release verify` 从仓库外的临时消费项目下载全部模块，关闭 Go 工作区并核对实际解析版本。发布作业使用全新的模块缓存，直接从源仓库解析。代理缓存可能稍后才可见。
+4. 验证通过后只为根标签创建一个正式 GitHub Release。若 GitHub 已有同名 Release，校验标题、说明和发布状态，发现差异时停止。
+
+如果标签已推送而下载验证或 Release 创建失败，保留远端标签。在 `main` 仍指向原提交时，用相同版本和说明重新运行，已存在且指向正确提交的标签会跳过。分支已前移、标签指向不同提交或正文不一致时，停止并人工核对，不移动或删除历史标签。
 
 ## 一、目标与 harness 工程思路
 
@@ -14,7 +44,7 @@
 
 - 手动触发正式发布；合并到 `main` 可自动触发变更日志预览。
 - 当前分支不是 `main` 时直接跳过，不创建标签或发布版本。
-- 从固定目标提交的 `due.go` 解析 `Version`，校验语义化版本，生成 `v2.6.2` 形式的标签。
+- 从固定目标提交的 `due.go` 解析 `Version`，生成根标签和全部子模块标签。上个版本的基线只使用根标签。
 - 开始时固定完整提交 SHA，所有证据、测试、标签和日志都对应这个 SHA。
 - 沿目标提交的第一父提交历史，选择最近的稳定发布标签作为上个版本，并按仓库标签规则排除无关标签。
 - 变更范围为 `PREVIOUS_TAG..TARGET_SHA`，包含合并分支上的全部提交。第一父提交遍历只用于选择基线，不用于过滤变更证据。
@@ -126,7 +156,7 @@ git show --format=fuller --stat COMMIT_SHA
 
 可选章节包括 Fixes、Performance、Documentation、Dependencies 和 Build & CI。一个完整变化归并为一个条目，并保留证据链接。
 
-## 八、GitHub Actions 接入
+## 八、GitHub Actions 后续扩展
 
 建议目录：
 
@@ -151,7 +181,7 @@ tools/release/testdata/         # 提交图与模型输出测试数据
 - Release 正文使用校验后的 Markdown，明确设置预发布和最新版本状态。
 - 上传日志、清单、覆盖记录与检查结果，并在 Release 中保存最终日志及清单。
 
-核对现有 CI 和凭据策略后，再编写可执行 YAML。
+新增预览与归档作业时，复用现有发布工具和版本清单。
 
 ## 九、幂等与失败恢复
 

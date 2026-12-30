@@ -1,0 +1,82 @@
+name: Release Due modules
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Confirm the stable version already in due.go (v2.x.y)
+        required: true
+        type: string
+      notes:
+        description: Reviewed English release notes (Markdown)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: due-release
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/go.yml
+    with:
+      build_modules: true
+
+  publish:
+    needs: checks
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the approved commit, module versions and notes
+        env:
+          VERSION: ${{ inputs.version }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$NOTES" =~ [^[:space:]] ]]
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
+          go build -mod=readonly -o "$RUNNER_TEMP/release" ./tools/release
+          "$RUNNER_TEMP/release" check > "$RUNNER_TEMP/manifest.json"
+          jq -e --arg v "$VERSION" '.version == $v' "$RUNNER_TEMP/manifest.json"
+          jq -r '.modules[].tag' "$RUNNER_TEMP/manifest.json" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/manifest.json"
+      - name: Push annotated module tags atomically
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          "$RUNNER_TEMP/release" tags "$GITHUB_SHA"
+      - name: Resolve every module outside the checkout
+        env:
+          GOPROXY: direct
+          GOMODCACHE: ${{ runner.temp }}/consumer-cache
+        run: '"$RUNNER_TEMP/release" verify'
+      - name: Publish one GitHub Release for the root tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$VERSION" --json name,body,isDraft,isPrerelease > "$RUNNER_TEMP/existing.json"; then
+            jq -e --arg v "$VERSION" --rawfile notes "$RUNNER_TEMP/notes.md" '
+              .name == $v and (.isDraft or .isPrerelease | not) and
+              ((.body | gsub("\r\n"; "\n") | rtrimstr("\n")) ==
+               ($notes | gsub("\r\n"; "\n") | rtrimstr("\n")))' "$RUNNER_TEMP/existing.json"
+          else
+            gh release create "$VERSION" --verify-tag --target "$GITHUB_SHA" \
+              --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          fi
