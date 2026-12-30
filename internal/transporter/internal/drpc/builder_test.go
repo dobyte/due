@@ -2,6 +2,7 @@ package drpc
 
 import (
 	"context"
+	"net"
 	"strconv"
 	"sync"
 	"testing"
@@ -193,29 +194,136 @@ func TestBuilderRetirementInterruptsBlockedProducer(t *testing.T) {
 	})
 }
 
+func TestBuilderCloseDuringHandshake(t *testing.T) {
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var (
+		addr = ln.Addr().String()
+		b    = NewBuilder(&ClientOptions{ConnNum: 1, DialTimeout: 10 * time.Second}, func(c *Client) *Client { return c })
+		done = make(chan error, 1)
+	)
+	defer b.Close()
+	if err := ln.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, err := b.Build(addr)
+		done <- err
+	}()
+	peer, err := ln.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, command, _, req, err := newReader(peer).read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer req.Release()
+	if command != route.Handshake {
+		t.Fatalf("expected handshake, got command %d", command)
+	}
+	// Leave the handshake unanswered. Closing the builder must interrupt it
+	// without waiting for the independent dial timeout.
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, errors.ErrClientClosed) {
+			t.Fatalf("build during shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("close did not interrupt handshake")
+	}
+	if _, ok := b.clients.Load(addr); ok {
+		t.Fatal("published client after shutdown")
+	}
+}
+
+func TestBuilderCloseBeforePublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			ready  = make(chan *Client)
+			resume = make(chan struct{})
+			done   = make(chan error, 1)
+			b      = NewBuilder(&ClientOptions{}, func(c *Client) *Client {
+				ready <- c
+				<-resume
+				return c
+			})
+		)
+		go func() {
+			_, err := b.Build(testAddress)
+			done <- err
+		}()
+		c := <-ready
+		if err := b.Close(); err != nil {
+			t.Error(err)
+		}
+		close(resume)
+		if err := <-done; !errors.Is(err, errors.ErrClientClosed) || c.ctx.Err() == nil {
+			t.Fatalf("late client was not closed: %v", err)
+		}
+		b.UpdateEndpoints(builderEndpoints(1))
+		if _, ok := b.clients.Load(testAddress); ok || b.addresses != nil {
+			t.Fatal("late publication or discovery revived a closed builder")
+		}
+	})
+}
+
+func TestBuilderDrainFailureStopsAdmission(t *testing.T) {
+	b, c := newBuilderClient(t)
+	defer b.Close()
+	c.conns = []*ClientConn{newClientConn(c)}
+	if err := b.Drain(t.Context()); !errors.Is(err, errors.ErrConnectionClosed) {
+		t.Fatalf("missing session: %v", err)
+	}
+	if err := b.Drain(t.Context()); !errors.Is(err, errors.ErrClientClosed) {
+		t.Fatalf("second drain: %v", err)
+	}
+	if _, err := b.Build(testAddress); !errors.Is(err, errors.ErrClientClosed) {
+		t.Fatalf("build after failed drain: %v", err)
+	}
+}
+
+// Start a retirement with the writer paused before its drain acknowledgement.
+// Call only inside a synctest bubble.
+func retiringClient(t *testing.T) (*Builder[Client], *Client, *ClientConn) {
+	t.Helper()
+	b, c := newBuilderClient(t)
+	t.Cleanup(func() { _ = b.Close() })
+	var (
+		conn = newClientConn(c)
+		s    = &session{}
+	)
+	c.conns = []*ClientConn{conn}
+	s.ctx, s.cancel = context.WithCancel(t.Context())
+	conn.session.Store(s)
+	conn.state.Store(connOpened)
+	b.UpdateEndpoints(nil)
+	time.Sleep(addressGrace)
+	synctest.Wait()
+	if len(conn.queue.Read()) != 1 || c.ctx.Err() != nil {
+		t.Fatal("retirement did not wait for the writer")
+	}
+	return b, c, conn
+}
+
 func TestBuilderRetirementShutdown(t *testing.T) {
 	for _, mode := range []string{"drain", "close", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				b, c := newBuilderClient(t)
-				defer b.Close()
-				var (
-					conn = newClientConn(c)
-					s    = &session{}
-					done = make(chan error, 1)
-				)
-				c.conns = []*ClientConn{conn}
-				s.ctx, s.cancel = context.WithCancel(t.Context())
-				conn.session.Store(s)
-				conn.state.Store(connOpened)
-				b.UpdateEndpoints(nil)
-				time.Sleep(addressGrace)
-				synctest.Wait()
-				if len(conn.queue.Read()) != 1 || c.ctx.Err() != nil {
-					t.Fatal("retirement did not wait for the writer")
-				}
+				b, c, conn := retiringClient(t)
 				switch mode {
 				case "drain":
+					done := make(chan error, 1)
 					go func() { done <- b.Drain(t.Context()) }()
 					synctest.Wait()
 					if len(done) != 0 || len(conn.queue.Read()) != 1 {
@@ -240,6 +348,65 @@ func TestBuilderRetirementShutdown(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestBuilderRetirementDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, c, conn := retiringClient(t)
+		ctx, cancel := context.WithTimeout(t.Context(), retireTimeout/2)
+		defer cancel()
+		if err := b.Drain(ctx); !errors.Is(err, context.DeadlineExceeded) || c.ctx.Err() != nil {
+			t.Fatalf("drain deadline did not leave retirement in progress: %v", err)
+		}
+		finishBatch(<-conn.queue.Read(), nil)
+		synctest.Wait()
+		if c.ctx.Err() == nil || len(b.retiring) != 0 {
+			t.Fatal("retiring connection was not reclaimed")
+		}
+	})
+}
+
+func TestBuilderRetirementWriteError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, c, conn := retiringClient(t)
+		done := make(chan error, 1)
+		go func() { done <- b.Drain(t.Context()) }()
+		synctest.Wait()
+		finishBatch(<-conn.queue.Read(), errors.ErrConnectionClosed)
+		if err := <-done; !errors.Is(err, errors.ErrConnectionClosed) {
+			t.Fatalf("retiring writer error lost: %v", err)
+		}
+		if c.ctx.Err() == nil || len(b.retiring) != 0 {
+			t.Fatal("retiring connection was not reclaimed")
+		}
+	})
+}
+
+func TestBuilderRetirementRestore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, c, conn := retiringClient(t)
+		done := make(chan error, 1)
+		b.UpdateEndpoints(map[string]*endpoint.Endpoint{"restored": endpoint.NewEndpoint("drpc", testAddress, false)})
+		go func() {
+			_, err := b.Build(testAddress)
+			done <- err
+		}()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("restored address overtook its previous writer")
+		}
+		finishBatch(<-conn.queue.Read(), nil)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := b.Build(testAddress)
+		if err != nil || fresh == c || fresh.ctx.Err() != nil {
+			t.Fatalf("restored address did not get a live replacement: %v", err)
+		}
+		if c.ctx.Err() == nil || len(b.retiring) != 0 {
+			t.Fatal("retiring connection was not reclaimed")
+		}
+	})
 }
 
 func TestBuilderRetireFlushesQueuedFrames(t *testing.T) {

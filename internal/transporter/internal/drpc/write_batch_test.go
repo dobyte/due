@@ -123,6 +123,99 @@ func TestClientDrainSharedDeadline(t *testing.T) {
 	})
 }
 
+func TestClientDrainRejectsStaleSession(t *testing.T) {
+	for _, mode := range []string{"canceled", "replaced"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, c := newIdleClientConn()
+				defer c.destroy()
+				var (
+					s    = &session{}
+					done = make(chan error, 1)
+				)
+				s.ctx, s.cancel = context.WithCancel(t.Context())
+				defer s.cancel()
+				c.session.Store(s)
+				c.state.Store(connOpened)
+				go func() { done <- c.drain(t.Context()) }()
+				end := <-c.queue.Read()
+				if mode == "canceled" {
+					s.cancel()
+					synctest.Wait()
+				} else {
+					c.session.Store(nil)
+				}
+				finishBatch(end, nil)
+				if err := <-done; !errors.Is(err, errors.ErrConnectionClosed) {
+					t.Fatalf("accepted stale writer acknowledgement: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestClientWriteFailureReconnects(t *testing.T) {
+	server, err := NewServer(&ServerOptions{Addr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	cli, err := NewClient(server.ListenAddr(), &ClientOptions{ID: "gate", Kind: cluster.Gate, DialTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	conn, _ := newTCPPair(t)
+	var (
+		c   = newClientConn(cli)
+		old = &session{conn: conn, writerDone: make(chan struct{})}
+		// Use an unpooled buffer so the handshake cannot reuse it before the release check.
+		frame  = &heldFrame{buffer.NewBytes([]byte("failed write")), make(chan struct{}), make(chan struct{})}
+		resume = sync.OnceFunc(func() { close(frame.resume) })
+		done   = make(chan struct{})
+	)
+	cli.conns = []*ClientConn{c}
+	old.ctx, old.cancel = context.WithCancel(t.Context())
+	defer old.cancel()
+	defer resume()
+	c.session.Store(old)
+	c.state.Store(connOpened)
+	if err := c.queue.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		c.write(old)
+		close(done)
+	}()
+	// Fail this specific batch after dequeue, even if a heartbeat was sent
+	// first. No reader runs on this socket, so only the writer can retry.
+	select {
+	case <-frame.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("writer did not start collecting the batch")
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resume()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer stalled during reconnect")
+	}
+	if current := c.session.Load(); current == nil || current == old || old.ctx.Err() == nil || frame.Len() != 0 {
+		t.Fatal("failed write did not release its frame and replace the session")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := cli.Drain(ctx); err != nil {
+		t.Fatalf("replacement writer failed to drain: %v", err)
+	}
+}
+
 // Pause a successful old write during buffer release, when it could still
 // return to the queue even though the reader has detected a disconnect.
 type heldRelease struct {
